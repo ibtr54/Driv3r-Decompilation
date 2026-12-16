@@ -48,6 +48,11 @@ struct VehicleData
     // (section 60; the code that copies them to the vehicle's +0x1d4
     // entries was not found).
     std::vector<float> exhausts;
+    // The driver's seat, in the vehicle's space: the point (as above) of the
+    // part of type 3 with id 0xa (0x5135f0, asked by 0x4ccd70; 0xb is the
+    // passenger's). Vehicle 6: 0.37, 0.03, -0.19.
+    float seat[3] = {};
+    bool hasSeat = false;
     // The burst tyre's rim (BOOT_TO_MENU.md section 67): the model of the
     // first part of type 8 and id 0x48 (0x5139f0, kept by the slot at
     // +0x17f4 by 0x503da7); -1: none. Vehicle 6: part 1, model 23, centred

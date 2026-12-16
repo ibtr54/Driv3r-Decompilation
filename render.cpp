@@ -381,13 +381,14 @@ void ModelSubstance(uint8_t s[8])
 }
 
 // The models the renderer can draw: declaration index 1 / 2 with 48-byte
-// vertices, or 5 (the vehicles) with 60.
+// vertices, 5 (the vehicles) with 60, or 6 (the characters) with 64.
 bool Drawable(const MdpcModel& m, const MdpcPackage& data)
 {
     if (m.vertexBuffer >= data.vertexBuffers.size()) return false;
     uint32_t stride = data.vertexBuffers[m.vertexBuffer].stride;
     int decl = DeclIndex(m.vertexType);
-    return ((decl == 1 || decl == 2) && stride == 48) || (decl == 5 && stride == 60);
+    return ((decl == 1 || decl == 2) && stride == 48) || (decl == 5 && stride == 60) ||
+           (decl == 6 && stride == 64);
 }
 
 }  // namespace
@@ -463,6 +464,19 @@ bool CityRenderer::Init(IDirect3DDevice9* device, const std::string& exePath)
         D3DDECL_END(),
     };
     if (FAILED(device_->CreateVertexDeclaration(elems5, &decl5_))) { error_ = "vertex declaration 5"; return false; }
+    // Declaration index 6 (0x5d0b03; the characters' vertex type 6):
+    // position, normal, texcoord, tangent, the bone indices as a colour and
+    // the weights; 64 bytes.
+    const D3DVERTEXELEMENT9 elems6[] = {
+        { 0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+        { 0, 12, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_NORMAL, 0 },
+        { 0, 24, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+        { 0, 32, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TANGENT, 0 },
+        { 0, 44, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 0 },
+        { 0, 48, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_BLENDWEIGHT, 0 },
+        D3DDECL_END(),
+    };
+    if (FAILED(device_->CreateVertexDeclaration(elems6, &decl6_))) { error_ = "vertex declaration 6"; return false; }
     // Declaration index 3 (position, D3DCOLOR, texcoord; 24 bytes): the
     // shadow pass's two screen quads (DrawShadowAlpha).
     const D3DVERTEXELEMENT9 elems3[] = {
@@ -536,7 +550,8 @@ bool CityRenderer::Init(IDirect3DDevice9* device, const std::string& exePath)
         f.diffuse = fx->GetParameterByName(nullptr, "g_TextureDiffuse");
         f.normalMap = fx->GetParameterByName(nullptr, "g_TextureNormalMap");
         f.envSpec = fx->GetParameterByName(nullptr, "g_envSpecColourAndLerpFactor");
-        f.extrusion = e.id == 0x2b ? fx->GetParameterByName(nullptr, "g_fExtrusion") : nullptr;
+        f.bones = fx->GetParameterByName(nullptr, "g_mWorldMatrixArray");
+        f.extrusion = e.id == 0x2b || e.id == 0x28 ? fx->GetParameterByName(nullptr, "g_fExtrusion") : nullptr;
         // 0x5e1080 (every effect's texture binder) and 0x5df370 (the vehicle
         // effects' class, vtbl 0x78e510).
         f.clean = fx->GetParameterByName(nullptr, "g_TextureClean");
@@ -721,7 +736,8 @@ void CityRenderer::ResolveGroups(Package& p, const std::map<uint32_t, int>& byUi
 }
 
 bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first, size_t end, const CityPlacement& city,
-                          const MdpcPackage* sky, const MdpcPackage* sfx, const VehicleDraw* vehicle)
+                          const MdpcPackage* sky, const MdpcPackage* sfx, const VehicleDraw* vehicle,
+                          const ActorDraw* actor)
 {
     if (!device_) { error_ = "no device"; return false; }
     std::map<uint32_t, int> byUid;  // the table 0x8b5310 (0x57c058)
@@ -941,6 +957,54 @@ bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first
             char buf[32];
             snprintf(buf, sizeof(buf), "%seffect %d x%zu", vehicleInfo.empty() ? "" : ", ", e.first, e.second);
             vehicleInfo += buf;
+        }
+    }
+    // The player on foot: the character's package and the guns', each with
+    // its own materials.
+    actorBody_ = actorShadow_ = -1;
+    actorGuns_.clear();
+    actorItems_.clear();
+    actorVisible_ = false;
+    actorInfo.clear();
+    if (actor && actor->package) {
+        auto add = [&](int package, int model, const float* world, bool submesh) {
+            if (model < 0 || size_t(model) >= packages_[size_t(package)].data->models.size()) return -1;
+            Instance inst;
+            inst.package = package;
+            inst.model = uint32_t(model);
+            inst.world = world;
+            inst.submesh = submesh;
+            if (!submesh) inst.skin = &actorSkin_;
+            instances_.push_back(inst);
+            return int(instances_.size()) - 1;
+        };
+        int body = int(packages_.size());
+        AddPackage(*actor->package);
+        ResolveGroups(packages_.back(), { { actor->package->uid, body } }, body);
+        actorBody_ = add(body, actor->model, actorWorld_, false);
+        actorShadow_ = add(body, actor->shadowModel, actorWorld_, false);
+        std::map<std::pair<int, int>, size_t> perFx;
+        auto count = [&](int instance) {
+            if (instance < 0) return;
+            const Instance& inst = instances_[size_t(instance)];
+            for (const auto& sm : packages_[size_t(inst.package)].groupOf[inst.model][0])
+                for (const Package::Group& g : sm) ++perFx[{ g.fx, states_[size_t(g.state)].base }];
+        };
+        count(actorBody_);
+        if (actor->guns) {
+            int guns = int(packages_.size());
+            AddPackage(*actor->guns);
+            ResolveGroups(packages_.back(), { { actor->guns->uid, guns } }, guns);
+            actorGunWorlds_.assign(actor->guns->models.size() * 16, 0.0f);  // the instances point into it
+            for (int g = 0; g < int(actor->guns->models.size()); ++g)
+                actorGuns_.push_back(add(guns, g, &actorGunWorlds_[size_t(g) * 16], true));
+            for (int g = 0; g < 9 && g < int(actorGuns_.size()); ++g) count(actorGuns_[size_t(g)]);
+        }
+        for (const auto& e : perFx) {
+            char buf[48];
+            snprintf(buf, sizeof(buf), "%seffect 0x%x preset 0x%02x x%zu", actorInfo.empty() ? "" : ", ", unsigned(e.first.first),
+                     unsigned(e.first.second), e.second);
+            actorInfo += buf;
         }
     }
     // The exhaust smoke (smoke.h): one emitter per tip of the vehicle, drawn
@@ -1164,7 +1228,8 @@ void CityRenderer::DrawGroup(const Package& p, const MdpcModel& m, const MdpcGro
     BindGroup(info, state, world, applied, alpha, substance);
     IDirect3DVertexBuffer9* vb = p.vbs[m.vertexBuffer];
     if (!vb || !p.ib) return;
-    SetDecl(DeclIndex(m.vertexType) == 5 ? decl5_ : decl_);
+    const int decl = DeclIndex(m.vertexType);
+    SetDecl(decl == 5 ? decl5_ : decl == 6 ? decl6_ : decl_);
     device_->SetStreamSource(0, vb, 0, p.data->vertexBuffers[m.vertexBuffer].stride);
     device_->SetIndices(p.ib);
     // 0x5dfe20: the group's six DrawIndexedPrimitive values.
@@ -1181,6 +1246,8 @@ void CityRenderer::BindGroup(const Package::Group& info, int state, const float 
     Effect& e = fx_[info.fx];
     if (e.world) e.fx->SetMatrix(e.world, reinterpret_cast<const D3DXMATRIX*>(world));
     if (e.alpha) e.fx->SetFloat(e.alpha, alpha);  // object +0x64 (0x5de330)
+    if (e.bones && drawSkin_ && !drawSkin_->empty())
+        e.fx->SetMatrixArray(e.bones, static_cast<const D3DXMATRIX*>(drawSkin_->data()), UINT(drawSkin_->size()));
     IDirect3DTexture9* diffuse = info.diffuse;
     IDirect3DTexture9* normal = info.normal;
     if (info.anim >= 0) {
@@ -2028,6 +2095,22 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
         submitted.push_back({ idx, lod });
     }
 
+    // The player on foot and the guns' models: the nearest detail slot's own
+    // mask (the characters' slots 0, 1 and 4 have 0x10, 8 and 4) and the
+    // shadow volume's 0x20. Stand-in: always the nearest detail.
+    auto submitNear = [&](int instance) {
+        if (instance < 0) return;
+        const Instance& inst = instances_[size_t(instance)];
+        Lod lod;
+        lod.mask = packages_[size_t(inst.package)].data->models[inst.model].lodMask[0] | 0x20;
+        submitted.push_back({ instance, lod });
+    };
+    if (actorVisible_) {
+        submitNear(actorBody_);
+        submitNear(actorShadow_);
+    }
+    for (int item : actorItems_) submitNear(actorGuns_[size_t(item)]);
+
     // The scene's lists (0x5d2ca0): 0 = items, 1 = volumes, 2 = late. Each
     // submitted object draws the slots 0..4 whose mask shares a bit with
     // its mask (0x5dcc50); with an alpha other than 1 the slot whose lowest
@@ -2142,12 +2225,14 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
                 float world[16];
                 // A vehicle part: its World alone (the traced draws have it as
                 // g_ObjectToWorld with the vertices as stored).
-                if (o.inst->world) Transpose(o.world, world);
+                if (o.inst->world && !o.inst->submesh) Transpose(o.world, world);
                 else worldOf(o.world, *it.sm, world);
                 drawDamage_ = o.inst->damage ? *o.inst->damage : 0.0f;
+                drawSkin_ = o.inst->skin;
                 DrawGroup(p, p.data->models[o.inst->model], *it.g, *it.info, state, world, applied, o.alpha,
                           o.inst->substance);
                 drawDamage_ = 0;
+                drawSkin_ = nullptr;
                 if (redraw) ++frameRedraws;
             }
             e.fx->EndPass();
@@ -2171,25 +2256,34 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
     drawRange(items, firstBlended, items.size(), false);
     if (!volumes.empty()) {
         // Modes 4 and 5: every volume twice, effect 0x2b with the request's
-        // type 8 (the state sets of Upload).
-        Effect& e = fx_[0x2b];
-        Package::Group volume;
-        volume.fx = 0x2b;
-        for (int pass = 0; pass < 2; ++pass) {
+        // type 8 (the state sets of Upload); the characters' with effect 0x28
+        // (its skinned counterpart).
+        for (int pass = 0; pass < 2; ++pass)
+        for (int skinned = 0; skinned < 2; ++skinned) {
+            Effect& e = fx_[skinned ? 0x28 : 0x2b];
+            if (!e.fx) continue;
+            if (skinned && !actorVisible_) continue;
+            Package::Group volume;
+            volume.fx = skinned ? 0x28 : 0x2b;
             UINT passes = 0;
             if (FAILED(e.fx->Begin(&passes, D3DXFX_DONOTSAVESTATE)) || FAILED(e.fx->BeginPass(0))) break;
             for (size_t oi : volumes) {
                 const Instance* inst = objects[oi].inst;
+                if ((inst->skin != nullptr) != (skinned != 0)) continue;
+                drawSkin_ = inst->skin;
                 const Package& p = packages_[inst->package];
                 const MdpcModel& m = p.data->models[inst->model];
                 float world[16];
-                VolumeWorld(inst->in ? inst->in->model : kVehicleModelId, objects[oi].world, eye, world);
+                // (the character's package uid 0x23: the id 0x8c00)
+                VolumeWorld(inst->in ? inst->in->model : inst->skin ? uint16_t(0x8c00) : kVehicleModelId,
+                            objects[oi].world, eye, world);
                 for (const MdpcSubmesh& sm : m.lods[p.shadowSlot[inst->model]]) {
                     for (const MdpcGroup& g : sm.groups) {
                         DrawGroup(p, m, g, volume, shadowState_[pass], world, applied);
                         ++frameShadowDraws;
                     }
                 }
+                drawSkin_ = nullptr;
             }
             e.fx->EndPass();
             e.fx->End();
@@ -2283,6 +2377,12 @@ void CityRenderer::Release()
     if (decl_) decl_->Release();
     if (decl5_) decl5_->Release();
     decl5_ = nullptr;
+    if (decl6_) decl6_->Release();
+    decl6_ = nullptr;
+    actorBody_ = actorShadow_ = -1;
+    actorGuns_.clear();
+    actorItems_.clear();
+    actorVisible_ = false;
     if (decl3_) decl3_->Release();
     decl3_ = nullptr;
     if (smokeDecl_) smokeDecl_->Release();
@@ -2316,6 +2416,22 @@ void CityRenderer::Release()
     shadowInstances = lateGroups = hiddenGroups = 0;
     shadowState_[0] = shadowState_[1] = -1;
     textures = texturesSkipped = groupsUntextured = 0;
+}
+
+void CityRenderer::SetActor(bool visible, const float world[16], const std::vector<float>& skin,
+                            const std::vector<ActorItem>& items)
+{
+    actorVisible_ = visible;
+    memcpy(actorWorld_, world, sizeof(actorWorld_));
+    actorItems_.clear();
+    for (const ActorItem& i : items) {
+        if (i.model < 0 || size_t(i.model) >= actorGuns_.size() || actorGuns_[size_t(i.model)] < 0) continue;
+        memcpy(&actorGunWorlds_[size_t(i.model) * 16], i.world, sizeof(i.world));
+        actorItems_.push_back(i.model);
+    }
+    // The shader's bones are rows x column vector (like World): transposed.
+    actorSkin_.resize(skin.size() / 16);
+    for (size_t b = 0; b < actorSkin_.size(); ++b) Transpose(&skin[b * 16], reinterpret_cast<float*>(&actorSkin_[b]));
 }
 
 void CityRenderer::SetVehicleDamage(const std::vector<float>& damage)

@@ -35,6 +35,7 @@
 #include "level.h"
 #include "render.h"
 #include "mec.h"
+#include "onfoot.h"
 #include "camera.h"
 #include "carsim.h"
 #include "carworld.h"
@@ -3104,6 +3105,18 @@ static UINT ControlVk(int id)
     return 0;
 }
 
+// The same for a control with two keys: 0 left / down .., 1 the other way.
+static UINT AxisVk(int id, int way)
+{
+    for (const KeyRecord& r : g.keymap) {
+        if (r.id != id || r.axis == 0) continue;
+        int k = r.bind[way].key;
+        if (k & 0xf000) return 0;
+        return MapVirtualKeyW(UINT((k & 0x7f) | ((k & 0x80) ? 0xe000 : 0)), MAPVK_VSC_TO_VK_EX);
+    }
+    return 0;
+}
+
 // The player's vehicle as the game creates it at the start pose (0x476480
 // -> 0x50e940, vehicle.h): its package in Vehicles\<City>.vvs, the shared
 // vehicle materials, the body parts with the body's World and the wheels
@@ -3210,6 +3223,7 @@ public:
     void Enter() override { StartLoading(); }
     void Leave() override
     {
+        MouseLook(false);
         city_.Release();
         view_.Close();
         loader_.Wait();
@@ -3258,10 +3272,23 @@ public:
             VehicleDraw car;
             float carHeight = 0;
             bool haveCar = !boat && RideVehicleDraw(loader_, rideVehicle, pose, ground, car, carHeight);
+            // The player on foot (onfoot.h): "tanner" of the level's model
+            // file and the guns.
+            char dam[40];
+            snprintf(dam, sizeof(dam), "Missions\\mission%.2d.dam", mission);
+            ActorDraw actor;
+            actor.package = loader_.FirstPackageOf(dam);
+            actor.guns = loader_.FirstPackageOf("Guns\\Guns.Cpr");
+            const bool haveActor = actor.package &&
+                foot_.Init(ReadFile(g.gameDir + "\\" + dam), ReadFile(g.gameDir + "\\Anims\\animation_miami.ab3"),
+                           ReadFile(g.gameDir + "\\Anims\\AnimationLookup.txt"), &collision_, &loader_.City().ground,
+                           loader_.City().water.height);
+            if (haveActor) actor.model = foot_.Character().model, actor.shadowModel = foot_.Character().shadowModel;
+            footOn_ = false;
             if (city_.Init(view_.Device(), g.gameDir + "\\Driv3r.exe") &&
                 city_.Upload(loader_.Packages(), loader_.CityFirst(), loader_.CityEnd(), loader_.City(),
                              loader_.FirstPackageOf(mood_.skydome), loader_.FirstPackageOf("sfx\\sfx.pmu"),
-                             haveCar ? &car : nullptr))
+                             haveCar ? &car : nullptr, haveActor ? &actor : nullptr))
                 Log("Level 0x%02x: Direct3D 9 view (back buffer %s), %d effects from Driv3r.exe%s%s, %zu city groups "
                     "drawn, %zu left out",
                     mission, view_.HasAlpha() ? "A8R8G8B8" : "without alpha (X8R8G8B8: the shadow patch, or the desktop format)", city_.effects,
@@ -3324,6 +3351,7 @@ public:
             // game does (0x4b1470), stepped at 120 Hz from the first frame.
             carOn_ = false;
             if (haveCar) InitCar(rideVehicle, pose, car);
+            InitFoot(haveActor, pose, ground);
             if (haveCar && !carOn_) {  // no physics: the creation pose, the rims hidden
                 std::vector<float> worlds;
                 std::vector<uint8_t> hidden;
@@ -3360,6 +3388,12 @@ public:
             yaw = std::atan2(-m[8], -m[10]);
             pitch = std::asin(std::max(-1.0f, std::min(1.0f, -m[9])));
         }
+        if (!free_ && OnFootNow()) {
+            foot_.Camera(float(carClock_ * 120.0), followEye, yaw, pitch);
+            eye = followEye;
+        }
+        memcpy(shownEye_, eye, sizeof(shownEye_));
+        shownYaw_ = yaw, shownPitch_ = pitch;
         float at[3] = { eye[0] + std::sin(yaw) * std::cos(pitch), eye[1] + std::sin(pitch),
                         eye[2] + std::cos(yaw) * std::cos(pitch) };
         // Field of view as traced: x scale 1.74654 at all three start points
@@ -3407,15 +3441,30 @@ public:
     void OnKey(WPARAM vk) override
     {
         if (loading_) return;
+        const bool repeat = vk < 256 && held_[vk];
         if (vk < 256) held_[vk] = true;
+        // Controls 0x26 (get out) and 0x2b (get in); the keys of the player's
+        // other controls do nothing else while on foot.
+        if (!free_ && footOn_ && vk == ControlVk(OnFootNow() ? 0x2b : 0x26)) {
+            if (!repeat) GetInOrOut();
+            return;
+        }
+        if (!free_ && OnFootNow() && IsFootControl(UINT(vk))) return;
+        if (vk == 'N' && OnFootNow()) {  // program addition: the character's clips, one after the other
+            if (!repeat) {
+                const char* clip = foot_.ShowNext();
+                Log("On foot: clip %s", clip ? clip : "(not now)");
+            }
+            return;
+        }
         if (vk == 'C' && view_.IsOpen()) {
             free_ = !free_;
-            if (free_) {  // starts where the game's camera is
-                memcpy(freeEye_, startEye_, sizeof(freeEye_));
-                freeYaw_ = startYaw_;
-                freePitch_ = startPitch_;
+            if (free_) {  // starts where the shown camera is
+                memcpy(freeEye_, shownEye_, sizeof(freeEye_));
+                freeYaw_ = shownYaw_;
+                freePitch_ = shownPitch_;
             }
-            Log("Level 0x%02x: free camera %s", mission, free_ ? "on" : "off (back to the start camera)");
+            Log("Level 0x%02x: free camera %s", mission, free_ ? "on" : "off");
             return;
         }
         if (vk == 'B' && carOn_) {
@@ -3542,7 +3591,7 @@ private:
     {
         auto down = [&](int id) {
             UINT vk = ControlVk(id);
-            return vk && vk < 256 && held_[vk];
+            return vk && vk < 256 && held_[vk] && InCar();
         };
         CarDriverKeys keys;
         keys.accelerate = down(0x22);
@@ -3687,9 +3736,17 @@ private:
     // tick (CarWorld::Step), the chase camera.
     void StepCar(float dt)
     {
-        if (!carOn_) return;
+        if (footOn_) FootMouse();
         carClock_ += dt > 0.25f ? 0.25f : dt;
         const double h = 1.0 / 120.0;
+        if (!carOn_) {
+            while (carClock_ >= h) carClock_ -= h, StepFoot();
+            DrawFoot(float(carClock_ * 120.0));
+            std::vector<CityRenderer::MarkSet> sets;
+            AddWorldMarks(sets);
+            city_.SetVehicleMarks(std::move(sets));
+            return;
+        }
         while (carClock_ >= h) {
             carClock_ -= h;
             driverClock_ = driverClock_ + 0.00833333377f;
@@ -3718,6 +3775,7 @@ private:
                 }
             }
             chase_.Tick(&carBody_.matrix[0][0], carBody_.vel);  // the chase camera (0x5e19e0)
+            StepFoot();
         }
         // The draw sees the state blended between the last two ticks by the
         // fraction of a tick left over (the fixed loop 0x54dc70's remainder):
@@ -3725,6 +3783,7 @@ private:
         const float f = float(carClock_ * 120.0);
         BlendBodyMatrix(&car_.OF(0xac0), &carBody_.matrix[0][0], f, carDrawBody_);
         chase_.Matrix(f, carCamera_);
+        DrawFoot(f);
         const WheelVisuals vis = WheelVisuals::Blend(wheelPrev_, wheelVis_, f);
         // The wheels' place on the body (0x4ff530): slots 0 and 2 spin by
         // spinFront and steer, the others spin by spinRear; every wheel is
@@ -3804,6 +3863,7 @@ private:
                     sets.push_back(std::move(s));
                 }
             }
+            AddWorldMarks(sets);
             city_.SetVehicleMarks(std::move(sets));
         }
         // The skid marks' points (car vtbl+0x84 = 0x4b0830, every drawn
@@ -3832,6 +3892,366 @@ private:
             r->Add(point, vel, normal, int(car_.OU(0x78 + w * 0xd0)), city_.MoodParticle());
         }
     }
+
+    // --------------------------------------------------------- on foot --
+    // The player on foot (onfoot.h, BOOT_TO_MENU.md section 106). A ride
+    // starts in the car; without one (a boat) beside the start point.
+    bool OnFootNow() const { return footOn_ && foot_.State() == OnFoot::Where::Foot; }
+    bool InCar() const { return !footOn_ || foot_.State() == OnFoot::Where::Seated; }
+
+    void InitFoot(bool have, const float pose[4], float ground)
+    {
+        footOn_ = have;
+        worldMarks_.clear();
+        worldMarkAt_ = 0;
+        grenade_ = Grenade();
+        flash_ = 0;
+        mouseX_ = mouseY_ = 0;
+        shotLog_ = footLog_ = 0;
+        if (!have) {
+            Log("On foot: no character (model file, animations or AnimationLookup.txt not read)");
+            return;
+        }
+        foot_.sensitivity = float(g.turn) * 0.01f;
+        foot_.GiveAllGuns();
+        const float feet[3] = { pose[0], ground, pose[2] };
+        foot_.Place(feet, pose[3]);
+        if (carOn_ && carVehicle_ && carVehicle_->hasSeat) {
+            foot_.SitIn();
+            Log("On foot: in the car, driver's seat (%.2f, %.2f, %.2f); key %u gets out", carVehicle_->seat[0],
+                carVehicle_->seat[1], carVehicle_->seat[2], ControlVk(0x26));
+        }
+        Log("On foot: model %d, shadow %d; groups: %s", foot_.Character().model, foot_.Character().shadowModel,
+            city_.actorInfo.empty() ? "none" : city_.actorInfo.c_str());
+    }
+
+    // The frame of the clips' root tracks: the car's axes, the point under
+    // the driver's seat.
+    void SeatFrame(const float body[16], float seat[16]) const
+    {
+        memcpy(seat, body, 16 * sizeof(float));
+        const float* s = carVehicle_->seat;
+        const float y = s[1] - OnFoot::kSeatRoot;
+        for (int k = 0; k < 3; ++k) seat[12 + k] = body[12 + k] + s[0] * body[k] + y * body[4 + k] + s[2] * body[8 + k];
+    }
+
+    void GetInOrOut()
+    {
+        if (!carOn_ || !carVehicle_ || !carVehicle_->hasSeat) return;
+        float seat[16];
+        SeatFrame(&carBody_.matrix[0][0], seat);
+        if (foot_.State() == OnFoot::Where::Seated) {
+            foot_.BeginExit(seat, carBody_.vel);
+            Log("On foot: getting out (%s)", foot_.lastClip.c_str());
+        } else if (foot_.State() == OnFoot::Where::Foot) {
+            // How near the player must be is a stand-in: 2.5 m of the door.
+            float door[3];
+            foot_.DoorPoint(seat, door);
+            const float dx = door[0] - foot_.pos[0], dy = door[1] - foot_.pos[1], dz = door[2] - foot_.pos[2];
+            if (dx * dx + dz * dz > 2.5f * 2.5f || std::fabs(dy) > 1.5f) return;
+            foot_.BeginEnter(seat);
+            Log("On foot: getting in (%s)", foot_.lastClip.c_str());
+        }
+    }
+
+    // The mouse turns the view on foot (controls 0x2e / 0x2f), while the
+    // window has the focus; the pointer is kept in its middle.
+    void MouseLook(bool on)
+    {
+        if (on == mouseLook_) return;
+        mouseLook_ = on;
+        ShowCursor(on ? FALSE : TRUE);
+    }
+    void FootMouse()
+    {
+        const bool want = OnFootNow() && !free_ && GetForegroundWindow() == g.hwnd;
+        if (!want) {
+            MouseLook(false);
+            return;
+        }
+        RECT rc;
+        GetClientRect(g.hwnd, &rc);
+        POINT mid = { (rc.right - rc.left) / 2, (rc.bottom - rc.top) / 2 }, at;
+        ClientToScreen(g.hwnd, &mid);
+        if (mouseLook_ && GetCursorPos(&at)) {
+            mouseX_ += float(at.x - mid.x);
+            mouseY_ += float(at.y - mid.y);
+        }
+        SetCursorPos(mid.x, mid.y);
+        MouseLook(true);
+    }
+
+    // A key of the profile is down; the window's messages name the keypad's
+    // and the left / right keys otherwise than the key map's codes.
+    bool FootKey(UINT vk) const
+    {
+        static const UINT kAlias[][2] = { { VK_LCONTROL, VK_CONTROL }, { VK_RCONTROL, VK_CONTROL }, { VK_LSHIFT, VK_SHIFT },
+                                          { VK_RSHIFT, VK_SHIFT }, { VK_LMENU, VK_MENU }, { VK_LEFT, VK_NUMPAD4 },
+                                          { VK_RIGHT, VK_NUMPAD6 }, { VK_UP, VK_NUMPAD8 }, { VK_DOWN, VK_NUMPAD2 },
+                                          { VK_CLEAR, VK_NUMPAD5 } };
+        if (!vk || vk > 255) return false;
+        if (held_[vk]) return true;
+        for (const auto& a : kAlias)
+            if (a[0] == vk && held_[a[1]]) return true;
+        return false;
+    }
+
+    bool IsFootControl(UINT vk) const
+    {
+        for (int id : { 0x30, 0x31, 0x32, 0x33, 0x34, 0x36 })
+            if (ControlVk(id) == vk) return true;
+        for (int id : { 0x29, 0x2a, 0x2c, 0x2d })
+            if (AxisVk(id, 0) == vk || AxisVk(id, 1) == vk) return true;
+        return false;
+    }
+
+    // One 1/120 s tick of the player, after the car's.
+    void StepFoot()
+    {
+        if (!footOn_) return;
+        if (flash_ > 0) --flash_;
+        StepGrenade();
+        if (!OnFootNow()) {
+            if (!carVehicle_) return;
+            float seat[16];
+            SeatFrame(&carBody_.matrix[0][0], seat);
+            foot_.TickVehicle(seat);
+            return;
+        }
+        FootInput in;
+        if (!free_) {
+            auto axis = [&](int id) { return (FootKey(AxisVk(id, 1)) ? 1.0f : 0.0f) - (FootKey(AxisVk(id, 0)) ? 1.0f : 0.0f); };
+            in.move = axis(0x29);
+            in.strafe = axis(0x2a);
+            in.lookX = axis(0x2c);
+            in.lookY = -axis(0x2d);  // bind 0 is numpad 8 (up)
+            in.draw = FootKey(ControlVk(0x30));
+            // The left button fires too (program addition; the default key
+            // is the keypad's 5).
+            in.shoot = FootKey(ControlVk(0x31)) || (mouseLook_ && (GetAsyncKeyState(VK_LBUTTON) & 0x8000));
+            in.toggle = FootKey(ControlVk(0x32));
+            in.reload = FootKey(ControlVk(0x33));
+            in.jump = FootKey(ControlVk(0x34));
+            in.crouch = FootKey(ControlVk(0x36));
+            in.mouseX = mouseX_, in.mouseY = mouseY_;
+        }
+        mouseX_ = mouseY_ = 0;
+        std::vector<FootObstacle> boxes;
+        if (carOn_)
+            for (const VehicleData::Shape& s : carShapes_) {
+                if (s.type != 0) continue;
+                FootObstacle o;
+                MatMul4(s.local, &carBody_.matrix[0][0], o.matrix);
+                memcpy(o.half, s.size, sizeof(o.half));
+                memcpy(o.vel, carBody_.vel, sizeof(o.vel));
+                boxes.push_back(o);
+            }
+        const int gun = foot_.gun, jump = foot_.JumpState(), crouch = foot_.CrouchState();
+        const bool swim = foot_.Swimming(), dead = foot_.dead;
+        foot_.Tick(in, boxes);
+        if ((gun != foot_.gun || jump != foot_.JumpState() || crouch != foot_.CrouchState() || swim != foot_.Swimming() ||
+             dead != foot_.dead) && footLog_ < 400) {
+            ++footLog_;
+            Log("On foot: gun %d, jump %d, crouch %d%s%s, health %.2f, clip %s, at (%.2f %.2f %.2f) v (%.2f %.2f %.2f)",
+                foot_.gun, foot_.JumpState(), foot_.CrouchState(), foot_.Swimming() ? ", swimming" : "",
+                foot_.dead ? ", dead" : "", foot_.health, foot_.lastClip.c_str(), foot_.pos[0], foot_.pos[1], foot_.pos[2],
+                foot_.velocity[0], foot_.velocity[1], foot_.velocity[2]);
+        }
+        for (const FootShot& s : foot_.shots) Fire(s);
+        foot_.shots.clear();
+    }
+
+    float Random()  // -1..1
+    {
+        markRng_ = markRng_ * 1103515245u + 12345u;
+        return float((markRng_ >> 8) & 0xffff) / 32767.5f - 1.0f;
+    }
+
+    // 0x5277a0 -> 0x527ad0: the bullets: the shotgun's five pellets spread
+    // by 0.045 per axis; a ray of the gun's range + 1 m; a mark of 0.07 on
+    // the world, or the car's marks and a push of mass x 8 x damage (at most
+    // 300). Left out: sounds, shells, splashes, smashing props, tyres.
+    void Fire(const FootShot& shot)
+    {
+        const GunType& gun = GunInfo(shot.gun);
+        if (shot.gun == 8) {  // the grenade launcher
+            grenade_ = Grenade();
+            grenade_.on = true;
+            for (int k = 0; k < 3; ++k) grenade_.pos[k] = shot.from[k], grenade_.vel[k] = shot.dir[k] * 30.0f;
+            grenade_.vel[1] += 2.0f;
+        } else {
+            flash_ = 5;
+        }
+        int world = 0, car = 0;
+        float nearest = 0;
+        for (int p = 0; p < gun.pellets && shot.gun != 8; ++p) {
+            float d[3], n = 0;
+            for (int k = 0; k < 3; ++k) {
+                d[k] = shot.dir[k] + (gun.pellets > 1 ? 0.045f * Random() : 0.0f);
+                n += d[k] * d[k];
+            }
+            for (float& x : d) x /= std::sqrt(n);
+            CollisionWorld::Hit hit;
+            const bool any = collision_.Cast(&loader_.City().ground, shot.from, d, gun.range + 1.0f, hit);
+            const float reach = any ? hit.distance : gun.range + 1.0f;
+            if (BulletCar(shot.from, d, reach, shot.gun)) {
+                ++car;
+            } else if (any) {
+                ++world;
+                nearest = hit.distance;
+                float at[3];
+                for (int k = 0; k < 3; ++k) at[k] = shot.from[k] + d[k] * hit.distance;
+                WorldMark(at, hit.normal);
+            }
+        }
+        if (shotLog_ < 200) {
+            ++shotLog_;
+            Log("Shot: gun %d (%d left, %d spare): %d on the car, %d on the world (%.1f m)", shot.gun,
+                foot_.guns[shot.gun].loaded, foot_.guns[shot.gun].ammo, car, world, nearest);
+        }
+    }
+
+    // A bullet against the car's shapes; its marks as key B makes them.
+    bool BulletCar(const float from[3], const float dir[3], float reach, int gun)
+    {
+        if (!carOn_ || !carVehicle_) return false;
+        float best = reach;
+        bool hit = false;
+        for (size_t i = 0; i < carShapes_.size(); ++i) {
+            const VehicleData::Shape& s = carShapes_[i];
+            if (s.type != 0 || (i == 0 && carShapes_.size() > 1)) continue;  // 0: the box around the others
+            float m[16];
+            MatMul4(s.local, &carBody_.matrix[0][0], m);
+            float t0 = 0, t1 = best;
+            for (int k = 0; k < 3 && t0 <= t1; ++k) {
+                float o = 0, d = 0;
+                for (int j = 0; j < 3; ++j) o += (from[j] - m[12 + j]) * m[4 * k + j], d += dir[j] * m[4 * k + j];
+                if (std::fabs(d) < 1e-7f) {
+                    if (std::fabs(o) > s.size[k]) t1 = -1;
+                    continue;
+                }
+                float a = (-s.size[k] - o) / d, b = (s.size[k] - o) / d;
+                if (a > b) std::swap(a, b);
+                t0 = std::max(t0, a), t1 = std::min(t1, b);
+            }
+            if (t0 <= t1 && t0 < best) best = t0, hit = true;
+        }
+        if (!hit) return false;
+        const float* b = &carBody_.matrix[0][0];
+        float at[3], local[3], push[3], turn[3], arm[3];
+        const float impulse = std::min(300.0f, carBody_.mass * 8.0f * GunDamage(gun, best));
+        for (int k = 0; k < 3; ++k) at[k] = from[k] + dir[k] * best, arm[k] = at[k] - b[12 + k], push[k] = dir[k] * impulse;
+        for (int k = 0; k < 3; ++k) local[k] = arm[0] * b[4 * k] + arm[1] * b[4 * k + 1] + arm[2] * b[4 * k + 2];
+        for (int k = 0; k < 3; ++k) turn[k] = arm[(k + 1) % 3] * push[(k + 2) % 3] - arm[(k + 2) % 3] * push[(k + 1) % 3];
+        const float linear[4] = { push[0], push[1], push[2], 0 }, angular[4] = { turn[0], turn[1], turn[2], 0 };
+        carBody_.ApplyImpulse(linear, angular);
+        if (!carVehicle_->markPoints.empty() && !damage_.records.empty())
+            carMarks_.Hit(*carVehicle_, markPool_, damage_.records, damage_.recordPart, local, carDrawBody_);
+        return true;
+    }
+
+    // A bullet hole on the world: the cars' mark quad (marks.cpp) with the
+    // size 0x4f3b00 is given, 0.07; the newest 64 stay (stand-in).
+    void WorldMark(const float at[3], const float normal[3])
+    {
+        const float up[3] = { 0, std::fabs(normal[1]) > 0.9f ? 0.0f : 1.0f, std::fabs(normal[1]) > 0.9f ? 1.0f : 0.0f };
+        float a[3], b[3], n = 0;
+        for (int k = 0; k < 3; ++k) a[k] = normal[(k + 1) % 3] * up[(k + 2) % 3] - normal[(k + 2) % 3] * up[(k + 1) % 3], n += a[k] * a[k];
+        if (n < 1e-8f) return;
+        for (float& x : a) x /= std::sqrt(n);
+        for (int k = 0; k < 3; ++k) b[k] = normal[(k + 1) % 3] * a[(k + 2) % 3] - normal[(k + 2) % 3] * a[(k + 1) % 3];
+        MarkVertex q[4] = {};
+        for (int c = 0; c < 4; ++c) {
+            const float x = c & 1 ? -0.035f : 0.035f, y = c & 2 ? -0.035f : 0.035f;
+            for (int k = 0; k < 3; ++k) q[c].pos[k] = at[k] + normal[k] * 0.01f + a[k] * x + b[k] * y, q[c].normal[k] = normal[k];
+            q[c].uv[0] = c & 1 ? 0.0f : 1.0f;
+            q[c].uv[1] = c & 2 ? 0.0f : 1.0f;
+            for (float& v : q[c].colour) v = 1.0f;
+        }
+        const size_t slot = (worldMarkAt_++ % 64) * 4;
+        if (worldMarks_.size() < slot + 4) worldMarks_.resize(slot + 4);
+        std::copy(q, q + 4, worldMarks_.begin() + int(slot));
+    }
+    void AddWorldMarks(std::vector<CityRenderer::MarkSet>& sets) const
+    {
+        if (worldMarks_.empty()) return;
+        CityRenderer::MarkSet s;
+        for (int k = 0; k < 16; ++k) s.world[k] = k % 5 == 0 ? 1.0f : 0.0f;
+        s.quads = worldMarks_;
+        sets.push_back(std::move(s));
+    }
+
+    // Stand-in: the launcher's grenade (the game's object [0x8ac450] is not
+    // decoded): 30 m/s, the fall of the air movement, gone at the first hit,
+    // where it pushes the car within 6 m. No explosion is drawn.
+    struct Grenade { bool on = false; float pos[3] = {}, vel[3] = {}; int age = 0; };
+    void StepGrenade()
+    {
+        if (!grenade_.on) return;
+        const float h = 1.0f / 120.0f;
+        grenade_.vel[1] -= 0.125f;
+        const float v = std::sqrt(grenade_.vel[0] * grenade_.vel[0] + grenade_.vel[1] * grenade_.vel[1] + grenade_.vel[2] * grenade_.vel[2]);
+        const float d[3] = { grenade_.vel[0] / v, grenade_.vel[1] / v, grenade_.vel[2] / v };
+        CollisionWorld::Hit hit;
+        bool end = collision_.Cast(&loader_.City().ground, grenade_.pos, d, v * h, hit);
+        if (!end && carOn_) end = BulletCar(grenade_.pos, d, v * h, 8);
+        for (int k = 0; k < 3; ++k) grenade_.pos[k] += d[k] * (end && hit.distance > 0 ? hit.distance : v * h);
+        if (!end && ++grenade_.age < 1200) return;
+        grenade_.on = false;
+        if (end && hit.distance > 0) WorldMark(grenade_.pos, hit.normal);
+        Log("Grenade: hit at (%.2f %.2f %.2f) after %.2f s", grenade_.pos[0], grenade_.pos[1], grenade_.pos[2], grenade_.age * h);
+        if (!carOn_) return;
+        float away[3], r = 0;
+        for (int k = 0; k < 3; ++k) away[k] = carBody_.pos[k] - grenade_.pos[k], r += away[k] * away[k];
+        r = std::sqrt(r);
+        if (r > 6.0f || r < 0.01f) return;
+        const float push = carBody_.mass * 5.0f * (1.0f - r / 6.0f);
+        const float linear[4] = { away[0] / r * push, std::fabs(away[1]) / r * push + push * 0.5f, away[2] / r * push, 0 };
+        carBody_.ApplyImpulse(linear, nullptr);
+    }
+
+    void DrawFoot(float f)
+    {
+        if (!footOn_) return;
+        float world[16], gunWorld[16];
+        std::vector<float> skin;
+        int gun = -1;
+        foot_.Draw(f, world, skin, gun, gunWorld);
+        std::vector<CityRenderer::ActorItem> items;
+        auto item = [&](int model, const float* m) {
+            CityRenderer::ActorItem i;
+            i.model = model;
+            memcpy(i.world, m, sizeof(i.world));
+            items.push_back(i);
+        };
+        if (gun >= 0) {
+            item(gun, gunWorld);
+            // Stand-in: the flash (models 10..12) at the end of the gun's
+            // box; which gun has which is not decoded.
+            const MdpcPackage* guns = loader_.FirstPackageOf("Guns\\Guns.Cpr");
+            if (flash_ > 0 && guns && size_t(gun) < guns->models.size()) {
+                float top = -9, front = 9;
+                for (const auto& c : guns->models[size_t(gun)].box) top = std::max(top, c[1]), front = std::min(front, c[2]);
+                float m[16];
+                memcpy(m, gunWorld, sizeof(m));
+                for (int k = 0; k < 3; ++k) m[12 + k] += (top - 0.03f) * gunWorld[4 + k] + front * gunWorld[8 + k];
+                item(gun == 4 ? 11 : GunInfo(foot_.gun < 0 ? 0 : foot_.gun).automatic ? 12 : 10, m);
+            }
+        }
+        if (grenade_.on) {
+            float m[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, grenade_.pos[0], grenade_.pos[1], grenade_.pos[2], 1 };
+            item(9, m);
+        }
+        city_.SetActor(true, world, skin, items);
+    }
+
+    OnFoot foot_;
+    bool footOn_ = false, mouseLook_ = false;
+    float mouseX_ = 0, mouseY_ = 0;
+    int flash_ = 0, shotLog_ = 0, footLog_ = 0;
+    Grenade grenade_;
+    std::vector<MarkVertex> worldMarks_;
+    size_t worldMarkAt_ = 0;
 
     float carTable_[kHandlingKeys] = {};
     CollisionWorld collision_;
@@ -3883,6 +4303,7 @@ private:
     bool free_ = false;
     float startEye_[3] = {}, startYaw_ = 0, startPitch_ = 0;
     float freeEye_[3] = {}, freeYaw_ = 0, freePitch_ = 0;
+    float shownEye_[3] = {}, shownYaw_ = 0, shownPitch_ = 0;  // the last frame's view
     long long lastFrame_ = 0;
     double levelTime_ = 0;  // seconds since the first frame (animated materials)
     LevelLoader loader_;

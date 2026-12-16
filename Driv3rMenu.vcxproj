@@ -83,6 +83,8 @@
     <ClCompile Include="main.cpp" />
     <ClCompile Include="city.cpp" />
     <ClCompile Include="mdpc.cpp" />
+    <ClCompile Include="anim.cpp" />
+    <ClCompile Include="onfoot.cpp" />
     <ClCompile Include="treeshadow.cpp" />
     <ClCompile Include="carworld.cpp" />
     <ClCompile Include="marks.cpp" />
@@ -107,6 +109,8 @@
     <ClInclude Include="level.h" />
     <ClInclude Include="city.h" />
     <ClInclude Include="mdpc.h" />
+    <ClInclude Include="anim.h" />
+    <ClInclude Include="onfoot.h" />
     <ClInclude Include="treeshadow.h" />
     <ClInclude Include="carworld.h" />
     <ClInclude Include="marks.h" />

@@ -117,6 +117,17 @@ struct VehicleDraw
     std::vector<float> exhausts;
 };
 
+// The player on foot (BOOT_TO_MENU.md section 106): the mission's model file
+// (Missions\missionNN.dam, package uid 0x23), the character's model and its
+// shadow volume model (UPXD, anim.h), and the guns' package
+// (Guns\Guns.Cpr, uid 0x39: models 0..8 are the guns).
+struct ActorDraw
+{
+    const MdpcPackage* package = nullptr;
+    const MdpcPackage* guns = nullptr;
+    int model = 0, shadowModel = -1;
+};
+
 class CityRenderer
 {
 public:
@@ -128,7 +139,20 @@ public:
     // shadow materials; nullptr: no tree shadows).
     // vehicle: the player's vehicle (nullptr: none).
     bool Upload(const std::vector<MdpcPackage>& packages, size_t first, size_t end, const CityPlacement& city,
-                const MdpcPackage* sky = nullptr, const MdpcPackage* sfx = nullptr, const VehicleDraw* vehicle = nullptr);
+                const MdpcPackage* sky = nullptr, const MdpcPackage* sfx = nullptr, const VehicleDraw* vehicle = nullptr,
+                const ActorDraw* actor = nullptr);
+    // The player on foot from the next Draw: the World (row vectors) and the
+    // skinning matrices (bind inverse x pose, row vectors, 16 floats per
+    // bone; 0x446040), and the models of the guns' package to draw: the gun
+    // held, its flash, a grenade (one of each model).
+    struct ActorItem
+    {
+        int model = -1;
+        float world[16] = {};
+    };
+    void SetActor(bool visible, const float world[16], const std::vector<float>& skin,
+                  const std::vector<ActorItem>& items);
+    std::string actorInfo;  // the character's drawn groups per effect ("": none)
     // The player's vehicle moved: the parts' World (VehicleDraw::parts order,
     // 16 floats each), from the next Draw; hidden (optional, one per part):
     // nonzero leaves the part out (a burst tyre's wheel, an unused rim, a
@@ -303,9 +327,14 @@ private:
         // its dent (object +0x70).
         const float* world = nullptr;
         const float* damage = nullptr;
+        // The character: its skinning matrices (transposed, one per bone); a
+        // gun: the submesh's matrix is used.
+        const std::vector<D3DMATRIX>* skin = nullptr;
+        bool submesh = false;
     };
     struct Effect
     {
+        const char* bones = nullptr;  // g_mWorldMatrixArray (float3x4 [22])
         ID3DXEffect* fx = nullptr;
         const char* world = nullptr;  // D3DXHANDLEs
         const char* alpha = nullptr;
@@ -440,6 +469,8 @@ private:
     IDirect3DVertexDeclaration9* decl_ = nullptr;
     // Declaration index 5 (0x5d099b, 60 bytes: the vehicles) and the one set.
     IDirect3DVertexDeclaration9* decl5_ = nullptr;
+    // Declaration index 6 (0x5d0b03, 64 bytes: the skinned characters).
+    IDirect3DVertexDeclaration9* decl6_ = nullptr;
     IDirect3DVertexDeclaration9* decl3_ = nullptr;  // declaration index 3 (the screen quads)
     // The particles' declaration (80 bytes, the traced one; SmokeVertex).
     IDirect3DVertexDeclaration9* smokeDecl_ = nullptr;
@@ -458,6 +489,16 @@ private:
     std::vector<uint8_t> vehicleHidden_;    // per vehicleParts_ entry (SetVehiclePose)
     std::vector<float> vehicleDamage_;      // per vehicleWorlds_ entry (SetVehicleDamage)
     float vehicleColour_[3] = {};
+    // The character (SetActor): its body and shadow model, then one instance
+    // per gun model; -1: none.
+    int actorBody_ = -1, actorShadow_ = -1;
+    std::vector<int> actorGuns_;
+    bool actorVisible_ = false;
+    float actorWorld_[16] = {};
+    std::vector<float> actorGunWorlds_;  // 16 per gun model
+    std::vector<int> actorItems_;        // the gun models drawn
+    std::vector<D3DMATRIX> actorSkin_;
+    const std::vector<D3DMATRIX>* drawSkin_ = nullptr;  // the drawn object's bones (BindGroup)
     float drawDamage_ = 0;  // the drawn object's +0x70 (BindGroup)
     IDirect3DTexture9* white_ = nullptr;
     std::vector<Package> packages_;
@@ -509,7 +550,7 @@ private:
     IDirect3DVertexBuffer9* skidVb_ = nullptr;
     // Damage marks: two triangles per quad, at most the pool's 20 buffers x 16
     // quads per frame.
-    static const UINT kMarkVertices = 20 * 16 * 6;
+    static const UINT kMarkVertices = (20 * 16 + 64) * 6;  // the cars' buffers and the 64 bullet holes on the world
     std::vector<MarkSet> markSets_;
     Package::Group markGroup_[2];
     IDirect3DVertexBuffer9* markVb_ = nullptr;

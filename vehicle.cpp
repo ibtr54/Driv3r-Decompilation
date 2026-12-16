@@ -62,6 +62,10 @@ bool ReadUpvh(const std::vector<uint8_t>& d, size_t up, size_t size, VehicleData
         uint16_t type = U16(d, r), ref = U16(d, r + 0x12);
         if (type == 3 && U16(d, r + 2) == 6 && U16(d, r + 0x16) < npoints)
             for (int k = 0; k < 3; ++k) v.exhausts.push_back(F32(d, points + U16(d, r + 0x16) * 0x10 + k * 4));
+        if (type == 3 && U16(d, r + 2) == 0xa && U16(d, r + 0x16) < npoints && !v.hasSeat) {
+            for (int k = 0; k < 3; ++k) v.seat[k] = F32(d, points + U16(d, r + 0x16) * 0x10 + k * 4);
+            v.hasSeat = true;
+        }
         if (type == 8 && U16(d, r + 2) == 0x48 && !rimFound) {  // 0x5139f0: the first match
             rimFound = true;
             v.rim = (ref >> 8) == 0xfc ? ref & 0xff : -1;

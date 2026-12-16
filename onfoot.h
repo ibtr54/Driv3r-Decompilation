@@ -1,0 +1,222 @@
+// The player on foot (BOOT_TO_MENU.md section 106): the character's actions
+// and their animations, the movement, the guns.
+//
+// From the game's code:
+//   0x4c6420  the player's controls -> the locomotion 0x449ff0, the weapon
+//             handler 0x444b80, jump and crouch / roll
+//   0x449ff0  locomotion: both axes smoothed by 0.1 per tick, eight sectors
+//             (0x449e20) with a walking action (0.01..0.5) and a running one
+//             (0.5..4); it asks for the velocity (-x, 0, y) (7 - 3 |x| / 120)
+//             / 120 per tick; the turn 0x44a310 x 0.00488692 per tick
+//   0x4c4310  takes that velocity when no jump runs (swimming: x 0.1, x 0.4
+//             forwards); 0x4c2a90 clears it while crouched or rolling
+//   0x4c39e0  play an action: refused while a running one has at least its
+//             priority (table 0x7a1688)
+//   0x4c4c40  movement: the asked velocity, or without one the clip's root
+//             motion, turned by the heading; in the air the vertical speed
+//             loses 0.125 m/s per tick, above 5 m/s x 0.995 per tick
+//   0x4c2400 / 0x4c2520 / 0x4c0670  the jumps and their states
+//   0x4c2a90  crouch and roll
+//   0x4c55e0  the ground under the feet, steps down and falling
+//   0x4c0ae0  the damage of a fall
+//   0x4d4f70  the weapon table; 0x4d5950 / 0x4d5980 fire and reload
+// Stand-ins are marked where they are.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "anim.h"
+#include "collision.h"
+
+// The weapon table (0x4d4f70: 11 records of 0x2c bytes and the damage by
+// distance, 5 floats each; 0x4d5770 picks the first band whose limit is
+// beyond the distance: 10, 50, 100, 150, 200 m, none further). Types 0..8
+// are the guns; their model in Guns\Guns.Cpr has the same number.
+struct GunType
+{
+    int clip;          // +0x04
+    int maxAmmo;       // +0x0c
+    int carry;         // +0x18: 3 single right, 5 two-hander, 6 rifle, 8 grenade launcher
+    int model;         // +0x1c
+    float range;       // +0x20, metres
+    float interval;    // +0x24, seconds between shots
+    bool automatic;    // +0x28
+    float damage[5];   // share of the full health per bullet
+    int pellets;       // 0x5277a0: 5 for type 4, else 1
+};
+constexpr int kGuns = 9;
+const GunType& GunInfo(int type);
+float GunDamage(int type, float distance);
+
+// The eAct_ numbers used here (the table at 0x7a1688 is indexed by them).
+enum FootAction
+{
+    kActIdle = 2, kActWalk = 4, kActWalkBack = 5, kActRun = 6, kActRunBack = 7,
+    kActTurnLeft = 8, kActTurnRight = 9, kActStepRight = 10, kActStepLeft = 11,
+    kActRunJump = 12, kActRunLand = 13, kActRunAir = 14, kActJumpStart = 15, kActJumpAir = 17, kActJumpLand = 18,
+    kActCrouch = 0x24, kActStandUp = 0x25, kActRollStart = 0x26, kActRollContinue = 0x27,
+    kActRollEnd = 0x28, kActRollAbort = 0x29,
+    kActDieFall = 0x34, kActDieFallGetUp = 0x35, kActHitByCar = 0x36,
+    kActEnterReach = 0x39, kActEnterSeated = 0x3d,
+    kActExitStart = 0x43, kActExitSlam = 0x45,
+    kActBale1 = 0x59, kActBale2 = 0x5a, kActBale3 = 0x5b, kActBale4 = 0x5c,
+    kActReachIn = 0x84, kActPullOut = 0x85, kActReachIn2 = 0x86, kActPullOut2 = 0x87,
+    kActReload = 0x8a,
+};
+const char* FootActionName(int action);  // the lookup's name, "" when not listed
+
+struct FootInput
+{
+    float strafe = 0, move = 0;    // controls 0x2a, 0x29 (-1..1; right, forward)
+    float lookX = 0, lookY = 0;    // controls 0x2c, 0x2d (right, up)
+    float mouseX = 0, mouseY = 0;  // controls 0x2e, 0x2f: counts since the last tick
+    bool jump = false, crouch = false, draw = false, shoot = false, toggle = false, reload = false;
+};
+
+// A box the character cannot enter (the player's car): row-vector matrix.
+struct FootObstacle
+{
+    float matrix[16];
+    float half[3];
+    float vel[3];
+};
+
+struct FootShot
+{
+    int gun;
+    float from[3], dir[3];
+};
+
+class OnFoot
+{
+public:
+    // dam: the mission's model file, for "tanner"; the clip bank and lookup.
+    bool Init(const std::vector<uint8_t>& dam, const std::vector<uint8_t>& bank, const std::vector<uint8_t>& lookup,
+              const CollisionWorld* world, const CityGround* ground, float waterHeight);
+    bool Ready() const { return ready_; }
+    const CharacterData& Character() const { return character_; }
+
+    void Place(const float feet[3], float heading);
+    // One 1/120 s tick on foot.
+    void Tick(const FootInput& in, const std::vector<FootObstacle>& obstacles);
+
+    // In a vehicle. seat: the car's axes (rows) and the point on the car's
+    // y axis kSeatRoot below the driver's seat point (part type 3, id 10:
+    // 0x4ccd70), the frame of the sedan clips' root tracks.
+    void SitIn();                                              // seated at once
+    void BeginEnter(const float seat[16]);                     // the door, then in (0x4cf720: 0x39..0x3d)
+    void BeginExit(const float seat[16], const float vel[3]);  // 0x43..0x45, or out of a moving car 0x59..0x5c
+    void TickVehicle(const float seat[16]);
+    enum class Where { Foot, Entering, Seated, Leaving };
+    Where State() const { return where_; }
+    // Where the entering clips start, in the world.
+    void DoorPoint(const float seat[16], float out[3]) const;
+    static constexpr float kSeatRoot = 0.57f;  // the seated clips' root height
+
+    // Plays the clips of the character's lookup lines one after the other
+    // (program addition); nullptr: not possible now.
+    const char* ShowNext();
+
+    // The frame's draw: between the last two ticks by f.
+    void Draw(float f, float world[16], std::vector<float>& skin, int& gunModel, float gunWorld[16]) const;
+    void Camera(float f, float eye[3], float& yaw, float& pitch) const;  // stand-in, see onfoot.cpp
+    void Aim(float from[3], float dir[3]) const;
+
+    std::vector<FootShot> shots;     // fired since the last clear
+    float pos[3] = {}, heading = 0, pitch = 0;
+    float velocity[3] = {};          // m/s, world
+    float health = 1.0f;
+    float sensitivity = 0.5f;        // the profile's look sensitivity (+0x17c) x 0.01
+    bool dead = false;
+
+    struct Gun { int loaded = 0, ammo = 0, cooldown = 0; bool owned = false; };
+    Gun guns[kGuns];
+    int gun = -1;                    // in the hand
+    // Every type with its full ammunition (program addition; the game gives
+    // them through the missions and pickups).
+    void GiveAllGuns();
+    int Action() const { return body_.action; }
+    int JumpState() const { return jump_; }
+    int CrouchState() const { return crouch_; }
+    bool Swimming() const { return swim_; }
+    bool Reloading() const { return reloading_; }
+    std::string lastClip;
+
+private:
+    struct Play
+    {
+        ClipBinding clip;
+        uint32_t flags = 0;
+        float t = 0;
+        int action = 0;
+        bool Done() const;
+        float Time() const;
+        void Advance(float dt);
+    };
+    bool MakePlay(int act, Play& out) const;
+    bool PlayBody(int act, bool force = false);
+    bool PlayOver(int act);
+    void Start(const Play& p);
+    void BodyPose(Pose& out) const;
+    void FullPose(Pose& out) const;
+    void RootStep(float out[3]);
+    void Locomotion(const FootInput& in);
+    void JumpTick(const FootInput& in);
+    void CrouchTick(bool held);
+    void GunTick(const FootInput& in);
+    void Fall();
+    void Collide(const std::vector<FootObstacle>& obstacles);
+    bool Ground(float& height) const;
+    void Commit();
+    const char* Carry() const;
+    void Hurt(float amount);
+    void BarrelPitch(const char* set, bool crouched, float out[5]) const;
+    void DropGun();
+
+    bool ready_ = false;
+    CharacterFile file_;
+    CharacterData character_;
+    const Skeleton* skeleton_ = nullptr;
+    AnimBank bank_;
+    AnimLookup lookup_;
+    const CollisionWorld* world_ = nullptr;
+    const CityGround* ground_ = nullptr;
+    float water_ = -1000;
+
+    Where where_ = Where::Foot;
+    Play body_;
+    Pose from_ = {};              // the pose the running clip fades in from
+    float fade_ = 1;
+    Play over_;                   // draw, reload
+    bool overOn_ = false;
+    float overWeight_ = 0;
+    float axis_[2] = {};          // controller +0x4a0 / +0x498: smoothed strafe, move
+    float ramp_[2] = { 1, 1 };    // +0x4a8 / +0x4ac
+    float want_[2] = {};          // +0x14e4 / +0x14ec: the asked velocity x / z, metres per tick
+
+    int jump_ = 0, jumpKind_ = 0, air_ = 0, land_ = 0;  // +0x1660, +0x1664, +0x166c, +0x1670
+    float drop_ = 0;              // +0x169c
+    bool jumpHeld_ = false, swim_ = false;
+    // +0x170c, +0x171c, +0x1720, +0x1724, +0x1728
+    int crouch_ = 0, rollStart_ = kActRollStart, rollEnd_ = kActRollEnd, rollAbort_ = kActRollAbort, rollWait_ = 0;
+
+    int switch_ = 0, target_ = -1, lastGun_ = 0;  // 0 none, 1 reaching in, 2 pulling out
+    bool reloading_ = false, toggleHeld_ = false, drawHeld_ = false, shootHeld_ = false, reloadHeld_ = false;
+    int aimTicks_ = 0;            // +0x1738: 1..240 after a shot
+    float aimWeight_ = 0, recoil_ = 1;
+    float barrel_[2][2][5] = {};  // [two-handed][crouched]: the barrel's pitch at -1, -0.5, 0, 0.5, 1
+
+    float seat_[16] = {};
+    int step_ = 0;
+    bool bale_ = false;
+    float offset_[4] = {}, offsetLeft_ = 0;  // getting in: from where the player stood to the door (stand-in)
+    float baleVel_[3] = {};
+    size_t show_ = 0;
+    bool showing_ = false;
+
+    float swimLine_ = 1.25f;  // the surface above the feet while swimming
+    struct Shown { float world[16]; std::vector<float> skin; float gunWorld[16]; float pos[3]; float pitch, heading; };
+    Shown now_ = {}, before_ = {};
+};
