@@ -59,11 +59,11 @@ enum FootAction
     kActCrouch = 0x24, kActStandUp = 0x25, kActRollStart = 0x26, kActRollContinue = 0x27,
     kActRollEnd = 0x28, kActRollAbort = 0x29,
     kActDieFall = 0x34, kActDieFallGetUp = 0x35, kActHitByCar = 0x36,
-    kActEnterReach = 0x39, kActEnterSeated = 0x3d,
+    kActEnterReach = 0x39, kActEnterStart = 0x3c, kActEnterSeated = 0x3d,
     kActExitStart = 0x43, kActExitSlam = 0x45,
     kActBale1 = 0x59, kActBale2 = 0x5a, kActBale3 = 0x5b, kActBale4 = 0x5c,
     kActReachIn = 0x84, kActPullOut = 0x85, kActReachIn2 = 0x86, kActPullOut2 = 0x87,
-    kActReload = 0x8a,
+    kActReload = 0x8a, kActExitNoDoor = 0x9e,
 };
 const char* FootActionName(int action);  // the lookup's name, "" when not listed
 
@@ -110,13 +110,16 @@ public:
     // y axis kSeatRoot below the driver's seat point (part type 3, id 10:
     // 0x4ccd70), the frame of the sedan clips' root tracks.
     void SitIn();                                              // seated at once
-    void BeginEnter(const float seat[16]);                     // the door, then in (0x4cf720: 0x39..0x3d)
-    void BeginExit(const float seat[16], const float vel[3]);  // 0x43..0x45, or out of a moving car 0x59..0x5c
+    // open: the door is missing or already open.
+    void BeginEnter(const float seat[16], bool open);          // the door, then in (0x4cf720: 0x39..0x3d, open 0x3c, 0x3d)
+    // 0x43..0x45, open 0x43, 0x9e; or out of a moving car 0x59..0x5c
+    void BeginExit(const float seat[16], const float vel[3], bool open);
+    int VehicleStep() const { return step_; }  // the clip of getting in or out that runs, or the last one that did
     void TickVehicle(const float seat[16]);
     enum class Where { Foot, Entering, Seated, Leaving };
     Where State() const { return where_; }
     // Where the entering clips start, in the world.
-    void DoorPoint(const float seat[16], float out[3]) const;
+    void DoorPoint(const float seat[16], float out[3], bool open = false) const;
     static constexpr float kSeatRoot = 0.57f;  // the seated clips' root height
 
     // Plays the clips of the character's lookup lines one after the other
@@ -214,6 +217,7 @@ private:
 
     float seat_[16] = {};
     int step_ = 0;
+    bool open_ = false;  // the door, while getting out
     bool bale_ = false;
     float offset_[4] = {}, offsetLeft_ = 0;  // getting in: from where the player stood to the door (stand-in)
     float baleVel_[3] = {};

@@ -223,7 +223,9 @@ void Pedestrians::Add(int character, const float feet[3], float heading, bool de
     p.heading = p.before[3] = heading;
     p.maxSpeed = p.ownSpeed = 5.0f;
     p.maxAccel = p.ownAccel = 1.0f;
-    p.alert = true;
+    // 0x41a2b0 looks round for the seated drivers as well, so one who gets
+    // out knows of a gun from the first tick.
+    p.alert = p.look = true;
     // 0x4121a0 with kind 1
     const float here[2] = { feet[0], feet[2] };
     float least = 0;
@@ -262,10 +264,13 @@ bool Pedestrians::Near(const float at[3], float distance) const
 
 // 0x41a2b0 -> 0x41a300, every 21 ticks: at most 12 people within 3 m, or
 // within 32 m and 45 degrees of the way one looks (all around when alert).
-void Pedestrians::Neighbours(const PedPlayer& player)
+// fresh: only those who have not looked yet.
+void Pedestrians::Neighbours(const PedPlayer& player, bool fresh)
 {
     for (size_t i = 0; i < people.size(); ++i) {
         Pedestrian& p = people[i];
+        if (fresh && !p.look) continue;
+        p.look = false;
         p.seen.clear();
         const float nose[2] = { std::sin(p.heading), std::cos(p.heading) };
         auto see = [&](const float at[3], int who) {
@@ -583,6 +588,10 @@ void Pedestrians::Move(Pedestrian& p, const float wish[2])
             for (int k = 0; k < 2; ++k) a[k] = (h[k] * 0.707f + side[k] * s) * l;
         }
     }
+    if (p.contact) {  // 0x4d41f7: from a standstill again
+        p.speed = p.accel[0] = p.accel[1] = 0;
+        p.contact = false;
+    }
     Truncate(a, p.maxAccel);
     float v[2];
     for (int k = 0; k < 2; ++k) {
@@ -614,10 +623,12 @@ void Pedestrians::Collide(Pedestrian& p, const std::vector<PedVehicle>& cars)
 {
     static const float kHeights[3] = { 0.5f, 1.0f, 1.5f };
     const float start[3] = { p.pos[0], p.pos[1] + kHeights[tick_ % 3], p.pos[2] };
+    const float nose[2] = { std::sin(p.heading), std::cos(p.heading) };
     for (int i = 0; collision && i < 8; ++i) {
         const float a = float(i) * 0.785398163f, dir[3] = { std::sin(a), 0, std::cos(a) };
         CollisionWorld::Hit h;
         if (!collision->Ray(start, dir, kRadius, h) || std::fabs(h.normal[1]) >= 0.7f) continue;
+        if (dir[0] * nose[0] + dir[2] * nose[1] > 1e-5f) p.contact = true;  // 0x4c7f08
         p.pos[0] -= dir[0] * (kRadius - h.distance);
         p.pos[2] -= dir[2] * (kRadius - h.distance);
     }
@@ -633,6 +644,7 @@ void Pedestrians::Collide(Pedestrian& p, const std::vector<PedVehicle>& cars)
             const float dx = hx - std::fabs(l[0]), dz = hz - std::fabs(l[2]);
             const int axis = dx < dz ? 0 : 2;
             const float push = (axis == 0 ? dx : dz) * (l[axis] < 0 ? -1.0f : 1.0f);
+            if ((m[4 * axis] * nose[0] + m[4 * axis + 2] * nose[1]) * push < 0) p.contact = true;
             p.pos[0] += m[4 * axis] * push;
             p.pos[2] += m[4 * axis + 2] * push;
             // 0x4c5d50: faster than 15 m/s (the throw: as the player's)
@@ -678,7 +690,7 @@ void Pedestrians::Step(const float eye[3], const std::vector<PedVehicle>& cars, 
         gone = true;
     }
     Place(eye, cars, player);
-    if (gone || tick_ % 21 == 0) Neighbours(player);  // (gone: the indices moved)
+    Neighbours(player, !gone && tick_ % 21 != 0);  // (gone: the indices moved)
 
     std::vector<float> wishes(people.size() * 2);
     for (size_t i = 0; i < people.size(); ++i) {

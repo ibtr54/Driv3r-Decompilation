@@ -46,6 +46,7 @@ const ActionName kNames[] = {
     { 0x36, "Hit_By_Car" }, { 0x39, "Enter_Vehicle_ReachForDoor" }, { 0x3a, "Enter_Vehicle_OpenDoor" },
     { 0x3b, "Enter_Vehicle_ReadyToEnter" }, { 0x3c, "Enter_Vehicle_StartGettingIn" },
     { 0x3d, "Enter_Vehicle_EndGettingIn" }, { 0x43, "Exit_Vehicle_StartExit" }, { 0x44, "Exit_Vehicle_ReachForDoor" },
+    { 0x9e, "Exit_Vehicle_NoDoor" },
     { 0x45, "Exit_Vehicle_SlamDoorShut" }, { 0x59, "ExitVehicleBale1" }, { 0x5a, "ExitVehicleBale2" },
     { 0x5b, "ExitVehicleBale3" }, { 0x5c, "ExitVehicleBale4" }, { 0x84, "ReachIn" }, { 0x85, "PullOut" },
     { 0x86, "ReachIn_TwoHander" }, { 0x87, "PullOut_TwoHander" }, { 0x8a, "Reload" },
@@ -156,7 +157,7 @@ const char* OnFoot::Carry() const
 
 bool OnFoot::MakePlay(int act, Play& out) const
 {
-    const bool vehicle = act >= 0x39 && act <= 0x5c;
+    const bool vehicle = (act >= 0x39 && act <= 0x5c) || act == kActExitNoDoor;
     const char* condition = vehicle ? "Default" : swim_ ? "Swimming" : jump_ ? "Jumping" : crouch_ ? "Crouch" : "Default";
     // The sedan's clips for every car (stand-in: the game picks sports,
     // truck .. by the vehicle); the tumble after a jump out is under Default.
@@ -806,11 +807,11 @@ void OnFoot::SitIn()
     if (p.clip.Bind(bank_.Find("male_sedan_standard_pose"), *skeleton_)) Start(p);
 }
 
-void OnFoot::DoorPoint(const float seat[16], float out[3]) const
+void OnFoot::DoorPoint(const float seat[16], float out[3], bool open) const
 {
     float local[2] = { 0.77f, -0.66f };
     Play p;
-    if (ready_ && MakePlay(kActEnterReach, p)) {
+    if (ready_ && MakePlay(open ? kActEnterStart : kActEnterReach, p)) {
         Pose q;
         RestPose(*skeleton_, q);
         SamplePose(p.clip, 0, q);
@@ -819,7 +820,7 @@ void OnFoot::DoorPoint(const float seat[16], float out[3]) const
     for (int k = 0; k < 3; ++k) out[k] = seat[12 + k] + local[0] * seat[k] + local[1] * seat[8 + k];
 }
 
-void OnFoot::BeginEnter(const float seat[16])
+void OnFoot::BeginEnter(const float seat[16], bool open)
 {
     if (!ready_ || dead || jump_ || crouch_ || where_ != Where::Foot) return;
     DropGun();
@@ -829,21 +830,22 @@ void OnFoot::BeginEnter(const float seat[16])
     // The game walks the character to the door; here the way is blended
     // over the first 0.3 s.
     float door[3];
-    DoorPoint(seat, door);
+    DoorPoint(seat, door, open);
     for (int k = 0; k < 3; ++k) offset_[k] = pos[k] - door[k];
     offset_[3] = Wrap(heading - std::atan2(seat[8], seat[10]));
     offsetLeft_ = 1;
-    step_ = kActEnterReach;
+    step_ = open ? kActEnterStart : kActEnterReach;
     if (!PlayBody(step_, true)) SitIn();
 }
 
-void OnFoot::BeginExit(const float seat[16], const float vel[3])
+void OnFoot::BeginExit(const float seat[16], const float vel[3], bool open)
 {
     if (!ready_ || where_ != Where::Seated) return;
     where_ = Where::Leaving;
     bale_ = Length(vel) > 4.0f;  // stand-in for the game's test
     memcpy(baleVel_, vel, sizeof(baleVel_));
     memcpy(seat_, seat, sizeof(seat_));
+    open_ = open;
     step_ = bale_ ? kActBale1 : kActExitStart;
     PlayBody(step_, true);
 }
@@ -864,7 +866,7 @@ void OnFoot::TickVehicle(const float seat[16])
     if (body_.Done()) {
         if (where_ == Where::Entering) {
             if (step_ >= kActEnterSeated || !PlayBody(++step_, true)) SitIn();
-        } else if (bale_ || step_ >= kActExitSlam || !PlayBody(++step_, true)) {
+        } else if (bale_ || step_ >= kActExitSlam || !PlayBody(step_ = open_ ? kActExitNoDoor : step_ + 1, true)) {
             Pose p;
             RestPose(*skeleton_, p);
             SamplePose(body_.clip, body_.Time(), p);

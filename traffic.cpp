@@ -20,9 +20,7 @@ const float kStops = 2.5e7f;      // 0x78f2fc: 5000
 const float kKills = 2.25e8f;     // 0x78f30c: 15000
 const float kGunNear2 = 9.0f, kGunFar2 = 1600.0f, kGunScale = 0.000628535519f;  // 3 m, 40 m, 1 / 1591 (0x78f2f4)
 const float kCurveLength = 30;   // [0x71be08]
-// The doors (0x4d1370): open by 0.9 of 90 degrees in 0.21 s, shut in 0.3 s.
-const float kDoorOpen = 0.9f, kOpenTime = 0.21f, kShutTime = 0.3f, kDoorGone = 0.3f;  // 0x78ea00
-const int kLeftDoor = 0x1f, kRightDoor = 0x20;
+const float kDoorGone = 0.3f;    // 0x78ea00: open as far, a door is not used
 
 // 0x71b780: the models of Miami's traffic and their weights.
 const struct { int id; float weight; } kMiami[] = {
@@ -128,30 +126,11 @@ int TrafficCar::DrawPartOfRecord(int record) const
     return -1;
 }
 
-// 0x5095a0: a turn about the door's hardpoint axis.
-static void DoorLocal(const VehicleData::Hardpoint& h, float open, float out[16])
-{
-    const float n = std::sqrt(Dot3(h.axis, h.axis)), half = open * kPi * 0.25f;
-    const float s = n > 0 ? std::sin(half) / n : 0.0f, w = std::cos(half);
-    const float x = h.axis[0] * s, y = h.axis[1] * s, z = h.axis[2] * s;
-    const float m[16] = { 1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y), 0,
-                          2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x), 0,
-                          2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y), 0, 0, 0, 0, 1 };
-    memcpy(out, m, sizeof(m));
-    for (int k = 0; k < 3; ++k)
-        out[12 + k] = h.pos[k] - (h.pos[0] * m[k] + h.pos[1] * m[4 + k] + h.pos[2] * m[8 + k]);
-}
-
 // The parts' places for the draw, as the player's car's (main.cpp StepCar).
 void TrafficCar::Place(float f)
 {
     const VehicleData& v = *model->data;
-    if (door.part >= 0) {  // with what hangs on it
-        const VehicleData::Part& p = v.parts[size_t(door.part)];
-        for (size_t i = 0; i < v.bodyParts.size(); ++i)
-            if (v.bodyParts[i] >= door.part && v.bodyParts[i] < door.part + std::max(1, p.span))
-                DoorLocal(v.hardpoints[size_t(p.hardpoint)], door.now, &local[i * 16]);
-    }
+    for (size_t i = 0; i < v.bodyParts.size(); ++i) door.Local(v, v.bodyParts[i], &local[i * 16]);
     const size_t wheel0 = v.body.size(), rim0 = v.rim >= 0 ? wheel0 + v.wheels.size() : 0;
     float body[16];
     BlendBodyMatrix(&world.car.OF(0xac0), &world.body.matrix[0][0], f, body);
@@ -1134,24 +1113,9 @@ void Traffic::Leave(TrafficCar& c, int reason, const TrafficPlayer& player)
     // on its roof one crawls out (0x61..0x63): not here
     for (int side = 0; side < 2 && !how && c.world.body.matrix[1][1] >= 0.5f; ++side) {
         d.right = side != 0;
-        d.door = false;
-        c.door = TrafficCar::Door();
-        for (size_t i = 0; i < v.parts.size(); ++i) {
-            const VehicleData::Part& p = v.parts[i];
-            if (p.type != 1 || p.id != (d.right ? kRightDoor : kLeftDoor)) continue;
-            if (p.hardpoint < 0 || size_t(p.hardpoint) >= v.hardpoints.size()) break;
-            // car vtbl+0x90 (0x50a2d0): gone counts as open; a door that
-            // hangs loose by its joint's angle
-            float open = 0;
-            if (p.record >= 0 && size_t(p.record) < c.world.damage.records.size()) {
-                const DamageRecord& r = c.world.damage.records[size_t(p.record)];
-                if (r.state >= 3) open = 1;
-                else if (r.state == 2 && r.body) open = (r.jointQ + kPi * 0.25f) * (2.0f / kPi);
-            }
-            d.door = open <= kDoorGone;
-            c.door.part = d.door ? int(i) : -1;
-            break;
-        }
+        c.door = CarDoor::Find(v, d.right ? CarDoor::kRight : CarDoor::kLeft);
+        d.door = c.door.Open(v, c.world.damage.records) <= kDoorGone;
+        if (!d.door) c.door = CarDoor();
         bool whole = true;
         for (int k = 0; Drivers::ExitClip(d, k) >= 0; ++k) whole = whole && drivers->ExitLength(d, c.model->drive, k) > 0;
         if (whole && Room(c, player)) how = d.right ? "by the right side" : "by the left side";
@@ -1162,7 +1126,7 @@ void Traffic::Leave(TrafficCar& c, int reason, const TrafficPlayer& player)
         d.exitTime = 0;
         ++gotOut;
     } else {
-        c.door = TrafficCar::Door();
+        c.door = CarDoor();
     }
     if (log && moodLog_ < 100) {
         ++moodLog_;
@@ -1289,10 +1253,10 @@ void Traffic::ExitFrame(const TrafficCar& c, const float car[16], float frame[16
 void Traffic::StepExit(TrafficCar& c)
 {
     Driver& d = c.driver;
-    if (d.exitTime == 0 && c.door.part >= 0) {  // a clip begins
+    if (d.exitTime == 0) {  // a clip begins
         const int clip = Drivers::ExitClip(d, d.exit);
-        if (clip == 1) c.door.Go(kOpenTime, 0, kDoorOpen);
-        if (clip == 3) c.door.Go(kShutTime, kDoorOpen, 0);
+        if (clip == 1) c.door.Clip(d.right ? 0x55 : 0x43);
+        if (clip == 3) c.door.Clip(d.right ? 0x57 : 0x45);
     }
     d.exitTime += 1.0f / 120.0f;
     if (d.exitTime < drivers->ExitLength(d, c.model->drive, d.exit)) return;
@@ -1383,10 +1347,7 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
         };
         c.world.Step(c.controls, c.handbrake);
         c.world.onPairs = nullptr;
-        if (c.door.length > 0) {  // 0x4f7770; it stays as it is afterwards
-            c.door.t = std::min(c.door.length, c.door.t + 1.0f / 120.0f);
-            c.door.now = c.door.from + (c.door.to - c.door.from) * c.door.t / c.door.length;
-        }
+        c.door.Tick();
         if (c.driver.exit >= 0) {
             StepExit(c);
         } else if (c.driver.character >= 0) {

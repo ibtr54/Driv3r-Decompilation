@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "carworld.h"
+#include "doors.h"
 #include "drivers.h"
 #include "mdpc.h"
 #include "roads.h"
@@ -114,12 +115,7 @@ struct TrafficCar
     float patience = 0;     // seconds of standing before it
     bool abandoned = false; // no longer one of the driving cars
     float exitShift = 0;    // what brings the clips' end onto the ground
-    struct Door             // 0x49d490, 0x4f76f0: 1 is open by 90 degrees
-    {
-        int part = -1;      // VehicleData::parts
-        float now = 0, from = 0, to = 0, t = 0, length = 0;
-        void Go(float seconds, float a, float b) { length = seconds, from = now = a, to = b, t = 0; }
-    } door;
+    CarDoor door;
 
     // Drawing: the parts in the world after Traffic::Draw.
     std::vector<float> local, worlds, dent, panel;

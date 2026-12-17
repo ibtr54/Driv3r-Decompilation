@@ -46,6 +46,7 @@
 #include "panels.h"
 #include "props.h"
 #include "story.h"
+#include "doors.h"
 #include "traffic.h"
 #include "peds.h"
 
@@ -3598,6 +3599,8 @@ private:
         carLocal_.assign(draw.parts.size() * 16, 0.0f);
         for (size_t i = 0; i < draw.parts.size(); ++i) MatMul4(draw.parts[i].world, inv, &carLocal_[i * 16]);
         carWorld_.assign(carLocal_.size(), 0.0f);
+        carRest_ = carLocal_;
+        carDoor_ = CarDoor::Find(*v, CarDoor::kLeft);
         // The wheels (the draw's parts after the body's, in VehicleData::wheels
         // order) are turned and lifted by the slot's wheel block every frame.
         carWheels_ = v->wheels;
@@ -3853,6 +3856,12 @@ private:
                 }
             }
         }
+        if (carVehicle_)  // the driver's door (doors.h)
+            for (size_t i = 0; i < carVehicle_->bodyParts.size() && (i + 1) * 16 <= carLocal_.size(); ++i) {
+                float turn[16];
+                if (carDoor_.Local(*carVehicle_, carVehicle_->bodyParts[i], turn))
+                    MatMul4(&carRest_[i * 16], turn, &carLocal_[i * 16]);
+            }
         for (size_t i = 0; i * 16 < carLocal_.size(); ++i)
             MatMul4(&carLocal_[i * 16], carDrawBody_, &carWorld_[i * 16]);
         // a wheel that came off follows its loose body (0x506cd0)
@@ -4102,18 +4111,35 @@ private:
         if (!carOn_ || !carVehicle_ || !carVehicle_->hasSeat) return;
         float seat[16];
         SeatFrame(&carBody_.matrix[0][0], seat);
+        const float open = carDoor_.Open(*carVehicle_, damage_.records);
+        const bool useless = open > 0.3f;  // 0x78ea00
         if (foot_.State() == OnFoot::Where::Seated) {
-            foot_.BeginExit(seat, carBody_.vel);
-            Log("On foot: getting out (%s)", foot_.lastClip.c_str());
+            foot_.BeginExit(seat, carBody_.vel, useless);
+            DoorClip(foot_.VehicleStep());
+            Log("On foot: getting out (%s), the door %.2f open", foot_.lastClip.c_str(), open);
         } else if (foot_.State() == OnFoot::Where::Foot) {
             // How near the player must be is a stand-in: 2.5 m of the door.
             float door[3];
-            foot_.DoorPoint(seat, door);
+            foot_.DoorPoint(seat, door, useless);
             const float dx = door[0] - foot_.pos[0], dy = door[1] - foot_.pos[1], dz = door[2] - foot_.pos[2];
             if (dx * dx + dz * dz > 2.5f * 2.5f || std::fabs(dy) > 1.5f) return;
-            foot_.BeginEnter(seat);
-            Log("On foot: getting in (%s)", foot_.lastClip.c_str());
+            foot_.BeginEnter(seat, useless);
+            Log("On foot: getting in (%s), the door %.2f open", foot_.lastClip.c_str(), open);
         }
+    }
+    // A clip of getting in or out begins: the driver's door moves with some
+    // of them, when there is one to move (0x4cfa70, 0x4d1370).
+    void DoorClip(int action)
+    {
+        if (carVehicle_ && carDoor_.part >= 0) {
+            const int record = carVehicle_->parts[size_t(carDoor_.part)].record;
+            if (record >= 0 && size_t(record) < damage_.records.size() && damage_.records[size_t(record)].state >= 2) return;
+        }
+        const float before = carDoor_.length;
+        carDoor_.Clip(action);
+        if (carDoor_.length != before)
+            Log("Door: part %d from %.2f to %.2f in %.2f s (clip 0x%x)", carDoor_.part, carDoor_.from, carDoor_.to, carDoor_.length,
+                action);
     }
 
     // The mouse turns the view on foot (controls 0x2e / 0x2f), while the
@@ -4173,11 +4199,16 @@ private:
         if (!footOn_) return;
         if (flash_ > 0) --flash_;
         StepGrenade();
+        carDoor_.Tick();
         if (!OnFootNow()) {
             if (!carVehicle_) return;
             float seat[16];
             SeatFrame(&carBody_.matrix[0][0], seat);
+            const bool inside = foot_.State() == OnFoot::Where::Seated;
+            const int step = foot_.VehicleStep();
             foot_.TickVehicle(seat);
+            if (!inside && foot_.VehicleStep() != step) DoorClip(foot_.VehicleStep());
+            if (!inside && OnFootNow() && step == kActBale1) DoorClip(CarDoor::kBaleEnd);
             return;
         }
         FootInput in;
@@ -4484,6 +4515,8 @@ private:
     float driverClock_ = 0;
     float controls_[5] = {};
     bool handbrake_ = false;
+    CarDoor carDoor_;              // the driver's (doors.h)
+    std::vector<float> carRest_;   // carLocal_ with the door shut
     std::vector<float> carLocal_, carWorld_;  // the parts relative to the body, and in the world
     WheelVisuals& wheelVis_ = world_.wheelVis;   // the slot's wheel block (slot+0x554)
     WheelVisuals& wheelPrev_ = world_.wheelPrev; // and the previous (+0x578)

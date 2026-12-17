@@ -60,6 +60,7 @@ struct Pedestrian
     // 0x4d4060, the mover at character +0x1774
     float accel[2] = {};        // x, z: the smoothed acceleration
     float speed = 0;
+    bool contact = false;       // +0x1740: ran into something in the last tick
     float maxSpeed = 2, maxAccel = 2;    // +0x24, +0x28
     float ownSpeed = 2, ownAccel = 2;    // what they go back to: 5 and 1 for who left a car
     bool driver = false;        // left a car: does not count among the 8
@@ -68,6 +69,7 @@ struct Pedestrian
     Clock clock[4];             // 2, 11, 8; 9 and 4 are asked every tick
     std::vector<int> seen;      // 0x41a300: Pedestrian indices, -1 the player
     bool alert = false;         // sees all around, not only ahead (+0xc = -1)
+    bool look = false;          // look round at once, not at the next 21st tick
 
     // 4: the footpath
     int ref = -1, entered = 0;  // the lane; the end it came in by (+0x38)
@@ -136,7 +138,7 @@ private:
     void Place(const float eye[3], const std::vector<PedVehicle>& cars, const PedPlayer& player);
     void Spots(const float eye[3], bool anywhere, std::vector<Spot>& out) const;
     float Nearest(int ref, const float p[2], float out[3]) const;
-    void Neighbours(const PedPlayer& player);
+    void Neighbours(const PedPlayer& player, bool fresh);
     void Wish(Pedestrian& p, const std::vector<PedVehicle>& cars, const PedPlayer& player, float out[2]);
     int Walls(Pedestrian& p, float out[2]);
     void Probe(Pedestrian& p, const std::vector<PedVehicle>& cars);
