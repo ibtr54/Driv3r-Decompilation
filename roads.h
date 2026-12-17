@@ -64,6 +64,7 @@ public:
     struct Entry  // +0x48, 0x2c bytes: the lanes of a road
     {
         std::vector<int> forward, back, parking;  // lane references
+        std::vector<int> walk;                    // +0x1c: the footpaths (peds.h)
     };
     struct Lights  // +0x28: states 0 red, 1 green, 2 amber
     {

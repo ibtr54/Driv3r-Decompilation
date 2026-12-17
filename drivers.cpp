@@ -1,6 +1,7 @@
 #include "drivers.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace {
@@ -106,7 +107,111 @@ bool Drivers::Init(const CharacterFile& file, const AnimBank& bank, const AnimLo
             }
         }
     if (!any || file.characters.empty()) return false;
+    static const char* const kOut[2][5] = {
+        { "", "Exit_Vehicle_StartExit", "Exit_Vehicle_ReachForDoor", "Exit_Vehicle_SlamDoorShut", "Exit_Vehicle_NoDoor" },
+        { "ExitVehicle_Rhs_Shuffle", "ExitVehicle_Rhs_Start", "ExitVehicle_Rhs_Reach_Door", "ExitVehicle_Rhs_Close_Door",
+          "ExitVehicle_Rhs_No_Door" } };
+    for (int kind = 1; kind <= 4; ++kind)
+        for (int right = 0; right < 2; ++right)
+            for (int k = 0; k < 5; ++k) {
+                exit_[kind][right][k].assign(file.skeletons.size(), ExitPart());
+                const AnimLookup::Entry* e = lookup.Find("male", "Default", kNames[kind], "Default", kOut[right][k]);
+                for (size_t s = 0; e && s < file.skeletons.size(); ++s) {
+                    exit_[kind][right][k][s].clip.Bind(bank.Find(e->clip), file.skeletons[s]);
+                    exit_[kind][right][k][s].reverse = (e->flags & kAnimReverse) != 0;
+                }
+            }
     file_ = &file;
+    return true;
+}
+
+size_t Drivers::SkeletonOf(const Driver& d) const
+{
+    return std::min(size_t(std::max(0, int(Character(d.character).skeleton))), file_->skeletons.size() - 1);
+}
+
+int Drivers::ExitClip(const Driver& d, int at)
+{
+    if (d.right && at-- == 0) return 0;
+    if (at == 0) return 1;
+    if (!d.door) return at == 1 ? 4 : -1;
+    return at == 1 ? 2 : at == 2 ? 3 : -1;
+}
+
+const Drivers::ExitPart* Drivers::PartOf(const Driver& d, int kind, int at) const
+{
+    const int clip = ExitClip(d, at);
+    if (!file_ || d.character < 0 || kind < 1 || kind > 4 || clip < 0) return nullptr;
+    const ExitPart& p = exit_[kind][d.right][clip][SkeletonOf(d)];
+    return p.clip.clip ? &p : nullptr;
+}
+
+float Drivers::ExitLength(const Driver& d, int kind, int at) const
+{
+    const ExitPart* p = PartOf(d, kind, at);
+    return p ? p->clip.clip->duration : -1.0f;
+}
+
+void Drivers::ExitPath(const Driver& d, int kind, const float across[3], int at, float t, float out[3]) const
+{
+    out[0] = out[1] = out[2] = 0;
+    for (int k = 0; k <= at; ++k) {
+        const ExitPart* p = PartOf(d, kind, k);
+        if (!p) continue;
+        const float length = p->clip.clip->duration, now = k < at ? length : std::min(t, length);
+        Pose a, b;
+        RestPose(file_->skeletons[SkeletonOf(d)], a);
+        b = a;
+        SamplePose(p->clip, p->reverse ? length : 0.0f, a);
+        SamplePose(p->clip, p->reverse ? length - now : now, b);
+        if (ExitClip(d, k) == 0) {
+            Pose e = a;
+            SamplePose(p->clip, p->reverse ? 0.0f : length, e);
+            const float all = e.rootPos[0] - a.rootPos[0];
+            const float part = std::fabs(all) > 0.01f ? (b.rootPos[0] - a.rootPos[0]) / all : now / length;
+            for (int j = 0; j < 3; ++j) out[j] += across[j] * part;
+            continue;
+        }
+        for (int j = 0; j < 3; ++j) out[j] += b.rootPos[j] - a.rootPos[j];
+    }
+}
+
+float Drivers::ExitHeight(const Driver& d, int kind) const
+{
+    int last = 0;
+    while (ExitClip(d, last + 1) >= 0) ++last;
+    const ExitPart* p = PartOf(d, kind, last);
+    if (!p) return 1.0625f;
+    Pose q;
+    RestPose(file_->skeletons[SkeletonOf(d)], q);
+    SamplePose(p->clip, p->clip.clip->duration, q);
+    return q.rootPos[1];
+}
+
+bool Drivers::DrawExit(const Driver& d, int kind, const float frame[16], float world[16], std::vector<float>& skin) const
+{
+    const ExitPart* part = PartOf(d, kind, d.exit);
+    if (!part) return false;
+    const Skeleton& k = file_->skeletons[SkeletonOf(d)];
+    if (k.bones.size() > size_t(kMaxBones)) return false;
+    const float length = part->clip.clip->duration, t = std::min(d.exitTime, length);
+    Pose p;
+    RestPose(k, p);
+    SamplePose(part->clip, part->reverse ? length - t : t, p);
+    const float fade = 0.15f;  // stand-in, as onfoot.cpp
+    const ClipBinding& seated = clips_[kind][0][SkeletonOf(d)].pose;
+    if (d.exit == 0 && seated.clip && t < fade) {
+        Pose q;
+        RestPose(k, q);
+        SamplePose(seated, 0, q);
+        BlendPose(k, p, q, 1.0f - t / fade, nullptr, false);
+    }
+    float bones[kMaxBones * 16];
+    PoseMatrices(k, p, bones);
+    memcpy(world, frame, 16 * sizeof(float));
+    for (int j = 0; j < 3; ++j) world[12 + j] -= p.rootPos[1] * frame[4 + j];
+    skin.resize(k.bones.size() * 16);
+    for (size_t b = 0; b < k.bones.size(); ++b) Mul(&k.bindInverse[b * 16], bones + b * 16, &skin[b * 16]);
     return true;
 }
 

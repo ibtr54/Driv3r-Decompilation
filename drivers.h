@@ -3,9 +3,10 @@
 // the vehicle's kind ([0x8ac394], 0x44f080) and the hands that follow the
 // steering (0x4c8fe0).
 //
-// A killed driver stays in the seat, slumped (section 110). Not here: one who
-// gets out of a car that is stuck or damaged (0x4ca4d0): that needs civilians
-// who walk.
+// A killed driver stays in the seat, slumped (section 110). One who gets out
+// (section 112; when and where: traffic.cpp) plays the clips of 0x4d2180:
+// start, reach for the door, slam it shut, or start and one without a door;
+// by the right side after moving over to the other seat.
 #pragma once
 
 #include <cstdint>
@@ -26,6 +27,9 @@ struct Driver
     int ticks = 0;
     bool dead = false;     // character state 2 (0x4c1d20)
     int deadTicks = 0;     // since then: the slump plays once and stays
+    int exit = -1;         // getting out: which clip of the sequence; -1: not
+    bool right = false, door = true;  // by the right side; there is a door to shut
+    float exitTime = 0;    // in that clip, seconds
     // 0x4c8fe0, every 4th tick. angle: the car's steering in radians (right
     // +); speed along its nose; drive: the control (negative: reverse).
     void Tick(float angle, float speed, float drive, bool grounded);
@@ -46,7 +50,23 @@ public:
     bool Draw(const Driver& d, int kind, const float car[16], const float seat[3], float world[16],
               std::vector<float>& skin) const;
 
+    // Getting out (0x4d2180). The clip at a place of the sequence (eAct_: 0
+    // Shuffle, 1 Start, 2 Reach_Door, 3 Close_Door, 4 No_Door), -1: the end.
+    static int ExitClip(const Driver& d, int at);
+    float ExitLength(const Driver& d, int kind, int at) const;  // seconds; < 0: no such clip
+    // How far the hips have come since the seat, to the left, up and ahead:
+    // the clips' root tracks one after the other; the move to the other seat
+    // is across, the way between the two (0x4d2ba0).
+    void ExitPath(const Driver& d, int kind, const float across[3], int at, float t, float out[3]) const;
+    float ExitHeight(const Driver& d, int kind) const;  // of the hips above the feet, at the end
+    // frame: the axes, and the place of the hips.
+    bool DrawExit(const Driver& d, int kind, const float frame[16], float world[16], std::vector<float>& skin) const;
+
 private:
+    struct ExitPart { ClipBinding clip; bool reverse = false; };
+    const ExitPart* PartOf(const Driver& d, int kind, int at) const;
+    size_t SkeletonOf(const Driver& d) const;
+    std::vector<ExitPart> exit_[5][2][5];  // [kind][right][clip], per skeleton
     struct Clips { ClipBinding pose, steer; };
     const CharacterFile* file_ = nullptr;
     std::vector<Clips> clips_[5][2];  // [kind][reverse], per skeleton

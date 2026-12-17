@@ -7,13 +7,16 @@
 // loose parts.
 //
 // Not here: the motorbikes, the parked cars at attractors (kinds 2..8 of 0x412a30: garages,
-// car parks), drivers who get out (drivers.h), horns and lamps, articulated trucks
-// and the police.
+// car parks), horns and lamps, articulated trucks and the police.
 //
 // What crashes and guns do to the drivers (sections 109 and 110): the hardest
 // hit a car has taken kills its driver, stops the car for good or makes it
 // flee; a person with a gun in hand slows those who come and drives off those
 // who are past.
+//
+// Who gets out (section 112): the driver of a car that stands off its way or
+// is broken, when the patience runs out, and one who sees a gun ahead. The car
+// stays where it is, nobody's; the driver goes on as a civilian (peds.h).
 #pragma once
 
 #include <deque>
@@ -106,6 +109,18 @@ struct TrafficCar
     int mood = 0;           // what was last logged of it
     float pace = 1;         // +0x9f0: the driver's own share of the speed
 
+    // Getting out (section 112)
+    bool mayLeave = false;  // this driver is one who does
+    float patience = 0;     // seconds of standing before it
+    bool abandoned = false; // no longer one of the driving cars
+    float exitShift = 0;    // what brings the clips' end onto the ground
+    struct Door             // 0x49d490, 0x4f76f0: 1 is open by 90 degrees
+    {
+        int part = -1;      // VehicleData::parts
+        float now = 0, from = 0, to = 0, t = 0, length = 0;
+        void Go(float seconds, float a, float b) { length = seconds, from = now = a, to = b, t = 0; }
+    } door;
+
     // Drawing: the parts in the world after Traffic::Draw.
     std::vector<float> local, worlds, dent, panel;
     std::vector<uint8_t> hidden;
@@ -113,6 +128,14 @@ struct TrafficCar
     void Place(float f);    // between the last two ticks
     float Speed() const;    // along its own nose
     int DrawPartOfRecord(int record) const;
+};
+
+// A driver who has got out.
+struct TrafficLeaver
+{
+    int character = -1;
+    float pos[3] = {}, heading = 0;  // the feet
+    bool dead = false;               // shot on the way
 };
 
 // What the traffic sees of the player.
@@ -154,8 +177,14 @@ public:
     // 0x4c1d20: in a vehicle any hit kills.
     void Kill(TrafficCar& c, const char* how);
 
+    // The frame of a driver who is getting out of a car with this matrix: the
+    // axes, and the place of the hips.
+    void ExitFrame(const TrafficCar& c, const float car[16], float frame[16]) const;
+
     std::vector<std::unique_ptr<TrafficCar>> cars;
-    int made = 0, removed = 0, hits = 0;
+    std::vector<TrafficLeaver> left;   // since the caller last emptied it
+    std::function<bool(const float at[3])> occupied;  // somebody on foot within 0.4 m
+    int made = 0, removed = 0, hits = 0, gotOut = 0;
 
 private:
     struct Candidate { int road; float t, dt; float dir[2]; };
@@ -181,6 +210,11 @@ private:
     float LaneSpeed(const TrafficCar& c, const RouteStep& r, float piece) const;
     const int* LightOf(const RouteStep& r) const;
     void Block(TrafficCar& c, int ref);
+    int WantsOut(TrafficCar& c) const;  // 0x410e10: the reason, 0: none
+    void Leave(TrafficCar& c, int reason, const TrafficPlayer& player);
+    bool Room(TrafficCar& c, const TrafficPlayer& player) const;  // 0x4d25b0 for driver.right
+    void StepExit(TrafficCar& c);
+    void FinishExit(TrafficCar& c);
 
     RoadNetwork roads_;
     struct Bound { float centre[2], radius; };

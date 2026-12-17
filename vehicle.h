@@ -53,6 +53,8 @@ struct VehicleData
     // passenger's). Vehicle 6: 0.37, 0.03, -0.19.
     float seat[3] = {};
     bool hasSeat = false;
+    float passenger[3] = {};  // without one: the driver's mirrored (stand-in)
+    bool hasPassenger = false;
     // The burst tyre's rim (BOOT_TO_MENU.md section 67): the model of the
     // first part of type 8 and id 0x48 (0x5139f0, kept by the slot at
     // +0x17f4 by 0x503da7); -1: none. Vehicle 6: part 1, model 23, centred

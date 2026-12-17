@@ -207,6 +207,7 @@ bool RoadNetwork::Load(const std::vector<uint8_t>& d)
         };
         list(0x0c, e.forward);
         list(0x14, e.back);
+        list(0x1c, e.walk);
         list(0x24, e.parking);
         entries.push_back(std::move(e));
     }

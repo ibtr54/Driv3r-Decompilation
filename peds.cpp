@@ -1,0 +1,875 @@
+// The civilians on foot: see peds.h.
+//
+// Stand-ins: the rays meet the world and the cars' boxes (which of the
+// game's bodies they meet is inferred from the mask 0x17f only) and are
+// answered at once, not one person per tick; the posts' sizes from their
+// collision shapes; the nearest point of a path by samples; the body as
+// short rays, as the player's; being thrown by a car; the clips' fades; the
+// character's own radius for the 68 m limit (1 m).
+#include "peds.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace {
+
+constexpr float kTick = 1.0f / 120.0f;
+constexpr size_t kMost = 8;            // 0x7a1a5c
+constexpr int kWait = 60;              // 0x4caaed
+constexpr float kOut = 68.0f;          // 0x4a73b7, with 60 in: 0x410d10 makes
+constexpr float kIn = kOut - 9.6f;     // that at most 9.6 less
+constexpr float kRoom = 10.0f;         // 0x4cab94: nobody nearer to a new one
+constexpr float kCentre = 1.0625f;     // the character's place above the feet
+constexpr float kDiagonal = 0.707f;    // 0x78ee58
+constexpr float kRunFrom = 2.2f, kWalkFrom = 0.01f;  // 0x78ed68, 0x78e8dc
+constexpr int kAlarmTicks = 360;
+constexpr int kDeadTicks = 0x780;
+constexpr float kFade = 0.15f, kRadius = 0.35f;      // stand-ins, as onfoot.cpp
+
+enum { kActIdleP = 2, kActWalkP = 4, kActRunP = 6, kActFall = 0x34, kActFallUp = 0x35, kActCar = 0x36,
+       kActDie = 0x8e, kActDieLeft = 0x8f, kActDieRight = 0x90, kActDieBack = 0x91 };
+
+float Length2(float x, float z) { return x * x + z * z; }
+
+bool Unit(float v[2])
+{
+    const float l = std::sqrt(Length2(v[0], v[1]));
+    if (!(l > 0)) return false;
+    v[0] /= l, v[1] /= l;
+    return true;
+}
+
+// 0x4d4ab0
+void Truncate(float v[2], float most)
+{
+    const float l2 = Length2(v[0], v[1]);
+    if (l2 <= most * most) return;
+    const float k = most / std::sqrt(l2);
+    v[0] *= k, v[1] *= k;
+}
+
+// The distance along a level ray to an upright side of a box; < 0: none.
+float RayBox(const float from[3], const float dir[2], float reach, const FootObstacle& o, float normal[2])
+{
+    const float* m = o.matrix;
+    const float p[3] = { from[0] - m[12], from[1] - m[13], from[2] - m[14] };
+    float t0 = 0, t1 = reach;
+    int axis = -1;
+    float side = 1;
+    for (int k = 0; k < 3; ++k) {
+        const float s = p[0] * m[4 * k] + p[1] * m[4 * k + 1] + p[2] * m[4 * k + 2];
+        const float d = dir[0] * m[4 * k] + dir[1] * m[4 * k + 2];
+        if (std::fabs(d) < 1e-6f) {
+            if (std::fabs(s) > o.half[k]) return -1;
+            continue;
+        }
+        float a = (-o.half[k] - s) / d, b = (o.half[k] - s) / d;
+        if (a > b) std::swap(a, b);
+        if (a > t0) t0 = a, axis = k, side = d > 0 ? -1.0f : 1.0f;
+        t1 = std::min(t1, b);
+    }
+    if (axis < 0 || t0 > t1) return -1;
+    normal[0] = m[4 * axis] * side, normal[1] = m[4 * axis + 2] * side;
+    return Unit(normal) ? t0 : -1;
+}
+
+void Mul(const float a[16], const float b[16], float out[16])
+{
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            out[i * 4 + j] = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j] + a[i * 4 + 3] * b[12 + j];
+}
+
+// 0x418fa6..0x419280: the behaviour's clock after an answer.
+void Answer(Pedestrian::Clock& c, int code)
+{
+    if (code == 0) {
+        c.interval = std::min(c.interval + 1.0f, c.most);
+    } else {
+        c.interval = std::max(c.interval - c.step, c.least);
+    }
+    if (code != 2) c.timer = 0;
+}
+
+}  // namespace
+
+bool Pedestrians::Init(const RoadNetwork& roads, const CharacterFile& file, const AnimBank& bank, const AnimLookup& lookup,
+                       const Drivers& who, uint32_t seed)
+{
+    Clear();
+    roads_ = &roads, file_ = &file, bank_ = &bank, lookup_ = &lookup, who_ = &who;
+    random_.Seed(seed);
+    made = removed = tick_ = logged_ = alarm_ = 0;
+    wait_ = kWait;  // the first one at once, anywhere in the circle
+    later_ = haveEye_ = false;
+    eyeSpeed_ = 0;
+    bounds_.clear();
+    size_t paths = 0;
+    for (size_t r = 0; r < roads.entries.size(); ++r) {
+        Bound b = { { 0, 0 }, -1 };
+        const std::vector<int>& w = roads.entries[r].walk;
+        paths += w.size();
+        if (!w.empty()) {
+            const RoadPoint m = roads.RefPoint(w[0], 0.5f);
+            b.centre[0] = m.pos[0], b.centre[1] = m.pos[2];
+            b.radius = roads.roads[r].length * 0.5f + 30.0f;
+        }
+        bounds_.push_back(b);
+    }
+    posts_.clear();
+    const CityPlacement* city = props ? props->City() : nullptr;
+    for (size_t i = 0; city && i < city->instances.size(); ++i)
+        if (props->TypeOfInstance(int(i))) {
+            const float* w = city->instances[i].world;
+            posts_.push_back({ { w[12], w[14] }, w[13], -1, int(i) });
+        }
+    active_ = paths > 0 && who.Ready() && !file.characters.empty();
+    if (log) log("People: %zu footpaths, %zu posts and other small props", paths, posts_.size());
+    return active_;
+}
+
+// ------------------------------------------------------------- placing --
+
+// 0x4443a0 (the first) / 0x40ed00 + 0x443ff0: where the roads are inside
+// the circle, or cross it.
+void Pedestrians::Spots(const float eye[3], bool anywhere, std::vector<Spot>& out) const
+{
+    for (size_t r = 0; r < bounds_.size() && out.size() < 128; ++r) {
+        if (bounds_[r].radius < 0) continue;
+        const float reach = kIn + bounds_[r].radius;
+        if (Length2(bounds_[r].centre[0] - eye[0], bounds_[r].centre[1] - eye[2]) > reach * reach) continue;
+        // the road's own line
+        const RoadNetwork::Entry& e = roads_->entries[r];
+        const int ref = !e.forward.empty() ? e.forward[0] : !e.back.empty() ? e.back[0] : e.walk[0];
+        const int n = std::max(2, int(roads_->roads[r].length / 4.0f));
+        bool before = false;
+        for (int i = 0; i <= n; ++i) {
+            const float t = float(i) / float(n);
+            const RoadPoint p = roads_->RefPoint(ref, t);
+            float d[2] = { p.pos[0] - eye[0], p.pos[2] - eye[2] };
+            const bool in = Length2(d[0], d[1]) < kIn * kIn;
+            Unit(d);
+            if (anywhere ? in : i > 0 && in != before) out.push_back({ int(r), t, { d[0], d[1] } });
+            before = in;
+        }
+    }
+}
+
+void Pedestrians::Place(const float eye[3], const std::vector<PedVehicle>& cars, const PedPlayer& player)
+{
+    // 0x4caa80: until it is time, or while there are enough, the next one
+    // comes at the circle
+    const auto own = std::count_if(people.begin(), people.end(), [](const Pedestrian& p) { return !p.driver; });
+    if (++wait_ <= kWait || size_t(own) >= kMost) {
+        later_ = true;
+        return;
+    }
+    wait_ = 0;
+    const int character = who_->Pick(false, false, random_.Next());
+    if (character < 0) return;
+    std::vector<Spot> spots;
+    Spots(eye, !later_, spots);
+    float sum = 0;
+    std::vector<float> w;
+    for (const Spot& s : spots) {
+        const bool ahead = !later_ || eyeSpeed_ <= 1.0f || s.dir[0] * motion_[0] + s.dir[1] * motion_[1] > 0.707106769f;
+        w.push_back(ahead ? float(roads_->entries[size_t(s.road)].walk.size()) : 0.0f);
+        sum += w.back();
+    }
+    if (!(sum > 0)) return;
+    float x = random_.Float() * sum;
+    size_t k = 0;
+    while (k + 1 < w.size() && (x -= w[k]) >= 0) ++k;
+    const std::vector<int>& walk = roads_->entries[size_t(spots[k].road)].walk;
+    if (walk.empty()) return;
+    const int ref = walk[size_t(random_.Below(int(walk.size())))];
+    const RoadPoint at = roads_->RefPoint(ref, spots[k].t), on = roads_->RefPoint(ref, spots[k].t + 0.1f);
+    auto taken = [&](const float p[3]) {
+        const float d[3] = { p[0] - at.pos[0], p[1] - at.pos[1], p[2] - at.pos[2] };
+        return d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < kRoom * kRoom;
+    };
+    for (const Pedestrian& p : people)
+        if (taken(p.pos)) return;
+    for (const PedVehicle& c : cars)
+        if (c.driven && taken(c.pos)) return;
+    if (taken(player.pos)) return;
+    float dir[2] = { on.pos[0] - at.pos[0], on.pos[2] - at.pos[2] };
+    if (!Unit(dir)) return;
+    if (random_.Next() & 1) dir[0] = -dir[0], dir[1] = -dir[1];
+    Pedestrian p;
+    p.character = character;
+    p.ref = ref;
+    for (int j = 0; j < 3; ++j) p.pos[j] = p.before[j] = at.pos[j];
+    p.heading = p.before[3] = std::atan2(dir[0], dir[1]);
+    float height;
+    if (Ground(p, height)) p.pos[1] = p.before[1] = height;
+    Play(p, kActIdleP, "Idle");
+    p.fade = 1;
+    people.push_back(p);
+    ++made;
+    if (log && made <= 40)
+        log("People: %d: character %d on path %d at (%.1f %.2f %.1f), %.0f m away", made, character, ref, p.pos[0], p.pos[1],
+            p.pos[2], std::sqrt(Length2(p.pos[0] - eye[0], p.pos[2] - eye[2])));
+}
+
+void Pedestrians::Add(int character, const float feet[3], float heading, bool dead)
+{
+    if (!active_ || character < 0 || size_t(character) >= file_->characters.size()) return;
+    Pedestrian p;
+    p.character = character;
+    p.driver = true;
+    for (int k = 0; k < 3; ++k) p.pos[k] = p.before[k] = feet[k];
+    p.heading = p.before[3] = heading;
+    p.maxSpeed = p.ownSpeed = 5.0f;
+    p.maxAccel = p.ownAccel = 1.0f;
+    p.alert = true;
+    // 0x4121a0 with kind 1
+    const float here[2] = { feet[0], feet[2] };
+    float least = 0;
+    for (size_t r = 0; r < bounds_.size(); ++r) {
+        if (bounds_[r].radius < 0) continue;
+        const float off = std::sqrt(Length2(bounds_[r].centre[0] - here[0], bounds_[r].centre[1] - here[1])) - bounds_[r].radius;
+        if (p.ref >= 0 && off > 0 && off * off > least) continue;
+        for (int ref : roads_->entries[r].walk) {
+            float q[3];
+            Nearest(ref, here, q);
+            const float d2 = Length2(q[0] - here[0], q[2] - here[1]);
+            if (p.ref < 0 || d2 < least) least = d2, p.ref = ref;
+        }
+    }
+    if (p.ref < 0) return;
+    p.entered = int(random_.Next() & 1);  // 0x41f1e0
+    Play(p, kActIdleP, "Idle");
+    p.fade = 1;
+    if (dead) Die(p, kActDie);
+    people.push_back(p);
+    if (log)
+        log("People: a driver (character %d) stands at (%.1f %.2f %.1f)%s, path %d is %.1f m away", character, p.pos[0], p.pos[1],
+            p.pos[2], dead ? ", dead" : "", p.ref, std::sqrt(least));
+}
+
+bool Pedestrians::Near(const float at[3], float distance) const
+{
+    for (const Pedestrian& p : people) {
+        const float d[3] = { p.pos[0] - at[0], p.pos[1] - at[1], p.pos[2] - at[2] };
+        if (p.state != Pedestrian::State::Dead && d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < distance * distance) return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------- behaviours --
+
+// 0x41a2b0 -> 0x41a300, every 21 ticks: at most 12 people within 3 m, or
+// within 32 m and 45 degrees of the way one looks (all around when alert).
+void Pedestrians::Neighbours(const PedPlayer& player)
+{
+    for (size_t i = 0; i < people.size(); ++i) {
+        Pedestrian& p = people[i];
+        p.seen.clear();
+        const float nose[2] = { std::sin(p.heading), std::cos(p.heading) };
+        auto see = [&](const float at[3], int who) {
+            const float d[3] = { at[0] - p.pos[0], at[1] - p.pos[1], at[2] - p.pos[2] };
+            const float l2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if (p.seen.size() >= 12 || l2 > 32.0f * 32.0f) return;
+            if (l2 < 9.0f || p.alert || (d[0] * nose[0] + d[2] * nose[1]) > 0.7f * std::sqrt(l2)) p.seen.push_back(who);
+        };
+        if (player.onFoot && !player.dead) see(player.pos, -1);
+        for (size_t j = 0; j < people.size(); ++j)
+            if (j != i && people[j].state != Pedestrian::State::Dead) see(people[j].pos, int(j));
+    }
+}
+
+// 2's rays (0x41d540), 0.4 m above the feet: ahead by the speed + 0.6 m,
+// and 0.75 m at 45 degrees from 0.2 m to either side.
+void Pedestrians::Probe(Pedestrian& p, const std::vector<PedVehicle>& cars)
+{
+    if (p.probed || p.speed == 0) return;
+    const float h[2] = { std::sin(p.heading), std::cos(p.heading) };
+    const float side[2] = { -h[1] * 0.2f, h[0] * 0.2f };
+    const float a = h[1] * kDiagonal, b = h[0] * kDiagonal;
+    // ahead, to (cos, -sin) and to (-cos, sin) of the heading
+    const float dirs[3][2] = { { h[0], h[1] }, { b + a, a - b }, { b - a, a + b } };
+    for (int k = 0; k < 3; ++k) {
+        const float s = k == 0 ? 0.0f : k == 1 ? -1.0f : 1.0f;
+        const float from[3] = { p.pos[0] + h[0] * 0.2f + side[0] * s, p.pos[1] + kCentre - 0.65f,
+                                p.pos[2] + h[1] * 0.2f + side[1] * s };
+        const float d[3] = { dirs[k][0], 0, dirs[k][1] };
+        float reach = k == 0 ? p.speed + 0.6f : 0.75f;
+        p.struck[k] = false;
+        CollisionWorld::Hit hit;
+        if (collision && collision->Ray(from, d, reach, hit) && std::fabs(hit.normal[1]) < 0.7f) {
+            p.struck[k] = true;
+            p.normal[k][0] = hit.normal[0], p.normal[k][1] = hit.normal[2];
+            reach = hit.distance;
+        }
+        for (const PedVehicle& c : cars) {
+            if (Length2(c.pos[0] - p.pos[0], c.pos[2] - p.pos[2]) > 144.0f) continue;
+            for (const FootObstacle& o : c.boxes) {
+                float n[2];
+                const float t = RayBox(from, dirs[k], reach, o, n);
+                if (t < 0) continue;
+                p.struck[k] = true;
+                p.normal[k][0] = n[0], p.normal[k][1] = n[1];
+                reach = t;
+            }
+        }
+    }
+    p.probed = true;
+}
+
+// 2 (0x41dac0). 0: nothing in the way; 1: aside; 2: the rays are still out.
+int Pedestrians::Walls(Pedestrian& p, float out[2])
+{
+    out[0] = out[1] = 0;
+    if (p.speed == 0) return 0;
+    // 0x41e180: the posts within 8 m, not wider than 1 m
+    if (++p.postTicks > 240 || Length2(p.pos[0] - p.postAt[0], p.pos[2] - p.postAt[1]) > 16.0f) {
+        p.postTicks = 0;
+        p.postAt[0] = p.pos[0], p.postAt[1] = p.pos[2];
+        p.posts.clear();
+        for (size_t i = 0; i < posts_.size(); ++i) {
+            Post& o = posts_[i];
+            if (Length2(o.at[0] - p.pos[0], o.at[1] - p.pos[2]) > 64.0f || std::fabs(o.y - p.pos[1]) > 8.0f) continue;
+            if (o.radius < 0) {
+                o.radius = 0;
+                std::vector<std::vector<float>> shapes;
+                if (collision) shapes = collision->InstanceShapes(o.instance);
+                for (const std::vector<float>& s : shapes) {
+                    const float* m = &s[5];
+                    float r = s[0] == 0 ? 0 : s[2];
+                    for (int k = 0; s[0] == 0 && k < 3; ++k)
+                        r = std::max(r, s[size_t(2 + k)] * std::sqrt(Length2(m[4 * k], m[4 * k + 2])));
+                    o.radius = std::max(o.radius, r);
+                }
+            }
+            if (o.radius <= 1.0f) p.posts.push_back(int(i));
+        }
+    }
+    const float h[2] = { std::sin(p.heading), std::cos(p.heading) };
+    bool post = false;
+    for (int i : p.posts) {  // 0x41e220
+        const Post& o = posts_[size_t(i)];
+        if (props && props->Broken(o.instance)) continue;
+        const float d[2] = { o.at[0] - p.pos[0], o.at[1] - p.pos[2] };
+        const float along = d[0] * h[0] + d[1] * h[1];
+        const float off[2] = { d[0] - h[0] * along, d[1] - h[1] * along };
+        if (along <= 0 || along >= p.speed + o.radius || Length2(off[0], off[1]) >= (o.radius + 1.0f) * (o.radius + 1.0f)) continue;
+        out[0] = -off[0], out[1] = -off[1];
+        post = true;
+        break;
+    }
+    if (!p.probed) return post ? 1 : 2;
+    p.probed = false;
+    // 0x41ddc0
+    const int bits = (p.struck[0] ? 1 : 0) | (p.struck[1] ? 2 : 0) | (p.struck[2] ? 4 : 0);
+    const int use = bits == 1 ? 0 : bits == 2 || bits == 3 ? 1 : bits == 4 || bits == 5 ? 2 : -1;
+    if (use >= 0) out[0] += p.normal[use][0] * 12.0f, out[1] += p.normal[use][1] * 12.0f;
+    if (bits == 7) out[0] -= h[0] * 120.0f, out[1] -= h[1] * 120.0f;
+    return Length2(out[0], out[1]) < 1e-10f ? 0 : 1;
+}
+
+// 9 (0x41cb10): of the vehicles within 12 m that move faster than 1 m/s the
+// first to come within 3 m: aside from its line for 32 ticks, running.
+bool Pedestrians::Dodge(Pedestrian& p, const std::vector<PedVehicle>& cars, float out[2])
+{
+    const float v[2] = { std::sin(p.heading) * p.speed, std::cos(p.heading) * p.speed };
+    const PedVehicle* threat = nullptr;
+    float soon = 30.0f;
+    for (const PedVehicle& c : cars) {
+        const float d[3] = { p.pos[0] - c.pos[0], p.pos[1] + kCentre - c.pos[1], p.pos[2] - c.pos[2] };
+        if (std::fabs(c.speed) <= 1.0f || d[0] * d[0] + d[1] * d[1] + d[2] * d[2] >= 144.0f) continue;
+        const float r[2] = { c.dir[0] * c.speed - v[0], c.dir[2] * c.speed - v[1] };
+        const float r2 = Length2(r[0], r[1]);
+        const float t = r2 < 1e-10f ? 0.0f : (d[0] * r[0] + d[2] * r[1]) / r2;
+        if (t < 0 || t >= soon) continue;
+        const float q[3] = { d[0] - r[0] * t, d[1], d[2] - r[1] * t };
+        if (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] >= 9.0f) continue;
+        soon = t, threat = &c;
+    }
+    if (threat) {
+        float side[2] = { -threat->dir[2], threat->dir[0] };
+        if ((threat->pos[0] - p.pos[0]) * side[0] + (threat->pos[2] - p.pos[2]) * side[1] > 0) side[0] = -side[0], side[1] = -side[1];
+        Unit(side);
+        if (p.dodge < 0) Say(p, 1, "steps aside for a car");
+        p.dodge = 32;
+        p.dodgeDir[0] = side[0], p.dodgeDir[1] = side[1];
+        p.dodgeForce = 120.0f;
+    }
+    if (p.dodge == 0) {
+        p.askSpeed = std::max(p.askSpeed, p.ownSpeed), p.askAccel = std::max(p.askAccel, p.ownAccel);
+        p.dodge = -1;
+    }
+    if (p.dodge < 0) return false;
+    p.askSpeed = std::max(p.askSpeed, 5.0f), p.askAccel = std::max(p.askAccel, 64.0f);
+    --p.dodge;
+    out[0] += p.dodgeDir[0] * p.dodgeForce, out[1] += p.dodgeDir[1] * p.dodgeForce;
+    p.dodgeForce *= 0.5f;
+    return true;
+}
+
+// 11 (0x41b1a0) with its parameter 0: once begun it never ends.
+bool Pedestrians::Flee(Pedestrian& p, const PedPlayer& player, float out[2])
+{
+    float sum[2] = {};
+    bool any = false;
+    for (int who : p.seen) {
+        if (who >= 0 || !player.onFoot || !player.armed || player.dead) continue;  // only the player carries a gun
+        const float d[3] = { player.pos[0] - p.pos[0], player.pos[1] - p.pos[1], player.pos[2] - p.pos[2] };
+        const float l2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if (l2 < 1e-5f || l2 >= 1024.0f) continue;
+        sum[0] -= d[0] / l2, sum[1] -= d[2] / l2;
+        any = true;
+    }
+    if (alarm_ > 0) {
+        const float d[2] = { alarmAt_[0] - p.pos[0], alarmAt_[2] - p.pos[2] };
+        if (Length2(d[0], d[1]) <= 400.0f) sum[0] -= 4.0f * d[0], sum[1] -= 4.0f * d[1], any = true;
+    }
+    if (any && Unit(sum)) {
+        p.fleeDir[0] = sum[0] * 32.0f, p.fleeDir[1] = sum[1] * 32.0f;
+        if (!p.flees) Say(p, 2, alarm_ > 0 ? "runs from the explosion" : "runs from the gun");
+        p.flees = p.alert = true;
+    }
+    if (!p.flees) return false;
+    p.askSpeed = std::max(p.askSpeed, 5.0f), p.askAccel = std::max(p.askAccel, 64.0f);
+    out[0] += p.fleeDir[0], out[1] += p.fleeDir[1];
+    return true;
+}
+
+// 8 (0x41fdc0): the mean of the offsets to those within 4 m, turned round.
+// (As in the game the farther ones count more.)
+bool Pedestrians::Apart(const Pedestrian& p, const PedPlayer& player, float out[2]) const
+{
+    int n = 0;
+    float sum[2] = {};
+    for (int who : p.seen) {
+        if (who < 0 && !player.onFoot) continue;
+        if (who >= int(people.size())) continue;
+        const float* at = who < 0 ? player.pos : people[size_t(who)].pos;
+        const float d[3] = { at[0] - p.pos[0], at[1] - p.pos[1], at[2] - p.pos[2] };
+        const float l2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if (l2 < 1e-5f || l2 > 16.0f) continue;
+        sum[0] -= d[0], sum[1] -= d[2];
+        ++n;
+    }
+    if (n) out[0] += sum[0] / float(n), out[1] += sum[1] / float(n);
+    return n != 0;
+}
+
+// 0x407cc0: where on the lane's road p is (0..1), and the lane's point.
+float Pedestrians::Nearest(int ref, const float p[2], float out[3]) const
+{
+    const float length = roads_->Length(ref);
+    const int n = std::max(4, int(length / 3.0f));
+    auto far2 = [&](float t) {
+        const RoadPoint q = roads_->RefPoint(ref, t);
+        return Length2(q.pos[0] - p[0], q.pos[2] - p[1]);
+    };
+    int best = 0;
+    float least = far2(0);
+    for (int i = 1; i <= n; ++i) {
+        const float d = far2(float(i) / float(n));
+        if (d < least) least = d, best = i;
+    }
+    float lo = std::max(0.0f, float(best - 1) / float(n)), hi = std::min(1.0f, float(best + 1) / float(n));
+    for (int k = 0; k < 14; ++k) {
+        const float a = lo + (hi - lo) / 3.0f, b = hi - (hi - lo) / 3.0f;
+        if (far2(a) <= far2(b)) hi = b;
+        else lo = a;
+    }
+    // the ends themselves, which the search only comes near to
+    float t = 0.5f * (lo + hi);
+    if (far2(0) <= far2(t)) t = 0;
+    if (far2(1) <= far2(t)) t = 1;
+    const RoadPoint q = roads_->RefPoint(ref, t);
+    for (int k = 0; k < 3; ++k) out[k] = q.pos[k];
+    return t;
+}
+
+// 4 (0x41f250): straight on while the point one second ahead is within 1.1 m
+// of the path (looked at every 15th time), else to the path's nearest point
+// to it. At the other end than it came in by: the next path, the nearer of
+// several. Without one it runs over the end and comes back.
+void Pedestrians::Follow(Pedestrian& p, float out[2])
+{
+    const float h[2] = { std::sin(p.heading), std::cos(p.heading) };
+    ++p.count;
+    if (!p.correcting && ++p.count > 30) p.correcting = true, p.count = 0;
+    if (!p.correcting) {
+        out[0] += h[0], out[1] += h[1];
+        return;
+    }
+    const float here[2] = { p.pos[0], p.pos[2] };
+    float q[3];
+    const float t = Nearest(p.ref, here, q);
+    const int end = t < 0.01f && float(p.entered) > t ? 0 : t > 0.99f && float(p.entered) < t ? 1 : -1;
+    if (end >= 0) {
+        // 0x41f670
+        float least = 0;
+        const RoadNetwork::Next* next = nullptr;
+        for (const RoadNetwork::Next& n : roads_->refs[size_t(p.ref)].next[end]) {
+            const RoadPoint a = roads_->RefPoint(n.ref, n.reversed ? 1.0f : 0.0f);
+            const float d = Length2(a.pos[0] - here[0], a.pos[2] - here[1]);
+            if (!next || d < least) next = &n, least = d;
+        }
+        if (next) {
+            const bool reversed = next->reversed;
+            p.ref = next->ref;
+            p.entered = reversed ? 1 : 0;
+        }
+    }
+    // 0x41f820
+    const float ahead[2] = { here[0] + h[0] * p.speed, here[1] + h[1] * p.speed };
+    Nearest(p.ref, ahead, q);
+    p.count = 0;
+    if (Length2(q[0] - ahead[0], q[2] - ahead[1]) < 1.2f) {
+        p.correcting = false;
+        out[0] += h[0] * 2.0f, out[1] += h[1] * 2.0f;
+        return;
+    }
+    p.correcting = true;
+    out[0] += q[0] - here[0], out[1] += q[2] - here[1];
+}
+
+// 0x418c80: the groups in turn.
+void Pedestrians::Wish(Pedestrian& p, const std::vector<PedVehicle>& cars, const PedPlayer& player, float out[2])
+{
+    Pedestrian::Clock &walls = p.clock[0], &flee = p.clock[1], &apart = p.clock[2];
+    out[0] = out[1] = 0;
+    bool any = false;
+    if (walls.timer >= walls.interval) {
+        const int code = Walls(p, out);
+        Answer(walls, code);
+        any = code != 0;
+    }
+    if (++walls.timer >= walls.interval) Probe(p, cars);
+    if (any) return;
+    any = Dodge(p, cars, out);
+    if (flee.timer >= flee.interval) {
+        const bool on = Flee(p, player, out);
+        Answer(flee, on ? 1 : 0);
+        any = any || on;
+    }
+    ++flee.timer;
+    if (any) return;
+    if (apart.timer >= apart.interval) {
+        any = Apart(p, player, out);
+        Answer(apart, any ? 1 : 0);
+    }
+    ++apart.timer;
+    if (!any) Follow(p, out);
+}
+
+// ------------------------------------------------------------ movement --
+
+// 0x4d40e0: the wish is an acceleration, at most maxAccel and smoothed; a
+// slow walker turns by at most 45 degrees at once; the heading is the way
+// one moves.
+void Pedestrians::Move(Pedestrian& p, const float wish[2])
+{
+    if (p.askSpeed != 0) p.maxSpeed = p.askSpeed, p.askSpeed = 0;
+    if (p.askAccel != 0) p.maxAccel = p.askAccel, p.askAccel = 0;
+    const float h[2] = { std::sin(p.heading), std::cos(p.heading) };
+    float a[2] = { wish[0], wish[1] };
+    if (Length2(a[0], a[1]) < 1e-10f) {
+        a[0] = a[1] = 0;
+        p.speed -= std::min(p.maxAccel, p.speed * 12.0f) * kTick;
+    } else if (p.speed <= p.maxSpeed * 0.2f) {  // 0x4d4b20
+        const float l = std::sqrt(Length2(a[0], a[1])), c = (a[0] * h[0] + a[1] * h[1]) / l;
+        if (c < 0.707f) {
+            float side[2] = { a[0] / l - h[0] * c, a[1] / l - h[1] * c };
+            if (!Unit(side)) side[0] = side[1] = 0;
+            const float s = std::sqrt(1.0f - 0.707f * 0.707f);
+            for (int k = 0; k < 2; ++k) a[k] = (h[k] * 0.707f + side[k] * s) * l;
+        }
+    }
+    Truncate(a, p.maxAccel);
+    float v[2];
+    for (int k = 0; k < 2; ++k) {
+        p.accel[k] += (a[k] - p.accel[k]) * 0.15f;
+        v[k] = h[k] * p.speed + p.accel[k] * kTick;
+    }
+    Truncate(v, p.maxSpeed);
+    p.speed = std::sqrt(Length2(v[0], v[1]));
+    if (p.speed * p.speed >= 1e-10f) {
+        p.heading = std::atan2(v[0], v[1]);
+        p.pos[0] += v[0] * kTick, p.pos[2] += v[1] * kTick;
+    }
+    if (p.speed > kRunFrom) Play(p, kActRunP, "Run");
+    else if (p.speed > kWalkFrom) Play(p, kActWalkP, "Walk");
+    else Play(p, kActIdleP, "Idle");
+}
+
+bool Pedestrians::Ground(const Pedestrian& p, float& height) const
+{
+    const float start[3] = { p.pos[0], p.pos[1] + kCentre, p.pos[2] }, dir[3] = { 0, -1, 0 };
+    CollisionWorld::Hit h;
+    if (!collision || !collision->Cast(ground, start, dir, 1.5625f, h)) return false;
+    height = start[1] - h.distance;
+    return true;
+}
+
+// As OnFoot::Collide, one of its three heights per tick.
+void Pedestrians::Collide(Pedestrian& p, const std::vector<PedVehicle>& cars)
+{
+    static const float kHeights[3] = { 0.5f, 1.0f, 1.5f };
+    const float start[3] = { p.pos[0], p.pos[1] + kHeights[tick_ % 3], p.pos[2] };
+    for (int i = 0; collision && i < 8; ++i) {
+        const float a = float(i) * 0.785398163f, dir[3] = { std::sin(a), 0, std::cos(a) };
+        CollisionWorld::Hit h;
+        if (!collision->Ray(start, dir, kRadius, h) || std::fabs(h.normal[1]) >= 0.7f) continue;
+        p.pos[0] -= dir[0] * (kRadius - h.distance);
+        p.pos[2] -= dir[2] * (kRadius - h.distance);
+    }
+    for (const PedVehicle& c : cars) {
+        if (Length2(c.pos[0] - p.pos[0], c.pos[2] - p.pos[2]) > 144.0f) continue;
+        for (const FootObstacle& o : c.boxes) {
+            const float* m = o.matrix;
+            const float d[3] = { p.pos[0] - m[12], p.pos[1] + 0.9f - m[13], p.pos[2] - m[14] };
+            float l[3];
+            for (int k = 0; k < 3; ++k) l[k] = d[0] * m[4 * k] + d[1] * m[4 * k + 1] + d[2] * m[4 * k + 2];
+            const float hx = o.half[0] + kRadius, hz = o.half[2] + kRadius;
+            if (std::fabs(l[1]) > o.half[1] + 0.8f || std::fabs(l[0]) >= hx || std::fabs(l[2]) >= hz) continue;
+            const float dx = hx - std::fabs(l[0]), dz = hz - std::fabs(l[2]);
+            const int axis = dx < dz ? 0 : 2;
+            const float push = (axis == 0 ? dx : dz) * (l[axis] < 0 ? -1.0f : 1.0f);
+            p.pos[0] += m[4 * axis] * push;
+            p.pos[2] += m[4 * axis + 2] * push;
+            // 0x4c5d50: faster than 15 m/s (the throw: as the player's)
+            const float speed2 = Length2(o.vel[0], o.vel[2]);
+            if (speed2 < 225.0f || p.state != Pedestrian::State::Walk) continue;
+            p.velocity[0] = o.vel[0] * 0.6f, p.velocity[2] = o.vel[2] * 0.6f;
+            p.velocity[1] = std::sqrt(speed2) * 0.18f + 1.0f;
+            p.state = Pedestrian::State::Thrown;
+            p.ticks = 0;
+            p.health -= speed2 < 319.7516f ? 0.1f : speed2 < 719.4412f ? 0.3f : 0.5f;  // 0x4c0c10
+            Play(p, kActCar, "Hit_By_Car");
+            if (log)
+                log("People: a vehicle at %.1f m/s throws one at (%.1f %.1f), health %.2f", std::sqrt(speed2), p.pos[0], p.pos[2],
+                    p.health);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tick --
+
+void Pedestrians::Step(const float eye[3], const std::vector<PedVehicle>& cars, const PedPlayer& player, float push[2])
+{
+    push[0] = push[1] = 0;
+    if (!active_) return;
+    ++tick_;
+    if (alarm_ > 0) --alarm_;
+    if (tick_ % 6 == 0) {  // 0x4da150, as traffic.cpp
+        if (haveEye_) {
+            motion_[0] = (eye[0] - lastEye_[0]) * 20.0f, motion_[1] = (eye[2] - lastEye_[1]) * 20.0f;
+            eyeSpeed_ = std::sqrt(Length2(motion_[0], motion_[1]));
+            Unit(motion_);
+        }
+        lastEye_[0] = eye[0], lastEye_[1] = eye[2];
+        haveEye_ = true;
+    }
+    bool gone = false;
+    for (size_t k = people.size(); k-- > 0;) {
+        const Pedestrian& p = people[k];
+        const bool away = Length2(p.pos[0] - eye[0], p.pos[2] - eye[2]) > (kOut - 1.0f) * (kOut - 1.0f);
+        if (!away && p.pos[1] > -60.0f && (p.state != Pedestrian::State::Dead || p.ticks <= kDeadTicks)) continue;
+        people.erase(people.begin() + std::ptrdiff_t(k));
+        ++removed;
+        gone = true;
+    }
+    Place(eye, cars, player);
+    if (gone || tick_ % 21 == 0) Neighbours(player);  // (gone: the indices moved)
+
+    std::vector<float> wishes(people.size() * 2);
+    for (size_t i = 0; i < people.size(); ++i) {
+        Pedestrian& p = people[i];
+        p.before[0] = p.pos[0], p.before[1] = p.pos[1], p.before[2] = p.pos[2], p.before[3] = p.heading;
+        if (p.state == Pedestrian::State::Walk) Wish(p, cars, player, &wishes[2 * i]);
+    }
+    for (size_t i = 0; i < people.size(); ++i) {
+        Pedestrian& p = people[i];
+        ++p.ticks;
+        auto done = [&p] { return !p.body.clip.clip || p.body.t >= p.body.clip.clip->duration; };
+        switch (p.state) {
+        case Pedestrian::State::Walk: Move(p, &wishes[2 * i]); break;
+        case Pedestrian::State::Thrown:
+            for (int k = 0; k < 3; k += 2) p.pos[k] += p.velocity[k] * kTick;
+            break;
+        case Pedestrian::State::Down:
+            if (!done()) break;
+            p.state = Pedestrian::State::GetUp;
+            Play(p, kActFallUp, "Die_Fall_Get_Up");
+            break;
+        case Pedestrian::State::GetUp:
+            if (done()) p.state = Pedestrian::State::Walk, p.speed = 0, p.ticks = 0;
+            break;
+        case Pedestrian::State::Dead: break;
+        }
+        if (p.state != Pedestrian::State::Dead) Collide(p, cars);
+        float height;
+        if (p.velocity[1] <= 0 && Ground(p, height)) {
+            p.pos[1] = height;
+            p.velocity[1] = 0;
+            if (p.state == Pedestrian::State::Thrown) {
+                if (p.health <= 1e-5f) {
+                    Die(p, kActFall);
+                } else {
+                    p.state = Pedestrian::State::Down;
+                    Play(p, kActFall, "Die_Fall");
+                }
+            }
+        } else {
+            p.velocity[1] -= 0.125f;  // 0x4c4c40
+            p.pos[1] += p.velocity[1] * kTick;
+        }
+        for (Pedestrian::Play* c : { &p.body, &p.hit }) {
+            if (!c->clip.clip) continue;
+            c->t += kTick;
+            const float d = c->clip.clip->duration;
+            if ((c->flags & kAnimRepeat) && d > 0) {
+                const float loop = c->flags & kAnimPingPong ? 2 * d : d;
+                if (c->t >= loop) c->t = std::fmod(c->t, loop);
+            } else if (c->t >= d && c == &p.hit) {
+                c->clip.clip = nullptr;
+            }
+        }
+        p.fade = std::min(1.0f, p.fade + kTick / kFade);
+        // 0x4c9d60: who stands closer than 0.8 m moves the player aside
+        const float d[3] = { p.pos[0] - player.pos[0], p.pos[1] - player.pos[1], p.pos[2] - player.pos[2] };
+        const float l2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if (player.onFoot && p.state != Pedestrian::State::Dead && l2 < 0.64f && l2 > 1e-5f) {
+            const float l = std::sqrt(l2), k = (0.8f - l) / l;
+            push[0] -= d[0] * k, push[1] -= d[2] * k;
+        }
+    }
+    Truncate(push, 0.0416666679f);
+}
+
+void Pedestrians::Shot(const float from[3])
+{
+    for (Pedestrian& p : people) {
+        const float d[3] = { p.pos[0] - from[0], p.pos[1] - from[1], p.pos[2] - from[2] };
+        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 1024.0f) p.alert = true;
+    }
+}
+
+void Pedestrians::Alarm(const float at[3])
+{
+    alarm_ = kAlarmTicks;
+    for (int k = 0; k < 3; ++k) alarmAt_[k] = at[k];
+}
+
+// 0x529730, the same body as a driver's.
+int Pedestrians::OnRay(const float from[3], const float dir[3], float& distance) const
+{
+    int who = -1;
+    for (size_t i = 0; i < people.size(); ++i) {
+        const Pedestrian& p = people[i];
+        if (p.state == Pedestrian::State::Dead) continue;
+        const float at[3] = { p.pos[0], p.pos[1] + kCentre, p.pos[2] };
+        const float t = (at[0] - from[0]) * dir[0] + (at[1] - from[1]) * dir[1] + (at[2] - from[2]) * dir[2];
+        if (t < 0 || (who >= 0 && t >= distance)) continue;
+        const float x = from[0] + dir[0] * t - at[0], y = from[1] + dir[1] * t - at[1], z = from[2] + dir[2] * t - at[2];
+        const float off = Length2(x, z);
+        const bool head = t < 30.0f && y > 0.45f && y < 0.7f && off < 0.0225f;
+        if (!head && (y < -1.0f || y > 0.5f || off > 0.09f)) continue;
+        who = int(i);
+        distance = t;
+    }
+    return who;
+}
+
+// 0x4c1d20
+void Pedestrians::Hurt(int i, float damage, const float from[3])
+{
+    if (i < 0 || size_t(i) >= people.size() || damage == 0) return;
+    Pedestrian& p = people[size_t(i)];
+    if (p.state == Pedestrian::State::Dead) return;
+    p.health -= damage;
+    if (p.health > 1e-5f) {
+        const AnimLookup::Entry* e = lookup_->Find("male", "Default", "Default", "Default", "Shot");
+        if (e && p.hit.clip.Bind(bank_->Find(e->clip), file_->skeletons[SkeletonOf(p)])) p.hit.t = 0;
+        if (log) log("People: one is hit at (%.1f %.1f), health %.2f", p.pos[0], p.pos[2], p.health);
+        return;
+    }
+    const float d[3] = { from[0] - p.pos[0], from[1] - p.pos[1] - kCentre, from[2] - p.pos[2] };
+    const float l = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    const int pick = int(l * 1000.0f) & 15;  // (the number behind & 15 is not known: stand-in)
+    const bool faced = l < 10.0f && (d[0] * std::sin(p.heading) + d[2] * std::cos(p.heading)) > 0.7f * l;
+    Die(p, faced ? kActDieBack : pick < 5 ? kActDieLeft : pick < 10 ? kActDieRight : kActDie);
+}
+
+void Pedestrians::Die(Pedestrian& p, int action)
+{
+    p.health = 0;
+    p.state = Pedestrian::State::Dead;
+    p.ticks = 0;
+    p.speed = 0;
+    const char* name = action == kActFall ? "Die_Fall" : action == kActDieBack ? "Die_Backwards" : action == kActDieLeft ? "Die_Left"
+                       : action == kActDieRight ? "Die_Right" : "Die";
+    if (!Play(p, action, name, "Dead")) Play(p, kActDie, "Die", "Dead");
+    if (log) log("People: one dies at (%.1f %.1f), clip %s", p.pos[0], p.pos[2], p.body.clip.clip ? p.body.clip.clip->name.c_str() : "-");
+}
+
+void Pedestrians::Say(Pedestrian& p, int what, const char* text)
+{
+    if (p.logged == what || !log || ++logged_ > 80) return;
+    p.logged = what;
+    log("People: one %s at (%.1f %.1f)", text, p.pos[0], p.pos[2]);
+}
+
+// ---------------------------------------------------------------- poses --
+
+size_t Pedestrians::SkeletonOf(const Pedestrian& p) const
+{
+    return std::min(size_t(std::max(0, int(Character(p).skeleton))), file_->skeletons.size() - 1);
+}
+
+// The character's own skeleton's line first, then the male one's (0x4ba530).
+bool Pedestrians::Play(Pedestrian& p, int action, const char* name, const char* condition)
+{
+    if (p.body.action == action) return true;
+    const Skeleton& s = file_->skeletons[SkeletonOf(p)];
+    const AnimLookup::Entry* e = nullptr;
+    if (s.name.compare(0, 6, "female") == 0) e = lookup_->Find("female", condition, "Default", "Default", name);
+    if (!e) e = lookup_->Find("male", condition, "Default", "Default", name);
+    Pedestrian::Play n;
+    if (!e || !n.clip.Bind(bank_->Find(e->clip), s)) return false;
+    n.flags = e->flags;
+    n.action = action;
+    p.from = p.body;
+    p.fade = p.body.clip.clip ? 0.0f : 1.0f;
+    p.body = n;
+    return true;
+}
+
+bool Pedestrians::Sample(const Pedestrian::Play& p, const Skeleton& s, Pose& pose) const
+{
+    if (!p.clip.clip) return false;
+    RestPose(s, pose);
+    const float d = p.clip.clip->duration, t = std::min(p.t > d && (p.flags & kAnimPingPong) ? 2 * d - p.t : p.t, d);
+    SamplePose(p.clip, p.flags & kAnimReverse ? d - t : t, pose);
+    return true;
+}
+
+bool Pedestrians::Draw(const Pedestrian& p, float f, float world[16], std::vector<float>& skin) const
+{
+    const Skeleton& s = file_->skeletons[SkeletonOf(p)];
+    Pose pose, old;
+    if (s.bones.size() > size_t(kMaxBones) || !Sample(p.body, s, pose)) return false;
+    if (p.fade < 1.0f && Sample(p.from, s, old)) {
+        BlendPose(s, old, pose, p.fade * p.fade * (3.0f - 2.0f * p.fade));
+        pose = old;
+    }
+    if (p.hit.clip.clip) AddPose(p.hit.clip, p.hit.t, 1.0f, pose);
+    float bones[kMaxBones * 16];
+    PoseMatrices(s, pose, bones);
+    const float turn = std::remainder(p.heading - p.before[3], 6.28318531f);
+    const float h = p.before[3] + turn * f, c = std::cos(h), n = std::sin(h);
+    const float m[16] = { c, 0, -n, 0, 0, 1, 0, 0, n, 0, c, 0, p.before[0] + (p.pos[0] - p.before[0]) * f,
+                          p.before[1] + (p.pos[1] - p.before[1]) * f, p.before[2] + (p.pos[2] - p.before[2]) * f, 1 };
+    memcpy(world, m, sizeof(m));
+    skin.resize(s.bones.size() * 16);
+    for (size_t b = 0; b < s.bones.size(); ++b) Mul(&s.bindInverse[b * 16], bones + b * 16, &skin[b * 16]);
+    return true;
+}

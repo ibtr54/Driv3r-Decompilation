@@ -1,0 +1,172 @@
+// The civilians on foot (BOOT_TO_MENU.md section 111): the people manager's
+// own part of the tick (0x4c9d60 -> 0x4caa80), their behaviours (personality
+// 5 of Missions\Personalities\Default.acp, 0x418c80) and how a wish becomes
+// a movement (0x4d40e0).
+//
+// Every 61 ticks one more is put on a footpath (RoadNetwork::Entry::walk)
+// where it crosses the 58.4 m circle around the camera, up to 8; farther than
+// 68 m they go. A behaviour answers with an acceleration; four groups are
+// asked in turn and the first with an answer wins:
+//   2        walls and posts in the way: three rays, the posts by distance
+//   9 + 11   cars about to pass within 3 m: aside; people with a gun in
+//            hand, explosions: away, and they never calm down
+//   8        people closer than 4 m: apart
+//   4        along the footpath
+//
+// Not here: the people who stand or sit at the city's attractors (0x4cae10,
+// 0x4cb030), the head that looks at cars and at the player (+0x190), voices,
+// the police. Stand-ins are marked in peds.cpp.
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "anim.h"
+#include "collision.h"
+#include "drivers.h"
+#include "onfoot.h"
+#include "props.h"
+#include "roads.h"
+#include "traffic.h"
+
+// A vehicle as the people meet it.
+struct PedVehicle
+{
+    float pos[3] = {}, dir[3] = {};  // dir: its nose
+    float speed = 0;                 // along the nose
+    bool driven = false;             // somebody sits in it
+    std::vector<FootObstacle> boxes;
+};
+
+struct PedPlayer
+{
+    bool onFoot = false, armed = false, dead = false;
+    float pos[3] = {};  // the feet
+};
+
+struct Pedestrian
+{
+    // A behaviour's clock in 0x418c80: asked when timer reaches interval.
+    struct Clock { float interval = 60, timer = 120, most = 60, least = 1, step = 60; };
+    enum class State { Walk, Thrown, Down, GetUp, Dead };
+    struct Play { ClipBinding clip; uint32_t flags = 0; float t = 0; int action = -1; };
+
+    int character = -1;
+    State state = State::Walk;
+    float pos[3] = {}, heading = 0, before[4] = {};  // feet; before: the last tick's x y z heading
+    float health = 1;
+    int ticks = 0;              // in this state
+
+    // 0x4d4060, the mover at character +0x1774
+    float accel[2] = {};        // x, z: the smoothed acceleration
+    float speed = 0;
+    float maxSpeed = 2, maxAccel = 2;    // +0x24, +0x28
+    float ownSpeed = 2, ownAccel = 2;    // what they go back to: 5 and 1 for who left a car
+    bool driver = false;        // left a car: does not count among the 8
+    float askSpeed = 0, askAccel = 0;    // +0x2c, +0x30: the largest of a tick
+
+    Clock clock[4];             // 2, 11, 8; 9 and 4 are asked every tick
+    std::vector<int> seen;      // 0x41a300: Pedestrian indices, -1 the player
+    bool alert = false;         // sees all around, not only ahead (+0xc = -1)
+
+    // 4: the footpath
+    int ref = -1, entered = 0;  // the lane; the end it came in by (+0x38)
+    int count = 0;
+    bool correcting = true;
+    // 2
+    bool probed = false;
+    float normal[3][2] = {};
+    bool struck[3] = {};
+    int postTicks = 0;
+    float postAt[2] = {};
+    std::vector<int> posts;     // into Pedestrians::posts_
+    // 9
+    int dodge = -1;
+    float dodgeDir[2] = {}, dodgeForce = 0;
+    // 11
+    bool flees = false;
+    float fleeDir[2] = {};
+
+    float velocity[3] = {};     // thrown or falling
+    Play body, from, hit;       // from: the clip it fades out of
+    float fade = 1;
+    int logged = -1;
+};
+
+class Pedestrians
+{
+public:
+    const CollisionWorld* collision = nullptr;
+    const CityGround* ground = nullptr;
+    const Props* props = nullptr;
+    void (*log)(const char* fmt, ...) = nullptr;
+
+    // The files must outlive this. False: no footpaths or nobody to walk.
+    bool Init(const RoadNetwork& roads, const CharacterFile& file, const AnimBank& bank, const AnimLookup& lookup,
+              const Drivers& who, uint32_t seed);
+    void Clear() { active_ = false, people.clear(); }
+    bool Active() const { return active_; }
+
+    // One 1/120 s tick. push: how far the people move the player aside
+    // (0x4c9d60's last part: x, z).
+    void Step(const float eye[3], const std::vector<PedVehicle>& cars, const PedPlayer& player, float push[2]);
+    // 0x41a240, 0x4ca9f0: a driver who has got out runs along the nearest
+    // footpath.
+    void Add(int character, const float feet[3], float heading, bool dead);
+    // Somebody (not dead) within this distance.
+    bool Near(const float at[3], float distance) const;
+    // 0x41a820: a shot from here: all within 32 m look around.
+    void Shot(const float from[3]);
+    // 0x7e98d4: an explosion: for 3 s people within 20 m run from it.
+    void Alarm(const float at[3]);
+    // The nearest living one on a bullet's way (dir of length 1); -1: none.
+    int OnRay(const float from[3], const float dir[3], float& distance) const;
+    // 0x4c1d20: damage 1 is a full health.
+    void Hurt(int i, float damage, const float from[3]);
+
+    // As Drivers::Draw.
+    bool Draw(const Pedestrian& p, float f, float world[16], std::vector<float>& skin) const;
+    const CharacterData& Character(const Pedestrian& p) const { return file_->characters[size_t(p.character)]; }
+
+    std::vector<Pedestrian> people;
+    int made = 0, removed = 0;
+
+private:
+    struct Spot { int road; float t; float dir[2]; };
+    void Place(const float eye[3], const std::vector<PedVehicle>& cars, const PedPlayer& player);
+    void Spots(const float eye[3], bool anywhere, std::vector<Spot>& out) const;
+    float Nearest(int ref, const float p[2], float out[3]) const;
+    void Neighbours(const PedPlayer& player);
+    void Wish(Pedestrian& p, const std::vector<PedVehicle>& cars, const PedPlayer& player, float out[2]);
+    int Walls(Pedestrian& p, float out[2]);
+    void Probe(Pedestrian& p, const std::vector<PedVehicle>& cars);
+    bool Dodge(Pedestrian& p, const std::vector<PedVehicle>& cars, float out[2]);
+    bool Flee(Pedestrian& p, const PedPlayer& player, float out[2]);
+    bool Apart(const Pedestrian& p, const PedPlayer& player, float out[2]) const;
+    void Follow(Pedestrian& p, float out[2]);
+    void Move(Pedestrian& p, const float wish[2]);
+    void Collide(Pedestrian& p, const std::vector<PedVehicle>& cars);
+    bool Ground(const Pedestrian& p, float& height) const;
+    bool Play(Pedestrian& p, int action, const char* name, const char* condition = "Default");
+    void Die(Pedestrian& p, int action);
+    void Say(Pedestrian& p, int what, const char* text);
+    bool Sample(const Pedestrian::Play& p, const Skeleton& s, Pose& pose) const;
+    size_t SkeletonOf(const Pedestrian& p) const;
+
+    const RoadNetwork* roads_ = nullptr;
+    const CharacterFile* file_ = nullptr;
+    const AnimBank* bank_ = nullptr;
+    const AnimLookup* lookup_ = nullptr;
+    const Drivers* who_ = nullptr;
+    struct Bound { float centre[2], radius; };
+    std::vector<Bound> bounds_;
+    struct Post { float at[2], y, radius; int instance; };
+    std::vector<Post> posts_;
+    TrafficRandom random_;
+    bool active_ = false, later_ = false;
+    int tick_ = 0, wait_ = 60, logged_ = 0;
+    float lastEye_[2] = {}, motion_[2] = {}, eyeSpeed_ = 0;
+    bool haveEye_ = false;
+    int alarm_ = 0;
+    float alarmAt_[3] = {};
+};

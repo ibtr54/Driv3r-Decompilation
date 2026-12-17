@@ -87,6 +87,7 @@
     <ClCompile Include="onfoot.cpp" />
     <ClCompile Include="roads.cpp" />
     <ClCompile Include="drivers.cpp" />
+    <ClCompile Include="peds.cpp" />
     <ClCompile Include="traffic.cpp" />
     <ClCompile Include="treeshadow.cpp" />
     <ClCompile Include="carworld.cpp" />
@@ -116,6 +117,7 @@
     <ClInclude Include="onfoot.h" />
     <ClInclude Include="roads.h" />
     <ClInclude Include="drivers.h" />
+    <ClInclude Include="peds.h" />
     <ClInclude Include="traffic.h" />
     <ClInclude Include="treeshadow.h" />
     <ClInclude Include="carworld.h" />
