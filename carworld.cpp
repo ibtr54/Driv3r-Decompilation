@@ -210,9 +210,9 @@ int CarWorld::Step(const float controls[5], bool handbrake)
             if (phase == 1) contacts.Pair(body, shapes, lw.body, lw.shapes);
         }
         // the props' debris (section 104): free bodies, as the loose parts
-        for (PropDebris& d : propDebris) {
+        for (PropDebris& d : (debrisOwner ? debrisOwner : this)->propDebris) {
             if (!d.active) continue;
-            if (d.body.state != 0x78) debrisContacts.Step(d.body, d.shapes, *collision, ground);
+            if (!debrisOwner && d.body.state != 0x78) debrisContacts.Step(d.body, d.shapes, *collision, ground);
             if (phase == 1) contacts.Pair(body, shapes, d.body, d.shapes);
         }
         // A prop broken by this step's pairs gets its debris body now
@@ -221,6 +221,7 @@ int CarWorld::Step(const float controls[5], bool handbrake)
         // from the next tick), then its ground and the integration.
         if (phase == 1 && props)
             for (int inst : props->TakeDebris()) SpawnPropDebris(inst);
+        if (phase == 1 && onPairs) onPairs();
     }
     debrisContacts.mode = contacts.mode = 0;
     (void)panelHits;
@@ -329,6 +330,32 @@ void CarWorld::Impact(const BodyContact& c, const float J[3], int hitRecord, flo
         tyres.gone[k] = damage.wheels[k].gone ? 1 : 0;
         car.wheelOff[k] = damage.wheels[k].gone ? 1 : 0;
     }
+}
+
+bool CarWorld::PairWith(CarWorld& other)
+{
+    // the car with a group as A: only A's group answers the impulse
+    if (!group.Active() && other.group.Active()) return other.PairWith(*this);
+    BodyContact hit;
+    float J[3] = {};
+    const auto own = contacts.onImpulse;
+    contacts.onImpulse = [&](const BodyContact& c, const float j[3]) {
+        hit = c;
+        memcpy(J, j, sizeof(J));
+    };
+    const bool met = contacts.Pair(body, shapes, other.body, other.shapes) != 0;
+    contacts.onImpulse = own;
+    if (!met) return false;
+    // the same contact seen from the other car
+    BodyContact back = hit;
+    std::swap(back.pointA, back.pointB);
+    std::swap(back.surfaceA, back.surfaceB);
+    std::swap(back.relA, back.relB);
+    float K[3];
+    for (int k = 0; k < 3; ++k) back.normal[k] = -hit.normal[k], K[k] = -J[k];
+    Impact(hit, J);
+    other.Impact(back, K);
+    return true;
 }
 
 // 0x506cd0 (BOOT_TO_MENU.md section 87, run 36): the wheel that came off
@@ -440,6 +467,7 @@ void CarWorld::SpawnLooseWheel(int slot)
 // 0x2d, mass 58.464).
 void CarWorld::SpawnPropDebris(int instance)
 {
+    if (debrisOwner) return debrisOwner->SpawnPropDebris(instance);
     if (!props || !props->City()) return;
     const CityPlacement& city = *props->City();
     const CityPlacement::PropType* t = props->TypeOfInstance(instance);

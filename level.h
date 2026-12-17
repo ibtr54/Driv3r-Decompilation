@@ -19,6 +19,7 @@
 #include "city.h"
 #include "mdpc.h"
 #include "mec.h"
+#include "roads.h"
 #include "vehicle.h"
 
 // The files the level loader queues (vtbl+8 0x44b360, in its order) for a
@@ -59,6 +60,8 @@ public:
     const std::vector<std::string>& Report() const { return report_; }
     const std::vector<MdpcPackage>& Packages() const { return packages_; }
     const CityPlacement& City() const { return city_; }
+    // The city's road network (roads.h), from the same .d3c.
+    const RoadNetwork& Roads() const { return roads_; }
     // The city's packages: Packages()[CityFirst(), CityEnd()).
     size_t CityFirst() const { return cityFirst_; }
     size_t CityEnd() const { return cityEnd_; }
@@ -80,6 +83,7 @@ private:
     std::vector<MdpcPackage> packages_;
     std::map<std::string, size_t> firstOf_;  // file -> its first package
     CityPlacement city_;
+    RoadNetwork roads_;
     size_t cityFirst_ = 0, cityEnd_ = 0;
     std::vector<VehicleData> vehicles_;
     std::vector<int> vehiclePackages_;

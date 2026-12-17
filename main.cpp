@@ -46,6 +46,7 @@
 #include "panels.h"
 #include "props.h"
 #include "story.h"
+#include "traffic.h"
 
 #pragma comment(lib, "winmm.lib")  // waveOut (menu sounds, music)
 #pragma comment(lib, "dinput8.lib")  // joystick (DirectInput8Create, c_dfDIJoystick2)
@@ -3120,9 +3121,9 @@ static UINT AxisVk(int id, int way)
 // The player's vehicle as the game creates it at the start pose (0x476480
 // -> 0x50e940, vehicle.h): its package in Vehicles\<City>.vvs, the shared
 // vehicle materials, the body parts with the body's World and the wheels
-// with theirs. The object's colour (+0x50) is black, as traced for the
-// default vehicle 6 (g_colourWeightsVec (0, 0, 0, 0) on its paint); where
-// the game takes it from was not traced. False when the vehicle is not in
+// with theirs. The object's colour (+0x50) is the vehicle's first one, black
+// for the default vehicle 6 as traced (g_colourWeightsVec (0, 0, 0, 0) on
+// its paint; BOOT_TO_MENU.md section 107). False when the vehicle is not in
 // the file.
 static bool RideVehicleDraw(const LevelLoader& loader, int id, const float pose[4], float ground, VehicleDraw& out,
                             float& height)
@@ -3136,6 +3137,13 @@ static bool RideVehicleDraw(const LevelLoader& loader, int id, const float pose[
         out = VehicleDraw();
         out.package = &p;
         out.globals = loader.FirstPackageOf("Vehicles\\Miami\\CarGlobalsMiami.vgt");
+        // its colour 0 (0x502aa0 -> 0x50b000: the handling's key 142, RGBA)
+        float handling[kHandlingKeys];
+        if (RideHandling(id, handling)) {
+            uint32_t rgba;
+            memcpy(&rgba, &handling[142], 4);
+            for (int c = 0; c < 3; ++c) out.colour[c] = float((rgba >> (24 - 8 * c)) & 0xff) * 0.00392156886f;
+        }
         float body[16];
         std::vector<float> wheels;
         VehicleCreationPose(v, p, pose, ground, RideLift(id), body, wheels, height);
@@ -3285,10 +3293,25 @@ public:
                            loader_.City().water.height);
             if (haveActor) actor.model = foot_.Character().model, actor.shadowModel = foot_.Character().shadowModel;
             footOn_ = false;
+            // The traffic's models (traffic.h); its cars come below.
+            char mpc[40];
+            snprintf(mpc, sizeof(mpc), "Missions\\Mission%.2d.mpc", mission);
+            TrafficDensity density;
+            const bool haveDensity = density.Load(ReadFile(g.gameDir + "\\" + mpc));
+            const uint32_t seed = GetTickCount();
+            traffic_.log = &::Log;
+            const bool haveTraffic = traffic_.Init(loader_.Roads(), loader_.Vehicles(), loader_.VehiclePackages(),
+                                                   loader_.Packages(), density, RideHandling, seed);
+            Log("Level 0x%02x: traffic %s: %d moving, %d parked, from %.1f m to %.1f m (%s); %zu models, seed %u", mission,
+                haveTraffic ? "on" : "off", density.moving, density.parked, density.in, density.out,
+                haveDensity ? mpc : "no EMMS", traffic_.Models().size(), seed);
+            std::vector<const MdpcPackage*> trafficPackages;
+            for (const auto& m : traffic_.Models()) trafficPackages.push_back(m->package);
             if (city_.Init(view_.Device(), g.gameDir + "\\Driv3r.exe") &&
                 city_.Upload(loader_.Packages(), loader_.CityFirst(), loader_.CityEnd(), loader_.City(),
                              loader_.FirstPackageOf(mood_.skydome), loader_.FirstPackageOf("sfx\\sfx.pmu"),
-                             haveCar ? &car : nullptr, haveActor ? &actor : nullptr))
+                             haveCar ? &car : nullptr, haveActor ? &actor : nullptr, &trafficPackages,
+                             loader_.FirstPackageOf("Vehicles\\Miami\\CarGlobalsMiami.vgt")))
                 Log("Level 0x%02x: Direct3D 9 view (back buffer %s), %d effects from Driv3r.exe%s%s, %zu city groups "
                     "drawn, %zu left out",
                     mission, view_.HasAlpha() ? "A8R8G8B8" : "without alpha (X8R8G8B8: the shadow patch, or the desktop format)", city_.effects,
@@ -3352,6 +3375,12 @@ public:
             carOn_ = false;
             if (haveCar) InitCar(rideVehicle, pose, car);
             InitFoot(haveActor, pose, ground);
+            traffic_.collision = &collision_;
+            traffic_.ground = &loader_.City().ground;
+            traffic_.props = &props_;
+            world_.onPairs = [this] { traffic_.PairsWith(world_); };
+            trafficTicks_ = 0;
+            traffic_.Fill(startEye_, TrafficSees());
             if (haveCar && !carOn_) {  // no physics: the creation pose, the rims hidden
                 std::vector<float> worlds;
                 std::vector<uint8_t> hidden;
@@ -3740,8 +3769,14 @@ private:
         carClock_ += dt > 0.25f ? 0.25f : dt;
         const double h = 1.0 / 120.0;
         if (!carOn_) {
-            while (carClock_ >= h) carClock_ -= h, StepFoot();
+            while (carClock_ >= h) {
+                carClock_ -= h;
+                StepTraffic();
+                for (int inst : props_.TakeBroken()) city_.HideCityInstance(inst);
+                StepFoot();
+            }
             DrawFoot(float(carClock_ * 120.0));
+            DrawTraffic(float(carClock_ * 120.0));
             std::vector<CityRenderer::MarkSet> sets;
             AddWorldMarks(sets);
             city_.SetVehicleMarks(std::move(sets));
@@ -3758,6 +3793,7 @@ private:
             // tick and controls, the contacts (and the damage they cause),
             // the free bodies, the integration or the group's solver
             world_.Step(controls_, handbrake_);
+            StepTraffic();
             // props broken by this step's contacts disappear, unless they
             // became debris (BOOT_TO_MENU.md sections 81 and 104: drawn with
             // their bodies below)
@@ -3825,6 +3861,7 @@ private:
                 MatMul4(&panelDraw_[k * 17], &b->matrix[0][0], &carWorld_[dp * 16]);
             }
         city_.SetVehiclePose(carWorld_, &carHidden_);
+        DrawTraffic(f);
         // the props' debris: the model at the part's inverse times the
         // body's matrix (0x4e2860; the body's latest matrix, not blended)
         for (const CarWorld::PropDebris& d : world_.propDebris) {
@@ -3891,6 +3928,55 @@ private:
             normal[3] = 0;
             r->Add(point, vel, normal, int(car_.OU(0x78 + w * 0xd0)), city_.MoodParticle());
         }
+    }
+
+    // --------------------------------------------------------- traffic --
+    // The civilian traffic (traffic.h, BOOT_TO_MENU.md section 107).
+    TrafficPlayer TrafficSees()
+    {
+        TrafficPlayer p;
+        p.car = carOn_ ? &world_ : nullptr;
+        p.onFoot = OnFootNow();
+        for (int k = 0; k < 3; ++k) p.foot[k] = footOn_ ? foot_.pos[k] : startEye_[k], p.footVel[k] = foot_.velocity[k];
+        return p;
+    }
+    void StepTraffic()
+    {
+        if (!traffic_.Active()) return;
+        // around the game's camera, not the free one
+        const float* eye = !free_ ? shownEye_ : carOn_ ? carCamera_ + 12 : startEye_;
+        if (drawn_ == 0) eye = startEye_;
+        traffic_.Step(eye, TrafficSees());
+        if (++trafficTicks_ % 1200 == 0 && trafficTicks_ <= 72000) {
+            int driving = 0, standing = 0, off = 0;
+            float speed = 0;
+            for (const auto& c : traffic_.cars) {
+                if (c->parked) continue;
+                ++driving;
+                speed += c->Speed();
+                standing += std::fabs(c->Speed()) < 0.5f;
+                off += c->offRoute || c->wrecked;
+            }
+            Log("Traffic: after %d s: %d driving (mean %.1f m/s, %d standing, %d off their way), %zu cars, %d made, %d removed",
+                trafficTicks_ / 120, driving, driving ? speed / float(driving) : 0.0f, standing, off, traffic_.cars.size(),
+                traffic_.made, traffic_.removed);
+        }
+    }
+    void DrawTraffic(float f)
+    {
+        std::vector<CityRenderer::TrafficItem> items;
+        for (const auto& c : traffic_.cars) {
+            c->Place(f);
+            CityRenderer::TrafficItem t;
+            t.model = c->modelIndex;
+            t.parts = &c->model->drawParts;
+            t.worlds = &c->worlds;
+            t.hidden = &c->hidden;
+            t.dents = &c->dent;
+            memcpy(t.colour, c->model->colour[c->colour], sizeof(t.colour));
+            items.push_back(t);
+        }
+        city_.SetTraffic(items);
     }
 
     // --------------------------------------------------------- on foot --
@@ -4037,15 +4123,21 @@ private:
         }
         mouseX_ = mouseY_ = 0;
         std::vector<FootObstacle> boxes;
-        if (carOn_)
-            for (const VehicleData::Shape& s : carShapes_) {
+        auto carBoxes = [&boxes](const CarWorld& car) {
+            for (const VehicleData::Shape& s : car.shapes) {
                 if (s.type != 0) continue;
                 FootObstacle o;
-                MatMul4(s.local, &carBody_.matrix[0][0], o.matrix);
+                MatMul4(s.local, &car.body.matrix[0][0], o.matrix);
                 memcpy(o.half, s.size, sizeof(o.half));
-                memcpy(o.vel, carBody_.vel, sizeof(o.vel));
+                memcpy(o.vel, car.body.vel, sizeof(o.vel));
                 boxes.push_back(o);
             }
+        };
+        if (carOn_) carBoxes(world_);
+        for (const auto& c : traffic_.cars) {
+            const float x = c->world.body.pos[0] - foot_.pos[0], z = c->world.body.pos[2] - foot_.pos[2];
+            if (x * x + z * z < 12.0f * 12.0f) carBoxes(c->world);
+        }
         const int gun = foot_.gun, jump = foot_.JumpState(), crouch = foot_.CrouchState();
         const bool swim = foot_.Swimming(), dead = foot_.dead;
         foot_.Tick(in, boxes);
@@ -4114,14 +4206,14 @@ private:
     // A bullet against the car's shapes; its marks as key B makes them.
     bool BulletCar(const float from[3], const float dir[3], float reach, int gun)
     {
-        if (!carOn_ || !carVehicle_) return false;
         float best = reach;
-        bool hit = false;
-        for (size_t i = 0; i < carShapes_.size(); ++i) {
-            const VehicleData::Shape& s = carShapes_[i];
-            if (s.type != 0 || (i == 0 && carShapes_.size() > 1)) continue;  // 0: the box around the others
+        CarWorld* hit = nullptr;
+        auto ray = [&](CarWorld& car) {
+          for (size_t i = 0; i < car.shapes.size(); ++i) {
+            const VehicleData::Shape& s = car.shapes[i];
+            if (s.type != 0 || (i == 0 && car.shapes.size() > 1)) continue;  // 0: the box around the others
             float m[16];
-            MatMul4(s.local, &carBody_.matrix[0][0], m);
+            MatMul4(s.local, &car.body.matrix[0][0], m);
             float t0 = 0, t1 = best;
             for (int k = 0; k < 3 && t0 <= t1; ++k) {
                 float o = 0, d = 0;
@@ -4134,18 +4226,23 @@ private:
                 if (a > b) std::swap(a, b);
                 t0 = std::max(t0, a), t1 = std::min(t1, b);
             }
-            if (t0 <= t1 && t0 < best) best = t0, hit = true;
-        }
+            if (t0 <= t1 && t0 < best) best = t0, hit = &car;
+          }
+        };
+        if (carOn_ && carVehicle_) ray(world_);
+        for (const auto& c : traffic_.cars) ray(c->world);
         if (!hit) return false;
-        const float* b = &carBody_.matrix[0][0];
+        RigidBody& body = hit->body;
+        const float* b = &body.matrix[0][0];
         float at[3], local[3], push[3], turn[3], arm[3];
-        const float impulse = std::min(300.0f, carBody_.mass * 8.0f * GunDamage(gun, best));
+        const float impulse = std::min(300.0f, body.mass * 8.0f * GunDamage(gun, best));
         for (int k = 0; k < 3; ++k) at[k] = from[k] + dir[k] * best, arm[k] = at[k] - b[12 + k], push[k] = dir[k] * impulse;
         for (int k = 0; k < 3; ++k) local[k] = arm[0] * b[4 * k] + arm[1] * b[4 * k + 1] + arm[2] * b[4 * k + 2];
         for (int k = 0; k < 3; ++k) turn[k] = arm[(k + 1) % 3] * push[(k + 2) % 3] - arm[(k + 2) % 3] * push[(k + 1) % 3];
         const float linear[4] = { push[0], push[1], push[2], 0 }, angular[4] = { turn[0], turn[1], turn[2], 0 };
-        carBody_.ApplyImpulse(linear, angular);
-        if (!carVehicle_->markPoints.empty() && !damage_.records.empty())
+        body.ApplyImpulse(linear, angular);
+        // (the traffic's cars take no bullet marks yet)
+        if (hit == &world_ && !carVehicle_->markPoints.empty() && !damage_.records.empty())
             carMarks_.Hit(*carVehicle_, markPool_, damage_.records, damage_.recordPart, local, carDrawBody_);
         return true;
     }
@@ -4194,7 +4291,7 @@ private:
         const float d[3] = { grenade_.vel[0] / v, grenade_.vel[1] / v, grenade_.vel[2] / v };
         CollisionWorld::Hit hit;
         bool end = collision_.Cast(&loader_.City().ground, grenade_.pos, d, v * h, hit);
-        if (!end && carOn_) end = BulletCar(grenade_.pos, d, v * h, 8);
+        if (!end) end = BulletCar(grenade_.pos, d, v * h, 8);
         for (int k = 0; k < 3; ++k) grenade_.pos[k] += d[k] * (end && hit.distance > 0 ? hit.distance : v * h);
         if (!end && ++grenade_.age < 1200) return;
         grenade_.on = false;
@@ -4270,6 +4367,8 @@ private:
     int markLog_ = 0;
     uint32_t markRng_ = 1;
     Props props_;                  // the smashable props (props.h)
+    Traffic traffic_;              // the civilian cars (traffic.h)
+    int trafficTicks_ = 0;
     int propLog_ = 0;
     std::vector<float> panelDraw_;  // per record: the part's draw matrix in its body (16), drawn so (1)
     int smokeLog_ = 0;

@@ -1,0 +1,178 @@
+// The civilian traffic (BOOT_TO_MENU.md section 107): the traffic manager
+// [0x8ac318] (ctor 0x410290, tick 0x410e10). It keeps a number of moving
+// and parked cars (the mission's EMMS chunk) within a ring around the
+// camera, gives each moving car a route of lanes and junction curves
+// (roads.h) and drives it with the same controls the player's car has: the
+// cars are complete ones (carworld.h), with their contacts, damage and
+// loose parts.
+//
+// Not here: the motorbikes, the parked cars at attractors (kinds 2..8 of 0x412a30: garages,
+// car parks), the drivers (nobody sits in the cars), gunfire scaring them,
+// horns and lamps, articulated trucks and the police.
+#pragma once
+
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "carworld.h"
+#include "mdpc.h"
+#include "roads.h"
+#include "vehicle.h"
+
+// The mission's EMMS chunk (0x28 bytes, setup +0xc).
+struct TrafficDensity
+{
+    bool active = false;   // +0x14
+    int moving = 0;        // +0x18
+    int parked = 0;        // +0x1c
+    float in = 120, out = 125;  // +0x20 / +0x24: cars appear at / go beyond (0x410d10)
+    bool Load(const std::vector<uint8_t>& mpc);
+};
+
+// The additive lagged generator every system of the game has its own of.
+struct TrafficRandom
+{
+    uint32_t v[17] = {};
+    int at = 0;
+    void Seed(uint32_t s);
+    uint32_t Next();
+    float Float() { return float(double(Next()) * 2.3283064365386963e-10); }
+    int Below(int n) { return int((Next() >> 5) % uint32_t(n)); }
+};
+
+// A vehicle id the traffic uses in this city.
+struct TrafficModel
+{
+    const VehicleData* data = nullptr;
+    const MdpcPackage* package = nullptr;
+    float table[kHandlingKeys] = {};
+    int cls = 0;
+    float offset = 0, lift = 0;  // WheelOffset; + RestCompression
+    float weight = 0;            // 0x71b780 (Miami)
+    bool heavy = false;          // 0x71b330
+    float radius = 3;            // the half diagonal of the bounding box (model +0x830)
+    float half[3] = {};          // half width, height, length
+    float colour[8][4] = {};     // the handling keys 142..149, RGBA (0x50b000)
+    std::vector<int> drawParts;  // per drawn part its model: body, wheels, rims
+};
+
+// One part of a route: a lane, or a junction's curve.
+struct RouteStep
+{
+    bool conn = false;
+    int id = 0;             // RoadNetwork::refs / conns
+    bool reversed = false;  // a lane driven from t = 1 to 0
+    float length = 0;       // a curve counts as 30 (0x40b1xx)
+    float wait = 0;         // how long the car stood near the curve's start
+    bool go = false;        // it may enter a give-way curve
+};
+
+struct TrafficCar
+{
+    const TrafficModel* model = nullptr;
+    int modelIndex = -1;
+    int colour = 0;
+    bool parked = false;
+    int slot = 0;           // 0..11: which ticks it thinks in
+    CarWorld world;
+    std::deque<RouteStep> route;
+    float s = 0;            // along the route from the first step's start
+    RoadPoint on;           // the route's point nearest to the car
+    float away = 0;         // the distance to it
+    bool offRoute = false, settling = true;  // settling: new on the lane, its heading not judged
+    bool wrecked = false;
+    const char* why = "";      // what it last had to stop for (log)
+    bool rested = false;
+    int touched = -1000;         // the car's age at its last logged contact
+    int blocked = -1;       // the lane it reserves
+    float laneWait = 0;     // until it may change lanes
+    float controls[5] = {};
+    bool handbrake = false;
+    int age = 0;
+
+    // Drawing: the parts in the world after Traffic::Draw.
+    std::vector<float> local, worlds, dent, panel;
+    std::vector<uint8_t> hidden;
+    void Place(float f);    // between the last two ticks
+    float Speed() const;    // along its own nose
+    int DrawPartOfRecord(int record) const;
+};
+
+// What the traffic sees of the player.
+struct TrafficPlayer
+{
+    CarWorld* car = nullptr;  // the player's car, occupied or not
+    bool onFoot = false;
+    float foot[3] = {}, footVel[3] = {};
+};
+
+class Traffic
+{
+public:
+    const CollisionWorld* collision = nullptr;
+    const CityGround* ground = nullptr;
+    Props* props = nullptr;
+    void (*log)(const char* fmt, ...) = nullptr;
+
+    // handling: a vehicle's table (false: none). False: no roads, no
+    // models or a mission without traffic.
+    bool Init(const RoadNetwork& roads, const std::vector<VehicleData>& vehicles, const std::vector<int>& packages,
+              const std::vector<MdpcPackage>& all, const TrafficDensity& density,
+              const std::function<bool(int id, float table[kHandlingKeys])>& handling, uint32_t seed);
+    void Clear();
+    bool Active() const { return active_; }
+    const std::vector<std::unique_ptr<TrafficModel>>& Models() const { return models_; }
+
+    // The level's first cars, all around eye (0x412a30 with first set).
+    void Fill(const float eye[3], const TrafficPlayer& player);
+    // One 1/120 s tick after the player's car's.
+    void Step(const float eye[3], const TrafficPlayer& player);
+    // The player's car against the traffic, in the pairs' phase of its step.
+    void PairsWith(CarWorld& car);
+
+    std::vector<std::unique_ptr<TrafficCar>> cars;
+    int made = 0, removed = 0, hits = 0;
+
+private:
+    struct Candidate { int road; float t, dt; float dir[2]; };
+    void Place(const float eye[3], const TrafficPlayer& player, bool first);
+    bool PlaceMoving(const float eye[3], const TrafficPlayer& player, bool first);
+    bool PlaceParked(const float eye[3], const TrafficPlayer& player, bool first);
+    int PickModel(bool parked);
+    void Around(const float eye[3], std::vector<Candidate>& out) const;    // 0x4443a0: road parts within the radius
+    void Crossings(const float eye[3], std::vector<Candidate>& out) const; // 0x40ed00: where roads cross it
+    const Candidate* Choose(const std::vector<Candidate>& list, bool parking, bool first);
+    bool Clear(const float pos[3], const float dir[3], float speed, float radius, float seconds, const TrafficPlayer& player);
+    TrafficCar* Spawn(int model, const float pos[3], const float dir[3], float speed);
+    void Remove(size_t k);
+    RoadPoint RouteAt(const TrafficCar& c, float s) const;
+    float RouteLength(const TrafficCar& c) const;
+    void Extend(TrafficCar& c);
+    void Track(TrafficCar& c);
+    void Drive(TrafficCar& c, const TrafficPlayer& player);
+    bool ChangeLane(TrafficCar& c, float speed);
+    float StopDistance(TrafficCar& c, float speed, float front);
+    float TargetSpeed(const TrafficCar& c) const;
+    void StepSpeeds(const TrafficCar& c, size_t step, float at, float& cur, float& len, float& along, float& next) const;
+    float LaneSpeed(const TrafficCar& c, const RouteStep& r, float piece) const;
+    const int* LightOf(const RouteStep& r) const;
+    void Block(TrafficCar& c, int ref);
+
+    RoadNetwork roads_;
+    struct Bound { float centre[2], radius; };
+    std::vector<Bound> bounds_;     // per road
+    std::vector<std::unique_ptr<TrafficModel>> models_;
+    std::vector<int> recent_;       // the last models made, newest first (0x416fa0)
+    std::vector<int> reserved_;     // per lane reference (0x40f1d0 / 0x40f270)
+    TrafficDensity density_;
+    TrafficRandom random_;
+    bool active_ = false;
+    int tick_ = 0, cursor_ = 0;
+    float lastEye_[2] = {}, motion_[2] = {}, eyeSpeed_ = 0;
+    bool haveEye_ = false;
+    int logged_ = 0;
+};

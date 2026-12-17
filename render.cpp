@@ -737,7 +737,8 @@ void CityRenderer::ResolveGroups(Package& p, const std::map<uint32_t, int>& byUi
 
 bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first, size_t end, const CityPlacement& city,
                           const MdpcPackage* sky, const MdpcPackage* sfx, const VehicleDraw* vehicle,
-                          const ActorDraw* actor)
+                          const ActorDraw* actor, const std::vector<const MdpcPackage*>* traffic,
+                          const MdpcPackage* carGlobals)
 {
     if (!device_) { error_ = "no device"; return false; }
     std::map<uint32_t, int> byUid;  // the table 0x8b5310 (0x57c058)
@@ -923,8 +924,9 @@ bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first
     vehicleWorldPart_.clear();
     vehicleDamage_.clear();
     vehicleInfo.clear();
+    std::map<uint32_t, int> carUid;
+    std::map<const MdpcPackage*, int> carPackages;
     if (vehicle && vehicle->package) {
-        std::map<uint32_t, int> carUid;
         if (vehicle->globals) {
             carUid[vehicle->globals->uid] = int(packages_.size());
             AddPackage(*vehicle->globals);
@@ -932,6 +934,7 @@ bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first
         int car = int(packages_.size());
         AddPackage(*vehicle->package);
         ResolveGroups(packages_.back(), carUid, car, true);
+        carPackages[vehicle->package] = car;
         memcpy(vehicleColour_, vehicle->colour, sizeof(vehicleColour_));
         std::map<int, size_t> perFx;
         vehicleWorlds_.reserve(vehicle->parts.size());
@@ -959,6 +962,26 @@ bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first
             vehicleInfo += buf;
         }
     }
+    // The traffic's models (each package once).
+    trafficPackages_.clear();
+    trafficInstances_.clear();
+    trafficParts_.clear();
+    trafficShown_ = 0;
+    if (traffic && !traffic->empty() && carUid.empty() && carGlobals) {
+        carUid[carGlobals->uid] = int(packages_.size());
+        AddPackage(*carGlobals);
+    }
+    if (traffic)
+        for (const MdpcPackage* p : *traffic) {
+            auto known = carPackages.find(p);
+            if (known == carPackages.end()) {
+                const int index = int(packages_.size());
+                AddPackage(*p);
+                ResolveGroups(packages_.back(), carUid, index, true);
+                known = carPackages.emplace(p, index).first;
+            }
+            trafficPackages_.push_back(known->second);
+        }
     // The player on foot: the character's package and the guns', each with
     // its own materials.
     actorBody_ = actorShadow_ = -1;
@@ -1292,7 +1315,7 @@ void CityRenderer::BindGroup(const Package::Group& info, int state, const float 
         // 0); 4 (colour, 0); 8 (0.5, 0.5, 0.5, damage); 0x10 (colour,
         // damage), the colour being the object's +0x50; others unchanged.
         if (e.colourWeights) {
-            const float* c = vehicleColour_;
+            const float* c = drawColour_ ? drawColour_ : vehicleColour_;
             D3DXVECTOR4 w;
             bool set = true;
             switch (info.colourMode) {
@@ -2095,6 +2118,13 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
         submitted.push_back({ idx, lod });
     }
 
+    // The traffic's cars, as the player's.
+    for (size_t i = 0; i < trafficShown_; ++i) {
+        Lod lod;
+        lod.mask = 0x22;
+        submitted.push_back({ trafficInstances_[i], lod });
+    }
+
     // The player on foot and the guns' models: the nearest detail slot's own
     // mask (the characters' slots 0, 1 and 4 have 0x10, 8 and 4) and the
     // shadow volume's 0x20. Stand-in: always the nearest detail.
@@ -2228,10 +2258,12 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
                 if (o.inst->world && !o.inst->submesh) Transpose(o.world, world);
                 else worldOf(o.world, *it.sm, world);
                 drawDamage_ = o.inst->damage ? *o.inst->damage : 0.0f;
+                drawColour_ = o.inst->colour;
                 drawSkin_ = o.inst->skin;
                 DrawGroup(p, p.data->models[o.inst->model], *it.g, *it.info, state, world, applied, o.alpha,
                           o.inst->substance);
                 drawDamage_ = 0;
+                drawColour_ = nullptr;
                 drawSkin_ = nullptr;
                 if (redraw) ++frameRedraws;
             }
@@ -2402,6 +2434,10 @@ void CityRenderer::Release()
     vehicleWorldPart_.clear();
     vehicleDamage_.clear();
     vehicleInfo.clear();
+    trafficPackages_.clear();
+    trafficInstances_.clear();
+    trafficParts_.clear();
+    trafficShown_ = 0;
     if (white_) white_->Release();
     shared_ = nullptr;
     pool_ = nullptr;
@@ -2432,6 +2468,35 @@ void CityRenderer::SetActor(bool visible, const float world[16], const std::vect
     // The shader's bones are rows x column vector (like World): transposed.
     actorSkin_.resize(skin.size() / 16);
     for (size_t b = 0; b < actorSkin_.size(); ++b) Transpose(&skin[b * 16], reinterpret_cast<float*>(&actorSkin_[b]));
+}
+
+void CityRenderer::SetTraffic(const std::vector<TrafficItem>& items)
+{
+    trafficShown_ = 0;
+    for (const TrafficItem& t : items) {
+        if (t.model < 0 || size_t(t.model) >= trafficPackages_.size()) continue;
+        const int package = trafficPackages_[size_t(t.model)];
+        for (size_t i = 0; i < t.parts->size() && (i + 1) * 16 <= t.worlds->size(); ++i) {
+            const int model = (*t.parts)[i];
+            if ((*t.hidden)[i] || model < 0 || size_t(model) >= packages_[size_t(package)].data->models.size()) continue;
+            if (trafficShown_ == trafficInstances_.size()) {
+                trafficInstances_.push_back(int(instances_.size()));
+                instances_.emplace_back();
+                trafficParts_.emplace_back();
+            }
+            TrafficPart& p = trafficParts_[trafficShown_];
+            memcpy(p.world, &(*t.worlds)[i * 16], sizeof(p.world));
+            p.dent = (*t.dents)[i];
+            memcpy(p.colour, t.colour, sizeof(p.colour));
+            Instance& inst = instances_[size_t(trafficInstances_[trafficShown_++])];
+            inst.package = package;
+            inst.model = uint32_t(model);
+            inst.world = p.world;
+            inst.damage = &p.dent;
+            inst.colour = p.colour;
+            memcpy(inst.centre, p.world + 12, sizeof(inst.centre));
+        }
+    }
 }
 
 void CityRenderer::SetVehicleDamage(const std::vector<float>& damage)

@@ -1,0 +1,1021 @@
+// The civilian traffic: see traffic.h.
+#include "traffic.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "damage.h"
+
+namespace {
+
+const float kPi = 3.14159265f;
+const int kDrivers = 12;         // mgr +0x720 < 0xc (0x415210)
+const int kThinkTicks = 30;      // the cursor +0x7814 runs 0..29
+const float kThink = 0.25f;      // a driver's step: 30 ticks
+const float kCurveLength = 30;   // [0x71be08]
+
+// 0x71b780: the models of Miami's traffic and their weights.
+const struct { int id; float weight; } kMiami[] = {
+    { 2, 1.0f },   { 6, 0.3f },   { 10, 0.6f },  { 22, 0.3f },  { 23, 0.4f },  { 24, 0.8f },
+    { 31, 0.2f },  { 32, 0.8f },  { 33, 0.6f },  { 34, 0.3f },  { 35, 0.4f },  { 36, 0.3f },
+    { 37, 0.3f },  { 38, 0.3f },  { 39, 0.4f },  { 40, 1.0f },  { 44, 0.2f },
+};
+// 0x71b330: heavy vehicles (slower, only on roads with two lanes each way).
+const int kHeavy[] = { 0x0f, 0x13, 0x14, 0x18, 0x20, 0x24, 0x27, 0x36, 0x3a, 0x4c,
+                       0x31, 0x3c, 0x40, 0x49, 0x56, 0x57, 0x58, 0x5f, 0x1e };
+// 0x40bc90: these may steer up to 1.8.
+const int kWideSteer[] = { 0x24, 0x27, 0x3a, 0x3c, 0x49, 0x4c };
+
+float Clamp(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+float Wrap(float a)
+{
+    while (a > kPi) a -= 2 * kPi;
+    while (a < -kPi) a += 2 * kPi;
+    return a;
+}
+float Dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+void Mul(const float* a, const float* b, float* out)
+{
+    for (int r = 0; r < 4; ++r)
+        for (int k = 0; k < 4; ++k)
+            out[r * 4 + k] = a[r * 4] * b[k] + a[r * 4 + 1] * b[4 + k] + a[r * 4 + 2] * b[8 + k] + a[r * 4 + 3] * b[12 + k];
+}
+
+// The smallest horizontal distance between the lines two cars cover, from a
+// by da and from b by db (0x529ef0).
+float SegmentDistance(const float a[3], const float da[3], const float b[3], const float db[3])
+{
+    const float wx = a[0] - b[0], wz = a[2] - b[2];
+    const float A = da[0] * da[0] + da[2] * da[2], C = db[0] * db[0] + db[2] * db[2];
+    const float B = da[0] * db[0] + da[2] * db[2], D = da[0] * wx + da[2] * wz, E = db[0] * wx + db[2] * wz;
+    float best = 1e30f;
+    auto test = [&](float s, float t) {
+        s = Clamp(s, 0, 1), t = Clamp(t, 0, 1);
+        const float x = wx + da[0] * s - db[0] * t, z = wz + da[2] * s - db[2] * t;
+        best = std::min(best, x * x + z * z);
+    };
+    const float det = A * C - B * B;
+    if (det > 1e-5f) {
+        const float s = (B * E - C * D) / det, t = (A * E - B * D) / det;
+        if (s > 0 && s < 1 && t > 0 && t < 1) test(s, t);
+    }
+    test(0, C > 1e-5f ? E / C : 0), test(1, C > 1e-5f ? (E + B) / C : 0);
+    test(A > 1e-5f ? -D / A : 0, 0), test(A > 1e-5f ? (B - D) / A : 0, 1);
+    return std::sqrt(best);
+}
+
+}  // namespace
+
+bool TrafficDensity::Load(const std::vector<uint8_t>& d)
+{
+    *this = TrafficDensity();
+    auto u32 = [&](size_t o) { uint32_t v = 0; if (o + 4 <= d.size()) memcpy(&v, &d[o], 4); return v; };
+    auto f32 = [&](size_t o) { float v = 0; if (o + 4 <= d.size()) memcpy(&v, &d[o], 4); return v; };
+    if (d.size() < 16 || memcmp(d.data(), "CHNK", 4) != 0) return false;
+    const uint32_t n = u32(8);
+    for (uint32_t k = 0; k < n; ++k) {
+        const size_t e = 16 + size_t(k) * 16;
+        if (e + 16 > d.size()) return false;
+        if (memcmp(&d[e], "EMMS", 4) != 0) continue;
+        const size_t o = u32(e + 4);
+        if (o + 0x28 > d.size()) return false;
+        active = d[o + 0x14] != 0;
+        moving = int(std::min<uint32_t>(u32(o + 0x18), kDrivers));
+        parked = int(std::min<uint32_t>(u32(o + 0x1c), 32));
+        out = std::min(f32(o + 0x24), 180.0f);      // 0x410d10
+        in = std::min(f32(o + 0x20), out - 9.6f);
+        return in > 0;
+    }
+    return false;
+}
+
+void TrafficRandom::Seed(uint32_t s)
+{
+    for (uint32_t& x : v) {
+        s = s * 1664525u + 1013904223u;
+        x = s ^ (s >> 15);
+    }
+    at = 0;
+}
+
+uint32_t TrafficRandom::Next()
+{
+    at = at ? at - 1 : 16;
+    v[at] += v[(at + 5) % 17];
+    return v[at];
+}
+
+// ------------------------------------------------------------ the car --
+
+float TrafficCar::Speed() const { return Dot3(world.body.vel, world.body.matrix[2]); }
+
+int TrafficCar::DrawPartOfRecord(int record) const
+{
+    const int part = world.damage.recordPart[record];
+    for (size_t i = 0; i < model->data->bodyParts.size(); ++i)
+        if (model->data->bodyParts[i] == part) return int(i);
+    return -1;
+}
+
+// The parts' places for the draw, as the player's car's (main.cpp StepCar).
+void TrafficCar::Place(float f)
+{
+    const VehicleData& v = *model->data;
+    const size_t wheel0 = v.body.size(), rim0 = v.rim >= 0 ? wheel0 + v.wheels.size() : 0;
+    float body[16];
+    BlendBodyMatrix(&world.car.OF(0xac0), &world.body.matrix[0][0], f, body);
+    const WheelVisuals vis = WheelVisuals::Blend(world.wheelPrev, world.wheelVis, f);
+    for (size_t w = 0; w < v.wheels.size(); ++w) {
+        const VehicleWheel& wh = v.wheels[w];
+        const size_t part = wheel0 + w, rim = rim0 ? rim0 + w : 0;
+        if (wh.slot < 0 || wh.slot > 5) continue;
+        const bool front = wh.slot == 0 || wh.slot == 2;
+        const float spin = front ? vis.spinFront : vis.spinRear, steer = front ? vis.steer : 0.0f;
+        const float lift = WheelLift(model->table, model->cls, vis.compression[wh.slot]);
+        const bool burst = world.tyres.burst[wh.slot] && rim, gone = world.tyres.gone[wh.slot] != 0;
+        VehicleWheelLocal(wh, *model->package, spin, steer, lift, &local[part * 16]);
+        hidden[part] = burst || gone;
+        if (rim) {
+            VehicleRimLocal(wh, spin, steer, lift, &local[rim * 16]);
+            hidden[rim] = !burst || gone;
+        }
+    }
+    for (size_t i = 0; i * 16 < local.size(); ++i) Mul(&local[i * 16], body, &worlds[i * 16]);
+    for (const CarWorld::LooseWheel& lw : world.looseWheels) {
+        const size_t part = wheel0 + size_t(lw.wheel);
+        Mul(lw.drawRel, &lw.body.matrix[0][0], &worlds[part * 16]);
+        hidden[part] = 0;
+    }
+    for (size_t k = 0; k < world.damage.records.size(); ++k) {
+        const int dp = DrawPartOfRecord(int(k));
+        if (dp < 0) continue;
+        dent[size_t(dp)] = VehicleDent(v.parts[size_t(world.damage.recordPart[k])], world.damage.records[k]);
+        if (panel[k * 17 + 16] == 0) continue;
+        if (const RigidBody* b = world.group.BodyOfRecord(int(k))) Mul(&panel[k * 17], &b->matrix[0][0], &worlds[size_t(dp) * 16]);
+    }
+}
+
+// --------------------------------------------------------- the manager --
+
+void Traffic::Clear()
+{
+    cars.clear();
+    models_.clear();
+    recent_.clear();
+    reserved_.clear();
+    bounds_.clear();
+    roads_ = RoadNetwork();
+    active_ = haveEye_ = false;
+    tick_ = cursor_ = made = removed = hits = logged_ = 0;
+    eyeSpeed_ = 0;
+}
+
+bool Traffic::Init(const RoadNetwork& roads, const std::vector<VehicleData>& vehicles, const std::vector<int>& packages,
+                   const std::vector<MdpcPackage>& all, const TrafficDensity& density,
+                   const std::function<bool(int, float[kHandlingKeys])>& handling, uint32_t seed)
+{
+    Clear();
+    roads_ = roads;
+    density_ = density;
+    random_.Seed(seed);
+    if (!roads_.Ready() || !density.active) return false;
+    for (const auto& m : kMiami)
+        for (size_t k = 0; k < vehicles.size() && k < packages.size(); ++k) {
+            const VehicleData& v = vehicles[k];
+            if (v.id != m.id || packages[k] < 0 || v.collision.empty() || v.wheels.empty()) continue;
+            // the motorbikes (31, 44: class 0x115, physics of their own in the
+            // game) are not decoded
+            if (HandlingClass(v.id) == 0x115) continue;
+            auto t = std::make_unique<TrafficModel>();
+            if (!handling(v.id, t->table)) continue;
+            t->data = &v;
+            t->package = &all[size_t(packages[k])];
+            t->cls = HandlingClass(v.id);
+            t->offset = WheelOffset(t->table, t->cls);
+            t->lift = RestCompression(t->table) + t->offset;
+            t->weight = m.weight;
+            for (int h : kHeavy) t->heavy = t->heavy || h == v.id;
+            const float* size = v.collision[0].size;  // PDL z-up: x, along the car, up
+            t->half[0] = size[0], t->half[1] = size[2], t->half[2] = size[1];
+            t->radius = std::sqrt(Dot3(size, size));
+            for (int c = 0; c < 8; ++c) {
+                uint32_t rgba;
+                memcpy(&rgba, &t->table[142 + c], 4);
+                for (int j = 0; j < 4; ++j) t->colour[c][j] = float((rgba >> (24 - 8 * j)) & 0xff) * 0.00392156886f;
+            }
+            t->drawParts = v.body;
+            for (const VehicleWheel& w : v.wheels) t->drawParts.push_back(w.model);
+            if (v.rim >= 0) t->drawParts.insert(t->drawParts.end(), v.wheels.size(), v.rim);
+            models_.push_back(std::move(t));
+            break;
+        }
+    reserved_.assign(roads_.refs.size(), 0);
+    for (size_t r = 0; r < roads_.entries.size(); ++r) {
+        Bound b = { { 0, 0 }, -1 };
+        const RoadNetwork::Entry& e = roads_.entries[r];
+        const std::vector<int>& any = !e.forward.empty() ? e.forward : !e.back.empty() ? e.back : e.parking;
+        if (!any.empty()) {
+            const RoadPoint m = roads_.RefPoint(any[0], 0.5f);
+            b.centre[0] = m.pos[0], b.centre[1] = m.pos[2];
+            b.radius = roads_.roads[r].length * 0.5f + 1.0f;
+        }
+        bounds_.push_back(b);
+    }
+    active_ = !models_.empty();
+    return active_;
+}
+
+// ---------------------------------------------------------- placement --
+
+void Traffic::Around(const float eye[3], std::vector<Candidate>& out) const
+{
+    for (size_t r = 0; r < bounds_.size(); ++r) {
+        const float dx = bounds_[r].centre[0] - eye[0], dz = bounds_[r].centre[1] - eye[2];
+        const float reach = density_.in + bounds_[r].radius;
+        if (bounds_[r].radius < 0 || dx * dx + dz * dz > reach * reach) continue;
+        const RoadNetwork::Entry& e = roads_.entries[r];
+        const int ref = !e.forward.empty() ? e.forward[0] : !e.back.empty() ? e.back[0] : e.parking[0];
+        const int n = std::max(2, int(roads_.roads[r].length / 4.0f));
+        float from = -1;
+        for (int i = 0; i <= n; ++i) {
+            const float t = float(i) / float(n);
+            const RoadPoint p = roads_.RefPoint(ref, t);
+            const float x = p.pos[0] - eye[0], z = p.pos[2] - eye[2];
+            const bool in = x * x + z * z < density_.in * density_.in;
+            if (in && from < 0) from = t;
+            if (from >= 0 && (!in || i == n)) {
+                out.push_back({ int(r), from, t - from, { 0, 0 } });
+                from = -1;
+            }
+        }
+    }
+}
+
+void Traffic::Crossings(const float eye[3], std::vector<Candidate>& out) const
+{
+    for (size_t r = 0; r < bounds_.size() && out.size() < 128; ++r) {
+        const float dx = bounds_[r].centre[0] - eye[0], dz = bounds_[r].centre[1] - eye[2];
+        const float reach = density_.in + bounds_[r].radius, d = std::sqrt(dx * dx + dz * dz);
+        if (bounds_[r].radius < 0 || d > reach || d + bounds_[r].radius < density_.in) continue;
+        const RoadNetwork::Entry& e = roads_.entries[r];
+        const int ref = !e.forward.empty() ? e.forward[0] : !e.back.empty() ? e.back[0] : e.parking[0];
+        auto side = [&](float t, float dir[2]) {
+            const RoadPoint p = roads_.RefPoint(ref, t);
+            dir[0] = p.pos[0] - eye[0], dir[1] = p.pos[2] - eye[2];
+            const float l = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1]);
+            if (l > 0) dir[0] /= l, dir[1] /= l;
+            return l - density_.in;
+        };
+        const int n = std::max(2, int(roads_.roads[r].length / 8.0f));
+        float dir[2], before = side(0, dir);
+        for (int i = 1; i <= n; ++i) {
+            const float now = side(float(i) / float(n), dir);
+            if ((before < 0) != (now < 0)) {
+                float lo = float(i - 1) / float(n), hi = float(i) / float(n);
+                for (int k = 0; k < 10; ++k) {
+                    const float mid = 0.5f * (lo + hi);
+                    if ((side(mid, dir) < 0) == (before < 0)) lo = mid;
+                    else hi = mid;
+                }
+                Candidate c = { int(r), hi, 0, { 0, 0 } };
+                side(hi, c.dir);
+                out.push_back(c);
+            }
+            before = now;
+        }
+    }
+}
+
+// 0x443ff0 (later) / 0x4443a0 (the first cars): the crossings weighted by
+// their lanes; while the camera moves faster than 1 m/s only those within
+// 45 degrees of its motion.
+const Traffic::Candidate* Traffic::Choose(const std::vector<Candidate>& list, bool parking, bool first)
+{
+    if (list.empty()) return nullptr;
+    if (first) return &list[size_t(random_.Below(int(list.size())))];
+    std::vector<float> w;
+    float sum = 0;
+    for (const Candidate& c : list) {
+        const RoadNetwork::Entry& e = roads_.entries[size_t(c.road)];
+        const bool ahead = eyeSpeed_ <= 1.0f || c.dir[0] * motion_[0] + c.dir[1] * motion_[1] > 0.707106769f;
+        w.push_back(!ahead ? 0.0f : float(parking ? e.parking.size() : e.forward.size() + e.back.size()));
+        sum += w.back();
+    }
+    if (!(sum > 0)) return nullptr;
+    float x = random_.Float() * sum;
+    for (size_t k = 0; k < list.size(); ++k) {
+        x -= w[k];
+        if (x < 0) return &list[k];
+    }
+    return nullptr;
+}
+
+// 0x416fa0: by weight, less for a model that is on the road already or was
+// made recently (the k-th latest of 11 counts k / 11).
+int Traffic::PickModel(bool parked)
+{
+    std::vector<float> w;
+    float sum = 0;
+    for (size_t m = 0; m < models_.size(); ++m) {
+        float x = models_[m]->weight;
+        if (parked && models_[m]->heavy) x = 0;
+        if (!cars.empty()) {
+            int same = 0;
+            for (const auto& c : cars) same += c->modelIndex == int(m);
+            x *= 1.0f - float(same) / float(cars.size());
+        }
+        for (size_t k = 0; k < recent_.size() && k < 11; ++k)
+            if (recent_[k] == int(m)) {
+                x *= float(k) / 11.0f;
+                break;
+            }
+        w.push_back(x);
+        sum += x;
+    }
+    if (!(sum > 0)) return random_.Below(int(models_.size()));
+    float x = random_.Float() * sum;
+    for (size_t m = 0; m < w.size(); ++m) {
+        x -= w[m];
+        if (x < 0) return int(m);
+    }
+    return int(w.size()) - 1;
+}
+
+// 0x52a790: nobody within the radii of the way the new car covers in the
+// next seconds.
+bool Traffic::Clear(const float pos[3], const float dir[3], float speed, float radius, float seconds,
+                    const TrafficPlayer& player)
+{
+    const float way[3] = { dir[0] * speed * seconds, 0, dir[2] * speed * seconds };
+    auto free = [&](const float at[3], const float vel[3], float r) {
+        if (std::fabs(at[1] - pos[1]) > 8.0f) return true;  // another level (stand-in)
+        const float theirs[3] = { vel[0] * seconds, 0, vel[2] * seconds };
+        return SegmentDistance(pos, way, at, theirs) >= radius + r;
+    };
+    for (const auto& c : cars)
+        if (!free(c->world.body.pos, c->world.body.vel, c->model->radius)) return false;
+    if (player.car && player.car->vehicle && !player.car->shapes.empty()) {
+        const float* s = player.car->shapes[0].size;
+        if (!free(player.car->body.pos, player.car->body.vel, std::sqrt(Dot3(s, s)))) return false;
+    }
+    return !player.onFoot || free(player.foot, player.footVel, 1.0f);
+}
+
+TrafficCar* Traffic::Spawn(int index, const float pos[3], const float dir[3], float speed)
+{
+    const TrafficModel& m = *models_[size_t(index)];
+    // the ground under the place, road surface or bridge
+    const float start[3] = { pos[0], pos[1] + 3.0f, pos[2] }, down[3] = { 0, -1, 0 };
+    CollisionWorld::Hit hit;
+    const float height = collision && collision->Cast(ground, start, down, 8.0f, hit) ? start[1] - hit.distance : pos[1];
+    const float heading = std::atan2(dir[0], dir[2]), pose[4] = { pos[0], height, pos[2], heading };
+    float body[16], up = 0;
+    std::vector<float> wheels;
+    VehicleCreationPose(*m.data, *m.package, pose, height, m.lift, body, wheels, up);
+
+    auto car = std::make_unique<TrafficCar>();
+    TrafficCar* c = car.get();
+    c->model = &m;
+    c->modelIndex = index;
+    c->colour = int(random_.Next() & 7);  // 0x50b000
+    c->world.collision = collision;
+    c->world.ground = ground;
+    c->world.props = props;
+    const float at[3] = { body[12], body[13], body[14] };
+    c->world.Init(*m.data, m.data->id, m.table, m.offset, at, heading);
+    const float flat = std::sqrt(dir[0] * dir[0] + dir[2] * dir[2]);
+    if (speed > 0 && flat > 0) {
+        const float v[3] = { dir[0] / flat * speed, 0, dir[2] / flat * speed };
+        c->world.body.SetVelocity(v);  // 0x4069b0: the body alone, the wheels start from rest
+    }
+    const size_t parts = m.drawParts.size();
+    c->local.assign(parts * 16, 0.0f);
+    for (size_t i = 0; i < parts; ++i)
+        for (int k = 0; k < 4; ++k) c->local[i * 16 + size_t(k) * 5] = 1.0f;
+    c->worlds = c->local;
+    c->dent.assign(parts, 0.0f);
+    c->hidden.assign(parts, 0);
+    c->panel.assign(c->world.damage.records.size() * 17, 0.0f);
+    // the parts and wheels that come off, as the player's car's
+    c->world.onPartBody = [c](const DamageRequest& q) {
+        const int dp = c->DrawPartOfRecord(q.record);
+        if (dp < 0) return;
+        RigidBody placed;
+        PanelBody(c->model->data->damage[size_t(q.record)], q.matrix, &c->world.body.matrix[0][0], c->world.body, placed);
+        float inv[16], rel[16];
+        InverseRows(&placed.matrix[0][0], false, inv);
+        Mul(&c->local[size_t(dp) * 16], &c->world.body.matrix[0][0], rel);
+        Mul(rel, inv, &c->panel[size_t(q.record) * 17]);
+        c->panel[size_t(q.record) * 17 + 16] = 1.0f;
+    };
+    c->world.onWheelOff = [c](CarWorld::LooseWheel& lw) {
+        float inv[16], drawn[16];
+        InverseRows(&lw.body.matrix[0][0], false, inv);
+        Mul(&c->local[(c->model->data->body.size() + size_t(lw.wheel)) * 16], &c->world.body.matrix[0][0], drawn);
+        Mul(drawn, inv, lw.drawRel);
+    };
+    for (c->slot = 0;; ++c->slot) {
+        bool used = false;
+        for (const auto& o : cars) used = used || (!o->parked && o->slot == c->slot);
+        if (!used) break;
+    }
+    recent_.insert(recent_.begin(), index);
+    if (recent_.size() > 11) recent_.resize(11);
+    cars.push_back(std::move(car));
+    ++made;
+    return c;
+}
+
+bool Traffic::PlaceMoving(const float eye[3], const TrafficPlayer& player, bool first)
+{
+    std::vector<Candidate> list;
+    if (first) Around(eye, list);
+    else Crossings(eye, list);
+    const Candidate* c = Choose(list, false, first);
+    if (!c) return false;
+    const RoadNetwork::Entry& e = roads_.entries[size_t(c->road)];
+    if (e.forward.empty() && e.back.empty()) return false;
+    const bool reversed = e.forward.empty() || (!e.back.empty() && random_.Float() >= 0.5f);
+    const std::vector<int>& lanes = reversed ? e.back : e.forward;
+    const int ref = lanes[size_t(random_.Below(int(lanes.size())))];
+    const float t = first ? c->t + random_.Float() * c->dt : c->t;
+    if (reserved_[size_t(ref)]) return false;
+    const int model = PickModel(false);
+    const TrafficModel& m = *models_[size_t(model)];
+    if (m.heavy && (e.forward.size() < 2 || e.back.size() < 2)) return false;
+
+    const RoadPoint p = roads_.RefPoint(ref, t);
+    float dir[3];
+    for (int k = 0; k < 3; ++k) dir[k] = reversed ? -p.dir[k] : p.dir[k];
+    const float length = roads_.Length(ref), rest = (reversed ? t : 1.0f - t) * length;
+    float speed = 3.5f;
+    if (rest >= 30.0f) {
+        const int bend = roads_.Bend(roads_.lanes[size_t(roads_.refs[size_t(ref)].lane)].road, t, reversed ? 0.0f : 1.0f);
+        speed = bend == 0 ? 18.9f : 14.0f;
+    }
+    if (!first) {  // it must come towards the player
+        const float* who = player.onFoot || !player.car ? player.foot : player.car->body.pos;
+        if (!((p.pos[0] - who[0]) * dir[0] + (p.pos[2] - who[2]) * dir[2] < 0)) return false;
+    }
+    if (!Clear(p.pos, dir, speed, m.radius * 1.5f, m.heavy ? 3.875f : random_.Float() + 2.0f, player)) return false;
+
+    TrafficCar* car = Spawn(model, p.pos, dir, speed);
+    RouteStep s;
+    s.id = ref;
+    s.reversed = reversed;
+    s.length = length;
+    car->route.push_back(s);
+    car->s = (reversed ? 1.0f - t : t) * length;
+    Extend(*car);
+    Track(*car);
+    if (made <= 40 && log) {
+        log("Traffic: car %d (vehicle %d, colour %d) on lane %d%s at (%.1f %.1f %.1f), %.1f m/s, %d of %d driving", made,
+            m.data->id, car->colour, ref, reversed ? " back" : "", p.pos[0], p.pos[1], p.pos[2], speed,
+            int(std::count_if(cars.begin(), cars.end(), [](const auto& x) { return !x->parked; })), density_.moving);
+    }
+    return true;
+}
+
+// Kind 1: along the kerb, 0.1..1.0 m from the parking lane's line on the
+// side away from the road's middle, facing either way.
+bool Traffic::PlaceParked(const float eye[3], const TrafficPlayer& player, bool first)
+{
+    std::vector<Candidate> list;
+    if (first) Around(eye, list);
+    else Crossings(eye, list);
+    list.erase(std::remove_if(list.begin(), list.end(),
+                              [&](const Candidate& c) { return roads_.entries[size_t(c.road)].parking.empty(); }), list.end());
+    const Candidate* c = Choose(list, true, first);
+    if (!c) return false;
+    const std::vector<int>& lanes = roads_.entries[size_t(c->road)].parking;
+    const int ref = lanes[size_t(random_.Below(int(lanes.size())))];
+    const float t = first ? c->t + random_.Float() * c->dt : c->t;
+    const RoadPoint p = roads_.RefPoint(ref, t);
+    const float side = roads_.lanes[size_t(roads_.refs[size_t(ref)].lane)].lateral > 0 ? 1.0f : -1.0f;
+    const float off = side * (roads_.parkingOffset[0] + random_.Float() * roads_.parkingOffset[1]);
+    const float at[3] = { p.pos[0] - p.dir[2] * off, p.pos[1], p.pos[2] + p.dir[0] * off };
+    const bool back = int32_t(random_.Next()) < 0;
+    const float dir[3] = { back ? -p.dir[0] : p.dir[0], 0, back ? -p.dir[2] : p.dir[2] };
+    const int model = PickModel(true);
+    const TrafficModel& m = *models_[size_t(model)];
+    if (m.heavy || !Clear(at, dir, 0, m.radius * 1.5f, 2.0f, player)) return false;
+    TrafficCar* car = Spawn(model, at, dir, 0);
+    car->parked = true;
+    car->handbrake = true;
+    if (made <= 40 && log) {
+        log("Traffic: car %d (vehicle %d, colour %d) parked at (%.1f %.1f %.1f)", made, m.data->id, car->colour, at[0], at[1], at[2]);
+    }
+    return true;
+}
+
+// 0x412a30: the first time all the cars; later one at a time.
+void Traffic::Place(const float eye[3], const TrafficPlayer& player, bool first)
+{
+    int driving = 0, parked = 0;
+    for (const auto& c : cars) ++(c->parked ? parked : driving);
+    for (int fails = 0; driving < density_.moving && fails < (first ? 40 : 4);) {
+        if (!PlaceMoving(eye, player, first)) { ++fails; continue; }
+        if (!first) return;
+        ++driving;
+    }
+    for (int fails = 0; parked < density_.parked && fails < (first ? 40 : 8);) {
+        if (!PlaceParked(eye, player, first)) { ++fails; continue; }
+        if (!first) return;
+        ++parked;
+    }
+}
+
+void Traffic::Fill(const float eye[3], const TrafficPlayer& player)
+{
+    if (active_) Place(eye, player, true);
+}
+
+void Traffic::Remove(size_t k)
+{
+    Block(*cars[k], -1);
+    cars.erase(cars.begin() + long(k));
+    ++removed;
+}
+
+// ------------------------------------------------------------- routes --
+
+RoadPoint Traffic::RouteAt(const TrafficCar& c, float s) const
+{
+    size_t k = 0;
+    s = std::max(0.0f, s);
+    while (k + 1 < c.route.size() && s > c.route[k].length) s -= c.route[k++].length;
+    const RouteStep& r = c.route[k];
+    const float t = Clamp(s / r.length, 0, 1);
+    if (r.conn) return roads_.CurvePoint(r.id, t);
+    RoadPoint p = roads_.RefPoint(r.id, r.reversed ? 1.0f - t : t);
+    if (r.reversed) for (float& x : p.dir) x = -x;
+    return p;
+}
+
+float Traffic::RouteLength(const TrafficCar& c) const
+{
+    float l = 0;
+    for (const RouteStep& r : c.route) l += r.length;
+    return l;
+}
+
+// 0x40a6a0: while less than 30 m are left, a random way on that nobody has
+// reserved (for a heavy vehicle: no give-way curve, a road of four lanes);
+// then the steps already driven go.
+void Traffic::Extend(TrafficCar& c)
+{
+    const bool heavy = c.model->heavy;
+    while (RouteLength(c) - c.s < 30.0f && c.route.size() < 16) {
+        const RouteStep last = c.route.back();
+        const RoadNetwork::LaneRef& from = roads_.refs[size_t(last.id)];
+        auto wide = [&](int ref) {
+            const RoadNetwork::Entry& e = roads_.entries[size_t(roads_.refs[size_t(ref)].road)];
+            return e.forward.size() + e.back.size() > 3;
+        };
+        RouteStep next;
+        if (from.conns) {
+            std::vector<int> all, open;
+            for (int k = 0; k < from.conns && k < 16; ++k) {
+                const int id = roads_.connIndex[size_t(from.firstConn + k)];
+                const RoadNetwork::Conn& n = roads_.conns[size_t(id)];
+                all.push_back(id);
+                if (!reserved_[size_t(n.to)] && !(heavy && (n.speedClass == 2 || !wide(n.to)))) open.push_back(id);
+            }
+            if (open.empty() && heavy) break;
+            if (open.empty()) open = all;
+            RouteStep curve;
+            curve.conn = true;
+            curve.id = open[size_t(random_.Next() % open.size())];
+            curve.length = kCurveLength;
+            curve.go = !heavy;
+            c.route.push_back(curve);
+            next.id = roads_.conns[size_t(curve.id)].to;
+            next.reversed = roads_.conns[size_t(curve.id)].reversed;
+        } else {
+            const std::vector<RoadNetwork::Next>& list = from.next[last.reversed ? 0 : 1];
+            if (list.empty()) break;
+            std::vector<RoadNetwork::Next> open;
+            for (const RoadNetwork::Next& n : list)
+                if (!reserved_[size_t(n.ref)] && !(heavy && !wide(n.ref))) open.push_back(n);
+            const std::vector<RoadNetwork::Next>& use = open.empty() ? list : open;
+            const RoadNetwork::Next n = use[size_t(random_.Next() % use.size())];
+            next.id = n.ref;
+            next.reversed = n.reversed;
+        }
+        next.length = roads_.Length(next.id);
+        c.route.push_back(next);
+    }
+    while (c.route.size() > 1 && c.s > c.route.front().length) {
+        c.s -= c.route.front().length;
+        c.route.pop_front();
+    }
+}
+
+// 0x409e00: where the car is on its route.
+void Traffic::Track(TrafficCar& c)
+{
+    const float* pos = c.world.body.pos;
+    const float end = RouteLength(c);
+    auto away = [&](float s) {
+        const RoadPoint p = RouteAt(c, s);
+        const float x = p.pos[0] - pos[0], z = p.pos[2] - pos[2];
+        return x * x + z * z;
+    };
+    float best = c.s, d = away(c.s);
+    for (float s = std::max(0.0f, c.s - 3.0f); s <= std::min(end, c.s + 5.0f); s += 0.5f) {
+        const float x = away(s);
+        if (x < d) d = x, best = s;
+    }
+    for (float step = 0.25f; step > 0.01f; step *= 0.5f)
+        for (float s : { best - step, best + step }) {
+            if (s < 0 || s > end) continue;
+            const float x = away(s);
+            if (x < d) d = x, best = s;
+        }
+    c.s = best;
+    c.on = RouteAt(c, best);
+    c.away = std::sqrt(d);
+    const float* f = c.world.body.matrix[2];
+    const float a = std::sqrt(f[0] * f[0] + f[2] * f[2]), b = std::sqrt(c.on.dir[0] * c.on.dir[0] + c.on.dir[2] * c.on.dir[2]);
+    const float along = a > 0 && b > 0 ? (f[0] * c.on.dir[0] + f[2] * c.on.dir[2]) / (a * b) : 1.0f;
+    const bool was = c.offRoute;
+    c.offRoute = false;
+    if (c.away <= 16.0f && along >= 0.75f) c.settling = false;
+    else c.offRoute = !c.settling;
+    if (c.offRoute && !was && log && logged_ < 60) {
+        ++logged_;
+        log("Traffic: vehicle %d left its way at (%.1f %.1f %.1f): %.1f m from it, cos %.2f, %.1f m/s, up %.2f, %s %d", c.model->data->id,
+            pos[0], pos[1], pos[2], c.away, along, c.Speed(), c.world.body.matrix[1][1],
+            c.route.front().conn ? "curve" : "lane", c.route.front().id);
+    }
+}
+
+const int* Traffic::LightOf(const RouteStep& r) const
+{
+    const RoadNetwork::Road& road = roads_.roads[size_t(roads_.lanes[size_t(roads_.refs[size_t(r.id)].lane)].road)];
+    const int end = r.reversed ? 0 : 1;
+    if (road.light[end] < 0) return nullptr;
+    return &roads_.lights[size_t(road.light[end])].state[size_t(road.lightIndex[end])];
+}
+
+// 0x40f1d0 / 0x40f270: the lane behind something in the way is avoided.
+void Traffic::Block(TrafficCar& c, int ref)
+{
+    if (c.blocked >= 0) --reserved_[size_t(c.blocked)];
+    c.blocked = ref;
+    if (ref >= 0) ++reserved_[size_t(ref)];
+}
+
+// ------------------------------------------------------------ driving --
+
+float Traffic::LaneSpeed(const TrafficCar& c, const RouteStep& r, float piece) const
+{
+    if (r.conn) {
+        static const float kCar[3] = { 27, 20, 5 }, kTruck[3] = { 9, 5, 0.5f };
+        return (c.model->heavy ? kTruck : kCar)[roads_.conns[size_t(r.id)].speedClass];
+    }
+    return c.model->heavy ? Clamp(piece * 0.3f, 0.5f, 9.0f) : Clamp(piece * 0.8f, 3.0f, 27.0f);  // 0x40bcf0
+}
+
+void Traffic::StepSpeeds(const TrafficCar& c, size_t step, float at, float& cur, float& len, float& along, float& next) const
+{
+    const RouteStep& r = c.route[step];
+    if (r.conn) {
+        len = r.length, along = at;
+        cur = LaneSpeed(c, r, 0);
+    } else {
+        const float t = Clamp(at / r.length, 0, 1);
+        float after = 0;
+        roads_.PieceAt(roads_.lanes[size_t(roads_.refs[size_t(r.id)].lane)].road, r.reversed ? 1.0f - t : t, r.reversed, len,
+                       along, after);
+        cur = LaneSpeed(c, r, len);
+        if (after > 0) {
+            next = LaneSpeed(c, r, after);
+            return;
+        }
+    }
+    next = cur;
+    if (step + 1 >= c.route.size()) return;
+    const RouteStep& n = c.route[step + 1];
+    float piece = 0, a = 0, b = 0;
+    if (!n.conn)
+        roads_.PieceAt(roads_.lanes[size_t(roads_.refs[size_t(n.id)].lane)].road, n.reversed ? 1.0f : 0.0f, n.reversed, piece, a, b);
+    next = LaneSpeed(c, n, piece);
+}
+
+// The speed the road allows: this piece's, blended towards the next one's
+// (0x40e1b0).
+float Traffic::TargetSpeed(const TrafficCar& c) const
+{
+    size_t k = 0;
+    float at = c.s;
+    while (k + 1 < c.route.size() && at > c.route[k].length) at -= c.route[k++].length;
+    float cur = 0, len = 0, along = 0, next = 0;
+    StepSpeeds(c, k, at, cur, len, along, next);
+    float v;
+    if (cur <= next) v = std::min(next, cur + along * (c.model->heavy ? 0.01f : 0.05f));
+    else v = std::min(cur, (len - along) * 0.25f + next);
+    size_t lane = k;
+    if (c.route[lane].conn && lane + 1 < c.route.size()) ++lane;
+    const bool fast = !c.route[lane].conn &&
+        roads_.roads[size_t(roads_.lanes[size_t(roads_.refs[size_t(c.route[lane].id)].lane)].road)].fast;
+    return std::min(v, fast ? 27.0f : 18.0f);
+}
+
+// Lights, give-way curves and cars whose curves cross this one's: how far
+// the front may go.
+float Traffic::StopDistance(TrafficCar& c, float speed, float front)
+{
+    c.why = "the end of its way";
+    float start = 0;
+    const int* light = nullptr;
+    for (size_t k = 0; k < c.route.size(); start += c.route[k].length, ++k) {
+        const RouteStep& r = c.route[k];
+        if (!r.conn) {
+            light = LightOf(r);
+            continue;
+        }
+        if (k == 0) continue;
+        const RoadNetwork::Conn& mine = roads_.conns[size_t(r.id)];
+        const float line = start - front;
+        c.why = "a give-way curve";
+        if (mine.speedClass == 2 && !r.go) return line;
+        c.why = "a red light";
+        if (light && *light == 0) return line;
+        c.why = "an amber light";
+        if (light && *light == 2 && line > Clamp(speed * 0.5f, 2.0f, 18.0f)) return line;
+        c.why = "a crossing car";
+        bool passed = false;  // I am before it in the list
+        for (const auto& o : cars) {
+            if (o->parked) continue;
+            if (o.get() == &c) {
+                passed = true;
+                continue;
+            }
+            const float theirs = o->Speed();
+            const int* their = nullptr;
+            for (const RouteStep& q : o->route) {
+                if (!q.conn) {
+                    their = LightOf(q);
+                    continue;
+                }
+                const RoadNetwork::Conn& n = roads_.conns[size_t(q.id)];
+                int at = -1;
+                for (int i = 0; i < n.conflicts && at < 0; ++i)
+                    if (roads_.connIndex[size_t(n.firstConflict + i)] == r.id) at = i;
+                if (at < 0) continue;
+                // (the original asks for the first place in the conflict
+                // list here, 0x40d455, not for the curve they are on)
+                if (at == 0 && o->route.front().conn) return line;
+                if ((their && *their == 0) || theirs <= 0.1f) continue;
+                const bool before = r.wait < q.wait || (r.wait == q.wait && passed);
+                if (n.priority > mine.priority || (n.priority == mine.priority && before)) return line;
+            }
+        }
+    }
+    c.why = "the end of its way";
+    return start - front;
+}
+
+// Into the lane beside: on a long straight, 12..25 m/s, nobody near there.
+bool Traffic::ChangeLane(TrafficCar& c, float speed)
+{
+    if (c.laneWait > 0 || c.model->heavy || speed <= 12.0f || speed >= 25.0f || c.route.front().conn) return false;
+    const RouteStep now = c.route.front();
+    const RoadNetwork::LaneRef& ref = roads_.refs[size_t(now.id)];
+    if (now.length - c.s <= 100.0f || roads_.Bend(roads_.lanes[size_t(ref.lane)].road, 0, 1) != 0) return false;
+    const RoadNetwork::Entry& e = roads_.entries[size_t(ref.road)];
+    const std::vector<int>& lanes = now.reversed ? e.back : e.forward;
+    const auto it = std::find(lanes.begin(), lanes.end(), now.id);
+    if (it == lanes.end() || lanes.size() < 2) return false;
+    const int at = int(it - lanes.begin()), n = int(lanes.size());
+    const int to = at == 0 ? 1 : at == n - 1 ? n - 2 : random_.Float() < 0.5f ? at + 1 : at - 1;
+    const int other = lanes[size_t(to)];
+    if (reserved_[size_t(other)]) return false;
+    for (const auto& o : cars)
+        if (o.get() != &c && !o->parked && !o->route.front().conn && o->route.front().id == other &&
+            std::fabs(o->s - c.s) < 30.0f) return false;
+    RouteStep s = now;
+    s.id = other;
+    c.route.assign(1, s);
+    c.laneWait = random_.Float() * 30.0f + 6.0f;
+    c.settling = true;
+    return true;
+}
+
+// 0x40bed0: one thought of a driver, 0.25 s.
+void Traffic::Drive(TrafficCar& c, const TrafficPlayer& player)
+{
+    const RigidBody& body = c.world.body;
+    const TrafficModel& m = *c.model;
+    const float* pos = body.pos;
+    const float* fwd = body.matrix[2];
+    const float speed = c.Speed();
+    Block(c, -1);
+    // turned over, or too far from its way: it stays where it is
+    c.wrecked = body.matrix[1][1] < 0.3f;
+    if (c.wrecked || c.offRoute) {
+        for (float& x : c.controls) x = 0;
+        c.handbrake = true;
+        if (!c.route.front().conn) Block(c, c.route.front().id);
+        return;
+    }
+    if (c.laneWait > 0) c.laneWait -= kThink;
+    if (ChangeLane(c, speed)) Track(c);
+    Extend(c);
+
+    // 0x409870: how long it has been near each curve
+    float start = 0;
+    for (RouteStep& r : c.route) {
+        if (r.conn) {
+            r.wait = c.s > start - 30.0f && c.s < start + 30.0f ? r.wait + kThink : 0.0f;
+            if (m.heavy && speed < 1.0f && r.wait > 1.0f && c.s > start - 10.0f - m.radius) r.go = true;
+        }
+        start += r.length;
+    }
+
+    const float front = c.s + m.radius, tail = c.s - m.radius;
+    const float target = TargetSpeed(c);
+
+    // towards the route's point ahead of the front; slow, also back to it
+    const float look = Clamp(speed * 0.75f, 2.0f, 50.0f);
+    const RoadPoint aim = RouteAt(c, front + look);
+    float steer = Wrap(std::atan2(fwd[0], fwd[2]) - std::atan2(aim.pos[0] - pos[0], aim.pos[2] - pos[2]));
+    if (speed < 8.0f) {
+        const float x = pos[0] - c.on.pos[0], z = pos[2] - c.on.pos[2], d2 = x * x + z * z;
+        if (d2 >= 0.04f) {
+            const float right = -c.on.dir[2] * x + c.on.dir[0] * z;
+            steer += right > 0 ? -d2 * 0.65f : d2 * 0.65f;
+        }
+    }
+    bool wideSteer = false;
+    for (int id : kWideSteer) wideSteer = wideSteer || id == m.data->id;
+    const float most = wideSteer ? 1.8f : 1.0f;
+
+    float stop = StopDistance(c, speed, front);
+
+    // what is in the way
+    float gap = 1e30f, gapSpeed = 0;
+    bool gapBlocks = false;
+    const float end = RouteLength(c);
+    auto obstacle = [&](const float at[3], const float* matrix, const float half[3], float radius, const float vel[3],
+                        bool blocks) {
+        const float d[3] = { at[0] - pos[0], at[1] - pos[1], at[2] - pos[2] };
+        const float reach = m.radius + radius + 30.0f;
+        if (Dot3(d, d) >= reach * reach || Dot3(d, fwd) <= 0) return;
+        float nearest = c.s, best = 1e30f;
+        RoadPoint q;
+        for (float s = std::max(0.0f, tail - radius); s <= std::min(end, c.s + reach + 5.0f); s += 0.75f) {
+            const RoadPoint p = RouteAt(c, s);
+            const float x = p.pos[0] - at[0], z = p.pos[2] - at[2];
+            if (x * x + z * z < best) best = x * x + z * z, nearest = s, q = p;
+        }
+        for (float step = 0.375f; step > 0.02f; step *= 0.5f)
+            for (float s : { nearest - step, nearest + step }) {
+                if (s < 0 || s > end) continue;
+                const RoadPoint p = RouteAt(c, s);
+                const float x = p.pos[0] - at[0], z = p.pos[2] - at[2];
+                if (x * x + z * z < best) best = x * x + z * z, nearest = s, q = p;
+            }
+        if (best >= (radius + 4.5f) * (radius + 4.5f) || std::fabs(q.pos[1] - at[1]) >= m.half[1] + half[1] + 1.0f) return;
+        if ((nearest - tail) + radius <= 0) return;
+        const float off[3] = { q.pos[0] - at[0], 0, q.pos[2] - at[2] };
+        if (std::fabs(Dot3(off, matrix)) > half[0] * 0.8f + 0.75f || std::fabs(Dot3(off, matrix + 8)) > half[2] + 0.75f) return;
+        const float g = (nearest - front) - radius;
+        if (g >= gap) return;
+        gap = g;
+        gapSpeed = Dot3(vel, fwd);
+        gapBlocks = blocks;
+    };
+    for (const auto& o : cars) {
+        if (o.get() == &c) continue;
+        obstacle(o->world.body.pos, &o->world.body.matrix[0][0], o->model->half, o->model->radius, o->world.body.vel,
+                 o->parked || o->wrecked || o->offRoute);
+    }
+    if (player.car && player.car->vehicle && !player.car->shapes.empty()) {
+        const float* z = player.car->shapes[0].size;
+        const float half[3] = { z[0], z[2], z[1] };
+        obstacle(player.car->body.pos, &player.car->body.matrix[0][0], half, std::sqrt(Dot3(z, z)), player.car->body.vel, true);
+    }
+    if (player.onFoot) {
+        static const float kUnit[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 }, kHalf[3] = { 0.3f, 0.9f, 0.3f };
+        obstacle(player.foot, kUnit, kHalf, 0.5f, player.footVel, true);
+    }
+    const bool held = gap < stop;
+    if (held) {
+        stop = gap - 5.0f;
+        c.why = gapBlocks ? "something standing" : "a car ahead";
+        if (gapBlocks && !c.route.front().conn) Block(c, c.route.front().id);
+    }
+
+    if (speed < 0.5f && !c.rested && c.age > 120 && log && logged_ < 200) {
+        ++logged_;
+        log("Traffic: vehicle %d stopped at (%.1f %.1f) for %s, %.1f m left", m.data->id, pos[0], pos[2], c.why, stop);
+    }
+    c.rested = speed < 0.5f;
+    float accel;
+    c.handbrake = false;
+    if (stop <= 3.0f) {
+        accel = -1.0f;
+        steer = 0;
+        c.handbrake = true;
+    } else {
+        const float closing = speed - (held ? gapSpeed : 0.0f);
+        const float brake = closing > 0 ? closing / stop * (m.heavy ? 2.5f : 2.0f) : 0.0f;
+        accel = target - speed;
+        if (speed < target * 0.9f) {
+            const float k = target * 0.0266668f;
+            accel = accel <= 5.0f ? (2.0f * accel + 1.0f) * k : 2.0f * k;
+        } else if (speed <= target * 1.1f) {
+            accel = target * 0.0266668f;
+        } else {
+            accel *= 0.25f;
+        }
+        accel = Clamp(accel, -1.0f, 1.0f) - brake;
+        if (accel < -1.0f) c.handbrake = true;
+        accel = Clamp(accel, -1.0f, 1.0f);
+    }
+    if (speed < 0.5f && accel < 0) {  // not into reverse
+        accel = 0;
+        c.handbrake = true;
+    }
+    c.controls[0] = accel;
+    c.controls[1] = Clamp(steer, -most, most);
+    c.controls[2] = c.controls[3] = c.controls[4] = 0;
+}
+
+// --------------------------------------------------------------- tick --
+
+void Traffic::PairsWith(CarWorld& car)
+{
+    const float r = car.shapes.empty() ? 3.0f : std::sqrt(Dot3(car.shapes[0].size, car.shapes[0].size));
+    for (const auto& c : cars) {
+        const float d[3] = { c->world.body.pos[0] - car.body.pos[0], c->world.body.pos[1] - car.body.pos[1],
+                             c->world.body.pos[2] - car.body.pos[2] };
+        const float reach = r + c->model->radius + 1.0f;
+        if (Dot3(d, d) >= reach * reach || !car.PairWith(c->world)) continue;
+        const bool again = c->age - c->touched < 120;
+        c->touched = c->age;
+        if (!again && ++hits <= 60 && log)
+            log("Traffic: the player's car (%.1f m/s) and vehicle %d (%.1f m/s%s) touch at (%.1f %.1f)",
+                std::sqrt(Dot3(car.body.vel, car.body.vel)), c->model->data->id,
+                std::sqrt(Dot3(c->world.body.vel, c->world.body.vel)), c->parked ? ", parked" : "",
+                c->world.body.pos[0], c->world.body.pos[2]);
+    }
+}
+
+void Traffic::Step(const float eye[3], const TrafficPlayer& player)
+{
+    if (!active_) return;
+    ++tick_;
+    // the camera's motion, every 6 ticks (0x4da150)
+    if (tick_ % 6 == 0) {
+        if (haveEye_) {
+            const float x = (eye[0] - lastEye_[0]) * 20.0f, z = (eye[2] - lastEye_[1]) * 20.0f;
+            eyeSpeed_ = std::sqrt(x * x + z * z);
+            if (eyeSpeed_ > 1e-5f) motion_[0] = x / eyeSpeed_, motion_[1] = z / eyeSpeed_;
+        }
+        lastEye_[0] = eye[0], lastEye_[1] = eye[2];
+        haveEye_ = true;
+    }
+    if (tick_ % 480 == 0) roads_.TickLights(4.0f);
+    for (size_t k = cars.size(); k-- > 0;) {
+        const TrafficCar& c = *cars[k];
+        const float x = c.world.body.pos[0] - eye[0], z = c.world.body.pos[2] - eye[2], r = density_.out + c.model->radius;
+        if (x * x + z * z > r * r || c.world.body.pos[1] < -60.0f) Remove(k);
+    }
+    if (tick_ % 30 == 0) Place(eye, player, false);
+
+    cursor_ = (cursor_ + 1) % kThinkTicks;
+    for (const auto& c : cars) {
+        if (c->parked) continue;
+        if (((tick_ + c->slot) & 1) == 0) Track(*c);
+        if (c->slot == cursor_) Drive(*c, player);
+    }
+    for (size_t k = 0; k < cars.size(); ++k) {
+        TrafficCar& c = *cars[k];
+        ++c.age;
+        c.world.debrisOwner = player.car;
+        // the cars after it in the list (the player's car met them all in
+        // its own step)
+        c.world.onPairs = [this, k] {
+            TrafficCar& a = *cars[k];
+            for (size_t j = k + 1; j < cars.size(); ++j) {
+                TrafficCar& b = *cars[j];
+                const float d[3] = { a.world.body.pos[0] - b.world.body.pos[0], a.world.body.pos[1] - b.world.body.pos[1],
+                                     a.world.body.pos[2] - b.world.body.pos[2] };
+                const float reach = a.model->radius + b.model->radius + 1.0f;
+                if (Dot3(d, d) >= reach * reach || !a.world.PairWith(b.world)) continue;
+                const bool again = b.age - b.touched < 120;
+                b.touched = b.age;
+                if (!again && ++hits <= 60 && log)
+                    log("Traffic: vehicles %d and %d touch at (%.1f %.1f)", a.model->data->id, b.model->data->id,
+                        a.world.body.pos[0], a.world.body.pos[2]);
+            }
+        };
+        c.world.Step(c.controls, c.handbrake);
+        c.world.onPairs = nullptr;
+    }
+}

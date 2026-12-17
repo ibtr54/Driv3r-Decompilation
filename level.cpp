@@ -117,6 +117,12 @@ void LevelLoader::LoadCity(const std::string& gameDir, const std::string& f, con
         report_.push_back(line);
         return;
     }
+    if (roads_.Load(d))
+        snprintf(line, sizeof(line), "%s: roads: %zu roads, %zu lanes, %zu curves, %zu groups of lights", f.c_str(),
+                 roads_.roads.size(), roads_.refs.size(), roads_.conns.size(), roads_.lights.size());
+    else
+        snprintf(line, sizeof(line), "%s: roads not read (%s)", f.c_str(), roads_.Error());
+    report_.push_back(line);
     size_t off, size;
     if (FindChunk(d, 0, "PCSL", off, size)) {
         std::string pcs = f.substr(0, f.rfind('.')) + "\\SuperRegions.pcs";

@@ -60,6 +60,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <deque>
 #include <windows.h>
 #include <d3d9.h>
 #include <cstdint>
@@ -140,7 +141,21 @@ public:
     // vehicle: the player's vehicle (nullptr: none).
     bool Upload(const std::vector<MdpcPackage>& packages, size_t first, size_t end, const CityPlacement& city,
                 const MdpcPackage* sky = nullptr, const MdpcPackage* sfx = nullptr, const VehicleDraw* vehicle = nullptr,
-                const ActorDraw* actor = nullptr);
+                const ActorDraw* actor = nullptr, const std::vector<const MdpcPackage*>* traffic = nullptr,
+                const MdpcPackage* carGlobals = nullptr);
+    // The traffic's cars in the next Draw (BOOT_TO_MENU.md section 107).
+    // model: index into Upload's traffic packages; per part its model in the
+    // package, World (16 floats, row vectors), hidden flag and dent.
+    struct TrafficItem
+    {
+        int model = 0;
+        const std::vector<int>* parts = nullptr;
+        const std::vector<float>* worlds = nullptr;
+        const std::vector<uint8_t>* hidden = nullptr;
+        const std::vector<float>* dents = nullptr;
+        float colour[3] = {};
+    };
+    void SetTraffic(const std::vector<TrafficItem>& items);
     // The player on foot from the next Draw: the World (row vectors) and the
     // skinning matrices (bind inverse x pose, row vectors, 16 floats per
     // bone; 0x446040), and the models of the guns' package to draw: the gun
@@ -327,6 +342,7 @@ private:
         // its dent (object +0x70).
         const float* world = nullptr;
         const float* damage = nullptr;
+        const float* colour = nullptr;  // its paint (null: vehicleColour_)
         // The character: its skinning matrices (transposed, one per bone); a
         // gun: the submesh's matrix is used.
         const std::vector<D3DMATRIX>* skin = nullptr;
@@ -489,6 +505,13 @@ private:
     std::vector<uint8_t> vehicleHidden_;    // per vehicleParts_ entry (SetVehiclePose)
     std::vector<float> vehicleDamage_;      // per vehicleWorlds_ entry (SetVehicleDamage)
     float vehicleColour_[3] = {};
+    // The traffic: per model its package, and the parts drawn (SetTraffic):
+    // entries of instances_ made as they are needed and used again.
+    struct TrafficPart { float world[16]; float dent; float colour[3]; };
+    std::vector<int> trafficPackages_, trafficInstances_;
+    std::deque<TrafficPart> trafficParts_;
+    size_t trafficShown_ = 0;
+    const float* drawColour_ = nullptr;  // the drawn object's paint (BindGroup)
     // The character (SetActor): its body and shadow model, then one instance
     // per gun model; -1: none.
     int actorBody_ = -1, actorShadow_ = -1;
