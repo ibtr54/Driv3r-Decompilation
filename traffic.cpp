@@ -13,6 +13,12 @@ const float kPi = 3.14159265f;
 const int kDrivers = 12;         // mgr +0x720 < 0xc (0x415210)
 const int kThinkTicks = 30;      // the cursor +0x7814 runs 0..29
 const float kThink = 0.25f;      // a driver's step: 30 ticks
+
+// The hardest hit a car has taken, |J| squared in (kg m/s) squared.
+const float kScares = 4.0e6f;     // 0x78f2f8: 2000
+const float kStops = 2.5e7f;      // 0x78f2fc: 5000
+const float kKills = 2.25e8f;     // 0x78f30c: 15000
+const float kGunNear2 = 9.0f, kGunFar2 = 1600.0f, kGunScale = 0.000628535519f;  // 3 m, 40 m, 1 / 1591 (0x78f2f4)
 const float kCurveLength = 30;   // [0x71be08]
 
 // 0x71b780: the models of Miami's traffic and their weights.
@@ -142,6 +148,7 @@ void TrafficCar::Place(float f)
             hidden[rim] = !burst || gone;
         }
     }
+    memcpy(drawn, body, sizeof(drawn));
     for (size_t i = 0; i * 16 < local.size(); ++i) Mul(&local[i * 16], body, &worlds[i * 16]);
     for (const CarWorld::LooseWheel& lw : world.looseWheels) {
         const size_t part = wheel0 + size_t(lw.wheel);
@@ -196,6 +203,7 @@ bool Traffic::Init(const RoadNetwork& roads, const std::vector<VehicleData>& veh
             t->offset = WheelOffset(t->table, t->cls);
             t->lift = RestCompression(t->table) + t->offset;
             t->weight = m.weight;
+            t->drive = DriveKindOf(m.id);
             for (int h : kHeavy) t->heavy = t->heavy || h == v.id;
             const float* size = v.collision[0].size;  // PDL z-up: x, along the car, up
             t->half[0] = size[0], t->half[1] = size[2], t->half[2] = size[1];
@@ -462,6 +470,13 @@ bool Traffic::PlaceMoving(const float eye[3], const TrafficPlayer& player, bool 
     if (!Clear(p.pos, dir, speed, m.radius * 1.5f, m.heavy ? 3.875f : random_.Float() + 2.0f, player)) return false;
 
     TrafficCar* car = Spawn(model, p.pos, dir, speed);
+    if (drivers && drivers->Ready() && m.data->hasSeat) {
+        // 0x413e60: now and then, while there is none, a special driver
+        const bool none = std::none_of(cars.begin(), cars.end(), [](const auto& x) { return x->driver.special; });
+        car->driver.special = none && random_.Float() <= 1.0f / 6.0f;
+        car->driver.character = drivers->Pick(m.heavy, car->driver.special, random_.Next());
+    }
+    car->pace = random_.Float() * 0.15f + 0.9f;  // 0x409ddf
     RouteStep s;
     s.id = ref;
     s.reversed = reversed;
@@ -471,8 +486,8 @@ bool Traffic::PlaceMoving(const float eye[3], const TrafficPlayer& player, bool 
     Extend(*car);
     Track(*car);
     if (made <= 40 && log) {
-        log("Traffic: car %d (vehicle %d, colour %d) on lane %d%s at (%.1f %.1f %.1f), %.1f m/s, %d of %d driving", made,
-            m.data->id, car->colour, ref, reversed ? " back" : "", p.pos[0], p.pos[1], p.pos[2], speed,
+        log("Traffic: car %d (vehicle %d, colour %d, driver %d%s) on lane %d%s at (%.1f %.1f %.1f), %.1f m/s, %d of %d driving", made,
+            m.data->id, car->colour, car->driver.character, car->driver.special ? " special" : "", ref, reversed ? " back" : "", p.pos[0], p.pos[1], p.pos[2], speed,
             int(std::count_if(cars.begin(), cars.end(), [](const auto& x) { return !x->parked; })), density_.moving);
     }
     return true;
@@ -729,6 +744,7 @@ float Traffic::TargetSpeed(const TrafficCar& c) const
 float Traffic::StopDistance(TrafficCar& c, float speed, float front)
 {
     c.why = "the end of its way";
+    if (c.flees) return RouteLength(c) - front;  // 0x40d104
     float start = 0;
     const int* light = nullptr;
     for (size_t k = 0; k < c.route.size(); start += c.route[k].length, ++k) {
@@ -814,14 +830,56 @@ void Traffic::Drive(TrafficCar& c, const TrafficPlayer& player)
     const float* fwd = body.matrix[2];
     const float speed = c.Speed();
     Block(c, -1);
-    // turned over, or too far from its way: it stays where it is
+    auto mood = [&](int m, const char* what) {
+        if (c.mood == m) return;
+        c.mood = m;
+        if (m && log && moodLog_ < 100) {
+            ++moodLog_;
+            log("Traffic: vehicle %d %s at (%.1f %.1f), hardest hit %.0f kg m/s, %.1f m/s", c.model->data->id, what, pos[0],
+                pos[2], std::sqrt(c.world.hardest), speed);
+        }
+    };
+    // A dead driver's car rolls on, without the handbrake (0x40df8c); one
+    // turned over, too far from its way or hit too hard stays where it is
+    // (0x40df35).
     c.wrecked = body.matrix[1][1] < 0.3f;
-    if (c.wrecked || c.offRoute) {
+    c.flees = false;
+    const bool broken = c.world.hardest > kStops;
+    if (c.dead || c.wrecked || c.offRoute || broken) {
         for (float& x : c.controls) x = 0;
-        c.handbrake = true;
+        c.handbrake = !c.dead;
         if (!c.route.front().conn) Block(c, c.route.front().id);
+        if (!c.dead && broken) mood(1, "stops for good");
         return;
     }
+    // 0x40c10c..0x40c290: after a harder knock they flee, and from a gun
+    // behind them; towards one they slow down. Not the heavy ones.
+    float factor = 1;
+    bool scared = false;
+    if (c.world.hardest > kScares) {
+        if (!m.heavy) {
+            factor = 1.5f;
+            scared = c.flees = true;
+            mood(2, "flees after a hit");
+        }
+    } else if (armed_) {
+        const float d[3] = { armedAt_[0] - pos[0], armedAt_[1] - pos[1], armedAt_[2] - pos[2] };
+        const float d2 = Dot3(d, d);
+        if (d2 < kGunNear2) {
+            factor = 0;
+            scared = true;
+            mood(3, "stops for a gun");
+        } else if (d2 < kGunFar2 && Dot3(fwd, d) > 0) {
+            factor = (d2 - kGunNear2) * kGunScale;
+            scared = true;
+            mood(4, "slows for a gun ahead");
+        } else if (d2 < kGunFar2 && !m.heavy) {
+            factor = (1.0f - (d2 - kGunNear2) * kGunScale) * 0.5f + 1.0f;
+            scared = c.flees = true;
+            mood(5, "flees from a gun behind");
+        }
+    }
+    if (!scared) mood(0, "");
     if (c.laneWait > 0) c.laneWait -= kThink;
     if (ChangeLane(c, speed)) Track(c);
     Extend(c);
@@ -837,7 +895,10 @@ void Traffic::Drive(TrafficCar& c, const TrafficPlayer& player)
     }
 
     const float front = c.s + m.radius, tail = c.s - m.radius;
-    const float target = TargetSpeed(c);
+    float target = TargetSpeed(c);
+    // 0x40ddb8: faster only on a lane, a junction's curve keeps its speed
+    if (!scared) target *= c.pace;
+    else if (factor < 1.0f || !c.route.front().conn) target *= factor;
 
     // towards the route's point ahead of the front; slow, also back to it
     const float look = Clamp(speed * 0.75f, 2.0f, 50.0f);
@@ -966,6 +1027,41 @@ void Traffic::PairsWith(CarWorld& car)
     }
 }
 
+// The character stands at the seat point (0x4c49a0). Across the bullet's way
+// from there: within 0.3 m, from 1 m below to 0.5 m above, or the head, within
+// 0.15 m, 0.45 to 0.7 m above and less than 30 m away.
+TrafficCar* Traffic::DriverOnRay(const float from[3], const float dir[3], float& distance) const
+{
+    TrafficCar* who = nullptr;
+    for (const auto& c : cars) {
+        if (c->driver.character < 0) continue;
+        const float* b = &c->world.body.matrix[0][0];
+        const float* seat = c->model->data->seat;
+        float at[3], to[3];
+        for (int k = 0; k < 3; ++k) at[k] = b[12 + k] + seat[0] * b[k] + seat[1] * b[4 + k] + seat[2] * b[8 + k], to[k] = at[k] - from[k];
+        const float t = Dot3(to, dir);
+        if (t < 0 || (who && t >= distance)) continue;
+        const float x = from[0] + dir[0] * t - at[0], y = from[1] + dir[1] * t - at[1], z = from[2] + dir[2] * t - at[2];
+        const float off = x * x + z * z;
+        const bool head = t < 30.0f && y > 0.45f && y < 0.7f && off < 0.0225f;
+        if (!head && (y < -1.0f || y > 0.5f || off > 0.09f)) continue;
+        who = c.get();
+        distance = t;
+    }
+    return who;
+}
+
+void Traffic::Kill(TrafficCar& c, const char* how)
+{
+    if (c.driver.character < 0 || c.driver.dead) return;
+    c.driver.dead = true;
+    if (log && moodLog_ < 100) {
+        ++moodLog_;
+        log("Traffic: the driver of vehicle %d is killed by %s at (%.1f %.1f), hardest hit %.0f kg m/s, %.1f m/s", c.model->data->id,
+            how, c.world.body.pos[0], c.world.body.pos[2], std::sqrt(c.world.hardest), c.Speed());
+    }
+}
+
 void Traffic::Step(const float eye[3], const TrafficPlayer& player)
 {
     if (!active_) return;
@@ -994,6 +1090,18 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
         if (((tick_ + c->slot) & 1) == 0) Track(*c);
         if (c->slot == cursor_) Drive(*c, player);
     }
+    // 0x410e10 after the drivers: who is dead, and who has a gun in hand
+    // (the player; nobody else carries one here). The character's place is
+    // taken as 1 m above the feet.
+    if (tick_ % 40 == 0) {
+        for (const auto& c : cars) {
+            if (c->parked) continue;
+            if (c->world.hardest > kKills) Kill(*c, "the crash");
+            c->dead = c->driver.dead;
+        }
+        armed_ = player.onFoot && player.armed;
+        for (int k = 0; k < 3; ++k) armedAt_[k] = player.foot[k] + (k == 1 ? 1.0f : 0.0f);
+    }
     for (size_t k = 0; k < cars.size(); ++k) {
         TrafficCar& c = *cars[k];
         ++c.age;
@@ -1017,5 +1125,10 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
         };
         c.world.Step(c.controls, c.handbrake);
         c.world.onPairs = nullptr;
+        if (c.driver.character >= 0) {
+            bool grounded = false;
+            for (float x : c.world.wheelVis.compression) grounded = grounded || x > 0;
+            c.driver.Tick(c.world.car.OF(0x574) * 0.00153398083f, c.Speed(), c.controls[0], grounded);
+        }
     }
 }

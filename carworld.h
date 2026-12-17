@@ -135,6 +135,9 @@ public:
     // body of that record's hinged part, of mass massA (its contacts with
     // the world reach the slot's listener too: BOOT_TO_MENU.md section 97).
     void Impact(const BodyContact& c, const float J[3], int hitRecord = -1, float massA = 0);
+    // The largest |J| squared any contact has given the car (0x406940, the
+    // traffic's listener in front of the slot's; never lowered).
+    float hardest = 0;
     // The hinged parts' matrices and joint values for the damage's tests.
     void SyncPanels();
     // 0x4f98b0 for a state the damage asks for (timer: the bonnet timer's).

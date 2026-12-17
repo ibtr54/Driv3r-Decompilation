@@ -3300,6 +3300,8 @@ public:
             const bool haveDensity = density.Load(ReadFile(g.gameDir + "\\" + mpc));
             const uint32_t seed = GetTickCount();
             traffic_.log = &::Log;
+            traffic_.drivers = haveActor && drivers_.Init(foot_.File(), foot_.Bank(), foot_.Lookup()) ? &drivers_ : nullptr;
+            if (!traffic_.drivers) Log("Level 0x%02x: no drivers (no character file or seated clips)", mission);
             const bool haveTraffic = traffic_.Init(loader_.Roads(), loader_.Vehicles(), loader_.VehiclePackages(),
                                                    loader_.Packages(), density, RideHandling, seed);
             Log("Level 0x%02x: traffic %s: %d moving, %d parked, from %.1f m to %.1f m (%s); %zu models, seed %u", mission,
@@ -3937,6 +3939,7 @@ private:
         TrafficPlayer p;
         p.car = carOn_ ? &world_ : nullptr;
         p.onFoot = OnFootNow();
+        p.armed = p.onFoot && foot_.gun >= 0 && !foot_.dead;
         for (int k = 0; k < 3; ++k) p.foot[k] = footOn_ ? foot_.pos[k] : startEye_[k], p.footVel[k] = foot_.velocity[k];
         return p;
     }
@@ -3965,6 +3968,7 @@ private:
     void DrawTraffic(float f)
     {
         std::vector<CityRenderer::TrafficItem> items;
+        std::vector<CityRenderer::PersonItem> people;
         for (const auto& c : traffic_.cars) {
             c->Place(f);
             CityRenderer::TrafficItem t;
@@ -3975,8 +3979,14 @@ private:
             t.dents = &c->dent;
             memcpy(t.colour, c->model->colour[c->colour], sizeof(t.colour));
             items.push_back(t);
+            CityRenderer::PersonItem p;
+            if (!drivers_.Draw(c->driver, c->model->drive, c->drawn, c->model->data->seat, p.world, p.skin)) continue;
+            p.model = drivers_.Character(c->driver.character).model;
+            p.shadowModel = drivers_.Character(c->driver.character).shadowModel;
+            people.push_back(std::move(p));
         }
         city_.SetTraffic(items);
+        city_.SetPeople(people);
     }
 
     // --------------------------------------------------------- on foot --
@@ -4186,7 +4196,7 @@ private:
             CollisionWorld::Hit hit;
             const bool any = collision_.Cast(&loader_.City().ground, shot.from, d, gun.range + 1.0f, hit);
             const float reach = any ? hit.distance : gun.range + 1.0f;
-            if (BulletCar(shot.from, d, reach, shot.gun)) {
+            if (BulletCar(shot.from, d, reach, gun.range, shot.gun)) {
                 ++car;
             } else if (any) {
                 ++world;
@@ -4203,8 +4213,10 @@ private:
         }
     }
 
-    // A bullet against the car's shapes; its marks as key B makes them.
-    bool BulletCar(const float from[3], const float dir[3], float reach, int gun)
+    // A bullet against the car's shapes; its marks as key B makes them. A
+    // driver is hit in front of any car, or through the glass of the first
+    // one when nothing else is in the way (0x527d5d, 0x52872e).
+    bool BulletCar(const float from[3], const float dir[3], float reach, float range, int gun)
     {
         float best = reach;
         CarWorld* hit = nullptr;
@@ -4231,6 +4243,13 @@ private:
         };
         if (carOn_ && carVehicle_) ray(world_);
         for (const auto& c : traffic_.cars) ray(c->world);
+        float driverAt = 0;
+        TrafficCar* driver = traffic_.DriverOnRay(from, dir, driverAt);
+        if (driver && driverAt >= range) driver = nullptr;
+        if (driver && driverAt <= best) {
+            traffic_.Kill(*driver, "a bullet");
+            return true;
+        }
         if (!hit) return false;
         RigidBody& body = hit->body;
         const float* b = &body.matrix[0][0];
@@ -4238,6 +4257,15 @@ private:
         const float impulse = std::min(300.0f, body.mass * 8.0f * GunDamage(gun, best));
         for (int k = 0; k < 3; ++k) at[k] = from[k] + dir[k] * best, arm[k] = at[k] - b[12 + k], push[k] = dir[k] * impulse;
         for (int k = 0; k < 3; ++k) local[k] = arm[0] * b[4 * k] + arm[1] * b[4 * k + 1] + arm[2] * b[4 * k + 2];
+        if (driver && hit->vehicle && hit->marks.LetsThrough(*hit->vehicle, hit->damage.records, hit->damage.recordPart, local)) {
+            CarWorld* const first = hit;
+            best = reach, hit = nullptr;
+            if (carOn_ && carVehicle_ && first != &world_) ray(world_);
+            for (const auto& c : traffic_.cars)
+                if (first != &c->world) ray(c->world);
+            if (driverAt < best) traffic_.Kill(*driver, "a bullet through the glass");
+            hit = first;
+        }
         for (int k = 0; k < 3; ++k) turn[k] = arm[(k + 1) % 3] * push[(k + 2) % 3] - arm[(k + 2) % 3] * push[(k + 1) % 3];
         const float linear[4] = { push[0], push[1], push[2], 0 }, angular[4] = { turn[0], turn[1], turn[2], 0 };
         body.ApplyImpulse(linear, angular);
@@ -4291,7 +4319,7 @@ private:
         const float d[3] = { grenade_.vel[0] / v, grenade_.vel[1] / v, grenade_.vel[2] / v };
         CollisionWorld::Hit hit;
         bool end = collision_.Cast(&loader_.City().ground, grenade_.pos, d, v * h, hit);
-        if (!end) end = BulletCar(grenade_.pos, d, v * h, 8);
+        if (!end) end = BulletCar(grenade_.pos, d, v * h, 0, 8);  // (range 0: no driver)
         for (int k = 0; k < 3; ++k) grenade_.pos[k] += d[k] * (end && hit.distance > 0 ? hit.distance : v * h);
         if (!end && ++grenade_.age < 1200) return;
         grenade_.on = false;
@@ -4368,6 +4396,7 @@ private:
     uint32_t markRng_ = 1;
     Props props_;                  // the smashable props (props.h)
     Traffic traffic_;              // the civilian cars (traffic.h)
+    Drivers drivers_;              // who sits in them (drivers.h)
     int trafficTicks_ = 0;
     int propLog_ = 0;
     std::vector<float> panelDraw_;  // per record: the part's draw matrix in its body (16), drawn so (1)

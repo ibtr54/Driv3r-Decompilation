@@ -1,0 +1,161 @@
+#include "drivers.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace {
+
+// The characters who drive: 0x4c6800(crc32 of the name), the bits 0x10 a
+// car, 0x20 a heavy one, 0x10000 a motorbike, 0x20000 the special driver.
+// Of all the mission files' characters, those with any of them.
+const struct { uint32_t crc, flags; } kDriverFlags[] = {
+    { 0x021af0c1, 0x10020 }, { 0x076eb88c, 0x10020 }, { 0x07807d16, 0x10020 }, { 0x09b548db, 0x10020 },
+    { 0x10b0d246, 0x10020 }, { 0x11c25cd5, 0x10020 }, { 0x12f16281, 0x10020 }, { 0x135e6f23, 0x10020 },
+    { 0x1517b105, 0x10020 }, { 0x18346b98, 0x10020 }, { 0x1944fde4, 0x10020 }, { 0x1d624ae8, 0x10020 },
+    { 0x21e44478, 0x20010 }, { 0x24dd9e57, 0x30030 }, { 0x26898061, 0x30030 }, { 0x2d363e2d, 0x30030 },
+    { 0x2d6bd27c, 0x10 }, { 0x3094dfdc, 0x10020 }, { 0x3340cb75, 0x10 }, { 0x342d0f6c, 0x30030 },
+    { 0x3470e33d, 0x30030 }, { 0x3aab6b0f, 0x20030 }, { 0x3f92b120, 0x20030 }, { 0x432a3ffa, 0x10 },
+    { 0x4447fbe3, 0x30 }, { 0x4793ef4a, 0x10020 }, { 0x518eb0f7, 0x30030 }, { 0x53874290, 0x10 },
+    { 0x53daaec1, 0x20030 }, { 0x54b76ad8, 0x30030 }, { 0x5a310ebb, 0x30030 }, { 0x5a6ce2ea, 0x10 },
+    { 0x5d5ccaa2, 0x20030 }, { 0x613c6bd2, 0x10020 }, { 0x629b960e, 0x10020 }, { 0x65f65217, 0x10020 },
+    { 0x681351a6, 0x10020 }, { 0x685e9f17, 0x10020 }, { 0x6c72a42e, 0x10020 }, { 0x6f335b0e, 0x10020 },
+    { 0x70874d80, 0x10020 }, { 0x751dc057, 0x10020 }, { 0x759c10b3, 0x10020 }, { 0x804dac5e, 0x10020 },
+    { 0x861d308a, 0x10020 }, { 0x8650fe3b, 0x10020 }, { 0x8a573e99, 0x10020 }, { 0x8c95f722, 0x10020 },
+    { 0x9c7e6562, 0x10020 }, { 0x9e892cac, 0x10020 }, { 0xa1f62483, 0x10020 }, { 0xa3a23ab5, 0x20030 },
+    { 0xa4cffeac, 0x20010 }, { 0xa69be09a, 0x20030 }, { 0xa8ead1ae, 0x10020 }, { 0xa99d8e66, 0x10020 },
+    { 0xac1cd5a4, 0x10020 }, { 0xb352ab8e, 0x30030 }, { 0xb43f6f97, 0x30 }, { 0xb8ed15c2, 0x20010 },
+    { 0xba125961, 0x10020 }, { 0xbab90bf4, 0x30030 }, { 0xbc02c0ad, 0x10020 }, { 0xbdd4cfed, 0x10 },
+    { 0xbf80d1db, 0x30030 }, { 0xc3385f01, 0x10 }, { 0xc4559b18, 0x30030 }, { 0xc65c697f, 0x10 },
+    { 0xcad3ff7b, 0x10 }, { 0xcdbe3b62, 0x30030 }, { 0xcfea2554, 0x30030 }, { 0xd19cd00c, 0x20010 },
+    { 0xd3c8ce3a, 0x30030 }, { 0xd4a50a23, 0x20010 }, { 0xd6f11415, 0x20030 }, { 0xdce0d782, 0x10020 },
+    { 0xdd4eaa59, 0x20030 }, { 0xe52a26ea, 0x10020 }, { 0xeb7955f4, 0x10020 }, { 0xec1491ed, 0x10020 },
+    { 0xf11a001c, 0x10020 }, { 0xf157cead, 0x10020 }, { 0xf52db73b, 0x10020 }, { 0xf74a9cc8, 0x10020 },
+    { 0xfb92c7b4, 0x10020 }, { 0xfd500e0f, 0x10020 },
+};
+constexpr float kSlumpFade = 0.15f;
+constexpr uint32_t kCar = 0x10, kHeavy = 0x20, kSpecial = 0x20000;
+
+uint32_t FlagsOf(uint32_t crc)
+{
+    for (const auto& f : kDriverFlags)
+        if (f.crc == crc) return f.flags;
+    return 0;
+}
+
+// 0x44f080, by vehicle id.
+const uint8_t kKinds[104] = {
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 2, 1, 2, 4, 1, 2, 2, 4, 2, 2, 2, 3, 3, 2, 2, 2, 1, 2, 3, 6, 3, 1, 2,
+    2, 4, 1, 2, 3, 2, 2, 2, 1, 7, 5, 5, 5, 5, 2, 1, 2, 2, 2, 4, 2, 2, 2, 3, 3, 4, 2, 2, 2, 4, 3, 1, 6, 8, 5,
+    5, 5, 2, 3, 1, 2, 4, 1, 2, 1, 1, 6, 8, 5, 5, 5, 2, 2, 2, 5, 5, 5, 2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+};
+
+void Mul(const float a[16], const float b[16], float out[16])
+{
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            out[i * 4 + j] = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j] + a[i * 4 + 3] * b[12 + j];
+}
+
+}  // namespace
+
+int DriveKindOf(int vehicle)
+{
+    return vehicle >= 0 && vehicle < 104 ? kKinds[vehicle] : int(kDriveSedan);
+}
+
+void Driver::Tick(float angle, float speed, float drive, bool grounded)
+{
+    if (dead) {
+        ++deadTicks;
+        return;
+    }
+    if (ticks++ % 4 != 0) return;
+    // 30 degrees (x 1.90986) is the clip's end; the car's full lock is 31
+    steer = (std::clamp(angle * 1.90985932f, -1.0f, 1.0f) + 1.0f) * 0.5f;
+    // car vtbl+0x44 (standing: below 0.1 m/s) and +0x38 (0x4b04c0)
+    reverse = speed <= -0.1f && drive < 0 && grounded;
+}
+
+bool Drivers::Init(const CharacterFile& file, const AnimBank& bank, const AnimLookup& lookup)
+{
+    static const char* const kNames[5] = { "", "SportsCar", "Sedan", "FWD", "Truck" };  // 0x44f310
+    file_ = nullptr;
+    bool any = false;
+    // dead: eAct_Drive under the condition Dead
+    for (int kind = 1; kind <= 4; ++kind) {
+        slump_[kind].assign(file.skeletons.size(), ClipBinding());
+        const AnimLookup::Entry* e = lookup.Find("male", "Dead", kNames[kind], "Default", "Drive");
+        for (size_t s = 0; e && s < file.skeletons.size(); ++s) slump_[kind][s].Bind(bank.Find(e->clip), file.skeletons[s]);
+    }
+    for (int kind = 1; kind <= 4; ++kind)
+        for (int back = 0; back < 2; ++back) {
+            clips_[kind][back].assign(file.skeletons.size(), Clips());
+            const std::string action = back ? "Reverse" : "Drive";
+            for (size_t s = 0; s < file.skeletons.size(); ++s) {
+                // The female skeleton has no seated clips of its own: the
+                // search ends at the male one's (0x4ba530).
+                const std::string own = file.skeletons[s].name.compare(0, 6, "female") == 0 ? "female" : "male";
+                auto find = [&](const std::string& a) -> const AnimClip* {
+                    const AnimLookup::Entry* e = lookup.Find(own, "Default", kNames[kind], "Default", a);
+                    if (!e) e = lookup.Find("male", "Default", kNames[kind], "Default", a);
+                    return e ? bank.Find(e->clip) : nullptr;
+                };
+                Clips& c = clips_[kind][back][s];
+                if (c.pose.Bind(find(action), file.skeletons[s])) any = true;
+                c.steer.Bind(find(action + "#2"), file.skeletons[s]);
+            }
+        }
+    if (!any || file.characters.empty()) return false;
+    file_ = &file;
+    return true;
+}
+
+int Drivers::Pick(bool heavy, bool special, uint32_t random) const
+{
+    if (!file_) return -1;
+    const uint32_t mask = (special ? kSpecial : kCar) | (heavy ? kHeavy : 0);
+    std::vector<int> list;
+    int best = 0;
+    for (size_t i = 0; i < file_->characters.size(); ++i) {
+        const uint32_t f = FlagsOf(file_->characters[i].nameCrc) & mask;
+        if (f == mask) list.push_back(int(i));
+        if (f > (FlagsOf(file_->characters[size_t(best)].nameCrc) & mask)) best = int(i);
+    }
+    if (list.empty()) return best;
+    // The same number picks where to start and how far to go on, so some
+    // come twice as often and, of an odd count, the last one never does.
+    const uint32_t n = uint32_t(list.size()), at = random % n;
+    return list[(at + std::max(at, 1u) - 1) % n];
+}
+
+bool Drivers::Draw(const Driver& d, int kind, const float car[16], const float seat[3], float world[16],
+                   std::vector<float>& skin) const
+{
+    if (!file_ || d.character < 0 || size_t(d.character) >= file_->characters.size() || kind < 1 || kind > 4) return false;
+    const size_t s = std::min(size_t(std::max(0, Character(d.character).skeleton)), file_->skeletons.size() - 1);
+    const Skeleton& k = file_->skeletons[s];
+    const Clips& c = clips_[kind][d.reverse][s];
+    if (!c.pose.clip || k.bones.size() > size_t(kMaxBones)) return false;
+    Pose p;
+    RestPose(k, p);
+    SamplePose(c.pose, 0, p);
+    if (c.steer.clip) SamplePose(c.steer, d.steer * c.steer.clip->duration, p);
+    if (d.dead && slump_[kind][s].clip) {
+        // from the pose they died in (the time to blend is a stand-in)
+        Pose q;
+        RestPose(k, q);
+        const float t = float(d.deadTicks) / 120.0f, w = std::min(1.0f, t / kSlumpFade);
+        SamplePose(slump_[kind][s], std::min(t, slump_[kind][s].clip->duration), q);
+        BlendPose(k, p, q, w * w * (3.0f - 2.0f * w));
+    }
+    float bones[kMaxBones * 16];
+    PoseMatrices(k, p, bones);
+    // 0x4c49a0: the car's axes, the pelvis (the root track's height) on the
+    // seat point
+    memcpy(world, car, 16 * sizeof(float));
+    const float y = seat[1] - p.rootPos[1];
+    for (int j = 0; j < 3; ++j) world[12 + j] = car[12 + j] + seat[0] * car[j] + y * car[4 + j] + seat[2] * car[8 + j];
+    skin.resize(k.bones.size() * 16);
+    for (size_t b = 0; b < k.bones.size(); ++b) Mul(&k.bindInverse[b * 16], bones + b * 16, &skin[b * 16]);
+    return true;
+}

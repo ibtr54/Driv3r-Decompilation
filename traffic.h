@@ -7,8 +7,13 @@
 // loose parts.
 //
 // Not here: the motorbikes, the parked cars at attractors (kinds 2..8 of 0x412a30: garages,
-// car parks), the drivers (nobody sits in the cars), gunfire scaring them,
-// horns and lamps, articulated trucks and the police.
+// car parks), drivers who get out (drivers.h), horns and lamps, articulated trucks
+// and the police.
+//
+// What crashes and guns do to the drivers (sections 109 and 110): the hardest
+// hit a car has taken kills its driver, stops the car for good or makes it
+// flee; a person with a gun in hand slows those who come and drives off those
+// who are past.
 #pragma once
 
 #include <deque>
@@ -19,6 +24,7 @@
 #include <vector>
 
 #include "carworld.h"
+#include "drivers.h"
 #include "mdpc.h"
 #include "roads.h"
 #include "vehicle.h"
@@ -53,6 +59,7 @@ struct TrafficModel
     int cls = 0;
     float offset = 0, lift = 0;  // WheelOffset; + RestCompression
     float weight = 0;            // 0x71b780 (Miami)
+    int drive = kDriveSedan;     // how its driver sits (drivers.h)
     bool heavy = false;          // 0x71b330
     float radius = 3;            // the half diagonal of the bounding box (model +0x830)
     float half[3] = {};          // half width, height, length
@@ -93,10 +100,16 @@ struct TrafficCar
     float controls[5] = {};
     bool handbrake = false;
     int age = 0;
+    Driver driver;          // who drives; nobody in a parked car
+    bool dead = false;      // car +0x60: noticed every 40 ticks
+    bool flees = false;     // faster, and past lights and crossings
+    int mood = 0;           // what was last logged of it
+    float pace = 1;         // +0x9f0: the driver's own share of the speed
 
     // Drawing: the parts in the world after Traffic::Draw.
     std::vector<float> local, worlds, dent, panel;
     std::vector<uint8_t> hidden;
+    float drawn[16] = {};   // the body's matrix there
     void Place(float f);    // between the last two ticks
     float Speed() const;    // along its own nose
     int DrawPartOfRecord(int record) const;
@@ -108,6 +121,7 @@ struct TrafficPlayer
     CarWorld* car = nullptr;  // the player's car, occupied or not
     bool onFoot = false;
     float foot[3] = {}, footVel[3] = {};
+    bool armed = false;       // on foot with a gun in hand
 };
 
 class Traffic
@@ -116,6 +130,7 @@ public:
     const CollisionWorld* collision = nullptr;
     const CityGround* ground = nullptr;
     Props* props = nullptr;
+    const Drivers* drivers = nullptr;  // nullptr: nobody drives
     void (*log)(const char* fmt, ...) = nullptr;
 
     // handling: a vehicle's table (false: none). False: no roads, no
@@ -133,6 +148,11 @@ public:
     void Step(const float eye[3], const TrafficPlayer& player);
     // The player's car against the traffic, in the pairs' phase of its step.
     void PairsWith(CarWorld& car);
+    // 0x529730 for the drivers: the nearest one (dead ones too) on a bullet's
+    // way, dir of length 1, and how far; nullptr: none.
+    TrafficCar* DriverOnRay(const float from[3], const float dir[3], float& distance) const;
+    // 0x4c1d20: in a vehicle any hit kills.
+    void Kill(TrafficCar& c, const char* how);
 
     std::vector<std::unique_ptr<TrafficCar>> cars;
     int made = 0, removed = 0, hits = 0;
@@ -174,5 +194,7 @@ private:
     int tick_ = 0, cursor_ = 0;
     float lastEye_[2] = {}, motion_[2] = {}, eyeSpeed_ = 0;
     bool haveEye_ = false;
-    int logged_ = 0;
+    int logged_ = 0, moodLog_ = 0;
+    bool armed_ = false;            // +0x3b2b: somebody has a gun in hand,
+    float armedAt_[3] = {};         // +0x3b2c: there; looked for every 40 ticks
 };

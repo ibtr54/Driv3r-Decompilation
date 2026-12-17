@@ -984,7 +984,9 @@ bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first
         }
     // The player on foot: the character's package and the guns', each with
     // its own materials.
-    actorBody_ = actorShadow_ = -1;
+    actorBody_ = actorShadow_ = actorPackage_ = -1;
+    people_.clear();
+    peopleShown_ = 0;
     actorGuns_.clear();
     actorItems_.clear();
     actorVisible_ = false;
@@ -1004,6 +1006,7 @@ bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first
         int body = int(packages_.size());
         AddPackage(*actor->package);
         ResolveGroups(packages_.back(), { { actor->package->uid, body } }, body);
+        actorPackage_ = body;
         actorBody_ = add(body, actor->model, actorWorld_, false);
         actorShadow_ = add(body, actor->shadowModel, actorWorld_, false);
         std::map<std::pair<int, int>, size_t> perFx;
@@ -2140,6 +2143,10 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
         submitNear(actorShadow_);
     }
     for (int item : actorItems_) submitNear(actorGuns_[size_t(item)]);
+    for (size_t i = 0; i < peopleShown_; ++i) {
+        if (people_[i].hasBody) submitNear(people_[i].body);
+        if (people_[i].hasShadow) submitNear(people_[i].shadow);
+    }
 
     // The scene's lists (0x5d2ca0): 0 = items, 1 = volumes, 2 = late. Each
     // submitted object draws the slots 0..4 whose mask shares a bit with
@@ -2294,7 +2301,7 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
         for (int skinned = 0; skinned < 2; ++skinned) {
             Effect& e = fx_[skinned ? 0x28 : 0x2b];
             if (!e.fx) continue;
-            if (skinned && !actorVisible_) continue;
+            if (skinned && !actorVisible_ && !peopleShown_) continue;
             Package::Group volume;
             volume.fx = skinned ? 0x28 : 0x2b;
             UINT passes = 0;
@@ -2411,7 +2418,9 @@ void CityRenderer::Release()
     decl5_ = nullptr;
     if (decl6_) decl6_->Release();
     decl6_ = nullptr;
-    actorBody_ = actorShadow_ = -1;
+    actorBody_ = actorShadow_ = actorPackage_ = -1;
+    people_.clear();
+    peopleShown_ = 0;
     actorGuns_.clear();
     actorItems_.clear();
     actorVisible_ = false;
@@ -2468,6 +2477,36 @@ void CityRenderer::SetActor(bool visible, const float world[16], const std::vect
     // The shader's bones are rows x column vector (like World): transposed.
     actorSkin_.resize(skin.size() / 16);
     for (size_t b = 0; b < actorSkin_.size(); ++b) Transpose(&skin[b * 16], reinterpret_cast<float*>(&actorSkin_[b]));
+}
+
+void CityRenderer::SetPeople(const std::vector<PersonItem>& people)
+{
+    peopleShown_ = 0;
+    if (actorPackage_ < 0) return;
+    const size_t models = packages_[size_t(actorPackage_)].data->models.size();
+    for (const PersonItem& i : people) {
+        if (peopleShown_ == people_.size()) {
+            people_.emplace_back();
+            Person& made = people_.back();
+            for (int* slot : { &made.body, &made.shadow }) {
+                *slot = int(instances_.size());
+                instances_.emplace_back();
+                Instance& inst = instances_.back();
+                inst.package = actorPackage_;
+                inst.world = made.world;
+                inst.skin = &made.skin;
+            }
+        }
+        Person& p = people_[peopleShown_++];
+        memcpy(p.world, i.world, sizeof(p.world));
+        p.skin.resize(i.skin.size() / 16);
+        for (size_t b = 0; b < p.skin.size(); ++b) Transpose(&i.skin[b * 16], reinterpret_cast<float*>(&p.skin[b]));
+        p.hasBody = i.model >= 0 && size_t(i.model) < models;
+        p.hasShadow = i.shadowModel >= 0 && size_t(i.shadowModel) < models;
+        if (p.hasBody) instances_[size_t(p.body)].model = uint32_t(i.model);
+        if (p.hasShadow) instances_[size_t(p.shadow)].model = uint32_t(i.shadowModel);
+        for (int slot : { p.body, p.shadow }) memcpy(instances_[size_t(slot)].centre, p.world + 12, 3 * sizeof(float));
+    }
 }
 
 void CityRenderer::SetTraffic(const std::vector<TrafficItem>& items)

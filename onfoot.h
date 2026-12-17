@@ -97,6 +97,10 @@ public:
               const CollisionWorld* world, const CityGround* ground, float waterHeight);
     bool Ready() const { return ready_; }
     const CharacterData& Character() const { return character_; }
+    // The files, for the other characters (drivers.h).
+    const CharacterFile& File() const { return file_; }
+    const AnimBank& Bank() const { return bank_; }
+    const AnimLookup& Lookup() const { return lookup_; }
 
     void Place(const float feet[3], float heading);
     // One 1/120 s tick on foot.

@@ -86,6 +86,12 @@ public:
     int Hit(const VehicleData& v, MarkPool& pool, std::vector<DamageRecord>& records,
             const std::vector<int>& recordPart, const float point[3], const float car[16]);
 
+    // 0x507bb0's answer for the same hit, asked before Hit: does the bullet
+    // go on into the car? Through glass, or where no point is within 0.375 m
+    // (0x509198). Not here: a hit on a wheel, which always stops it.
+    bool LetsThrough(const VehicleData& v, const std::vector<DamageRecord>& records, const std::vector<int>& recordPart,
+                     const float point[3]) const;
+
     // The buffers to draw (0x4f5a80 for each record; glass only while not
     // broken and the part's dent averages at most 0.5).
     void Draws(const VehicleData& v, const MarkPool& pool, const std::vector<DamageRecord>& records,

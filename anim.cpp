@@ -171,6 +171,7 @@ bool CharacterFile::Load(const std::vector<uint8_t>& dam)
         CharacterData c;
         c.nameCrc = Get<uint32_t>(dam, r);
         c.model = static_cast<int>(Get<uint32_t>(dam, r + 4));
+        c.skeleton = static_cast<int>(Get<uint32_t>(dam, r + 8));
         c.shadowModel = static_cast<int>(Get<uint32_t>(dam, r + 0x10));
         for (int h = 0; h < 2; ++h) {
             const size_t q = r + 0x20 + size_t(h) * 0x50;
@@ -363,7 +364,9 @@ void SamplePose(const ClipBinding& b, float t, Pose& pose)
         if (b.track[i] < 0) continue;
         const AnimTrack& tr = b.clip->tracks[size_t(b.track[i])];
         if (!tr.rotTime.empty()) TrackRotation(tr, time, pose.rot[i]);
-        if (!tr.posTime.empty()) TrackPosition(tr, time, pose.pos[i]);
+        // 0x58d1f0: only the pelvis' place is the clip's; every other bone
+        // keeps its own skeleton's (the women move by the men's clips)
+        if (i == 0 && !tr.posTime.empty()) TrackPosition(tr, time, pose.pos[i]);
     }
     if (b.root >= 0) {
         const AnimTrack& tr = b.clip->tracks[size_t(b.root)];

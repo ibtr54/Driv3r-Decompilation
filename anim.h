@@ -34,7 +34,7 @@ struct Skeleton
 };
 
 // UPXD: +0 u32 characters, +4.. (not decoded), from +0x10 0xc0 bytes each:
-// crc32 of the name, model index in the file's package, a flag, hand count
+// crc32 of the name, model index in the file's package, skeleton, hand count
 // (2), the shadow model, ..., then per hand 0x50 bytes {crc32, bone index,
 // -, -, the gun's matrix in the model's rest pose}. Every mission file's
 // first character is crc32("tanner").
@@ -42,6 +42,7 @@ struct CharacterData
 {
     uint32_t nameCrc = 0;
     int model = -1, shadowModel = -1;
+    int skeleton = 0;  // +8: CharacterFile::skeletons (0 male, 1 female)
     struct Hand
     {
         int bone = -1;
@@ -158,8 +159,9 @@ struct ClipBinding
 };
 
 void RestPose(const Skeleton& s, Pose& pose);
-// The clip's pose at t seconds (clamped to the clip); bones it has no track
-// for are left as they are.
+// The clip's pose at t seconds (clamped to the clip): the bones' rotations,
+// the pelvis' place and the root. Bones it has no track for are left as they
+// are.
 void SamplePose(const ClipBinding& b, float t, Pose& pose);
 // pose = pose blended towards other by w (bones with other's track only when
 // mask is given; root: blend the root too).

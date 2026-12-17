@@ -339,6 +339,57 @@ void CarMarks::Replace(const VehicleData& v, MarkPool& pool, int m, DamageRecord
         }
 }
 
+namespace {
+
+// The hit lies outside the part's first physics shape (its radius x 1.5).
+bool OutsideShape(const VehicleData& v, size_t k, const VehicleData::Part& part, const float point[3])
+{
+    // C: the translation of (shape matrix x the entry's rigid inverse).
+    const float* e = v.damage[k].matrix;
+    float inv[16] = { e[0], e[4], e[8], e[3], e[1], e[5], e[9], e[7], e[2], e[6], e[10], e[11], 0, 0, 0, 1 };
+    for (int i = 0; i < 3; ++i) inv[12 + i] = (e[12] * e[4 * i] + e[13] * e[4 * i + 1] + e[14] * e[4 * i + 2]) * -1.0f;
+    const float* s = part.shapeMatrix;
+    float C[3];
+    for (int j = 0; j < 3; ++j) C[j] = s[12] * inv[j] + s[13] * inv[4 + j] + s[14] * inv[8 + j] + s[15] * inv[12 + j];
+    const float vx = C[0] - point[0], vy = C[1] - point[1], vz = C[2] - point[2];
+    const float dist = (vx * vx + vz * vz) + vy * vy;
+    const float rad = sqrtf((part.shapeSize[0] * part.shapeSize[0] + part.shapeSize[1] * part.shapeSize[1]) +
+                            part.shapeSize[2] * part.shapeSize[2]);
+    return rad * rad * kShapeRange < dist;
+}
+
+}  // namespace
+
+bool CarMarks::LetsThrough(const VehicleData& v, const std::vector<DamageRecord>& records,
+                           const std::vector<int>& recordPart, const float point[3]) const
+{
+    float bestFree = 10000.0f, bestPlaced = 10000.0f;
+    bool any = false, glass = false;
+    for (size_t k = 0; k < records.size() && k < recordPart.size() && !v.markPoints.empty(); ++k) {
+        const int pi = recordPart[k];
+        if (pi < 0 || size_t(pi) >= v.parts.size()) continue;
+        const VehicleData::Part& part = v.parts[size_t(pi)];
+        if (records[k].state >= 3 || records[k].body != 0 || part.shapes < 1 || k >= v.damage.size()) continue;
+        if (OutsideShape(v, k, part, point)) continue;
+        uint32_t first, end;
+        MarkRange(v, int(k), first, end);
+        for (uint32_t j = first; j < end; ++j) {
+            float o[4];
+            MarkPosition(v.markPoints[j].rest, o);
+            const float dx = o[0] - point[0], dy = o[1] - point[1], dz = o[2] - point[2];
+            const float d = (dy * dy + dz * dz) + dx * dx;
+            if (!(d < bestFree) || !(d < kPickRange)) continue;
+            // (the original keeps the answer of the last point that came
+            // this far, also of a placed one that is not the nearest)
+            any = true;
+            glass = Side(v.markPoints[j]) != 0;
+            if (region[j] == 0xff) bestFree = d;
+            else if (d < bestPlaced) bestPlaced = d;
+        }
+    }
+    return !any || glass;
+}
+
 int CarMarks::Hit(const VehicleData& v, MarkPool& pool, std::vector<DamageRecord>& records,
                   const std::vector<int>& recordPart, const float point[3], const float car[16])
 {
@@ -356,18 +407,7 @@ int CarMarks::Hit(const VehicleData& v, MarkPool& pool, std::vector<DamageRecord
         // A part with a body of its own (hinged or loose) is tested in its
         // body's frame (0x508773..): not ported, such parts get no marks.
         if (rec.body != 0) continue;
-        // C: the translation of (shape matrix x the entry's rigid inverse).
-        const float* e = v.damage[k].matrix;
-        float inv[16] = { e[0], e[4], e[8], e[3], e[1], e[5], e[9], e[7], e[2], e[6], e[10], e[11], 0, 0, 0, 1 };
-        for (int i = 0; i < 3; ++i) inv[12 + i] = (e[12] * e[4 * i] + e[13] * e[4 * i + 1] + e[14] * e[4 * i + 2]) * -1.0f;
-        const float* s = part.shapeMatrix;
-        float C[3];
-        for (int j = 0; j < 3; ++j) C[j] = s[12] * inv[j] + s[13] * inv[4 + j] + s[14] * inv[8 + j] + s[15] * inv[12 + j];
-        const float vx = C[0] - point[0], vy = C[1] - point[1], vz = C[2] - point[2];
-        const float dist = (vx * vx + vz * vz) + vy * vy;
-        const float rad = sqrtf((part.shapeSize[0] * part.shapeSize[0] + part.shapeSize[1] * part.shapeSize[1]) +
-                                part.shapeSize[2] * part.shapeSize[2]);
-        if (rad * rad * kShapeRange < dist) continue;
+        if (OutsideShape(v, k, part, point)) continue;
         uint32_t first, end;
         MarkRange(v, int(k), first, end);
         for (uint32_t j = first; j < end; ++j) {

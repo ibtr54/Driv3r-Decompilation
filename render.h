@@ -167,6 +167,15 @@ public:
     };
     void SetActor(bool visible, const float world[16], const std::vector<float>& skin,
                   const std::vector<ActorItem>& items);
+    // The other characters of the actor's package in the next Draw (the
+    // traffic's drivers): model, shadow volume, World and skinning matrices.
+    struct PersonItem
+    {
+        int model = -1, shadowModel = -1;
+        float world[16] = {};
+        std::vector<float> skin;
+    };
+    void SetPeople(const std::vector<PersonItem>& people);
     std::string actorInfo;  // the character's drawn groups per effect ("": none)
     // The player's vehicle moved: the parts' World (VehicleDraw::parts order,
     // 16 floats each), from the next Draw; hidden (optional, one per part):
@@ -521,6 +530,11 @@ private:
     std::vector<float> actorGunWorlds_;  // 16 per gun model
     std::vector<int> actorItems_;        // the gun models drawn
     std::vector<D3DMATRIX> actorSkin_;
+    // SetPeople's: two instances each (body, shadow volume), used again.
+    struct Person { float world[16]; std::vector<D3DMATRIX> skin; int body = -1, shadow = -1; bool hasBody = false, hasShadow = false; };
+    std::deque<Person> people_;
+    size_t peopleShown_ = 0;
+    int actorPackage_ = -1;
     const std::vector<D3DMATRIX>* drawSkin_ = nullptr;  // the drawn object's bones (BindGroup)
     float drawDamage_ = 0;  // the drawn object's +0x70 (BindGroup)
     IDirect3DTexture9* white_ = nullptr;

@@ -94,6 +94,7 @@ void CarWorld::Init(const VehicleData& v, int id, const float* T, float wheelOff
     wheelPrev = wheelVis;
     tyres = WheelTyres();
     for (float& x : wheelDamageSeen) x = 0;
+    hardest = 0;
     looseWheels.clear();
     for (PropDebris& d : propDebris) d = PropDebris();
     debrisNext = 0;
@@ -292,6 +293,7 @@ int CarWorld::Step(const float controls[5], bool handbrake)
 // or torn off as free bodies, drawn with their bodies).
 void CarWorld::Impact(const BodyContact& c, const float J[3], int hitRecord, float massA)
 {
+    hardest = std::fmax(hardest, (J[0] * J[0] + J[1] * J[1]) + J[2] * J[2]);
     if (!vehicle || damage.records.empty()) return;
     SyncPanels();
     std::vector<DamageRequest> req;
