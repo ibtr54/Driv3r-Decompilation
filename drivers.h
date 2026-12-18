@@ -29,6 +29,7 @@ struct Driver
     int deadTicks = 0;     // since then: the slump plays once and stays
     int exit = -1;         // getting out: which clip of the sequence; -1: not
     bool right = false, door = true;  // by the right side; there is a door to shut
+    bool roof = false;     // crawls out of a car on its roof (0x61, 0x62, 0x63)
     float exitTime = 0;    // in that clip, seconds
     // 0x4c8fe0, every 4th tick. angle: the car's steering in radians (right
     // +); speed along its nose; drive: the control (negative: reverse).
@@ -51,7 +52,8 @@ public:
               std::vector<float>& skin) const;
 
     // Getting out (0x4d2180). The clip at a place of the sequence (eAct_: 0
-    // Shuffle, 1 Start, 2 Reach_Door, 3 Close_Door, 4 No_Door), -1: the end.
+    // Shuffle, 1 Start, 2 Reach_Door, 3 Close_Door, 4 No_Door; on the roof
+    // 5, 6, 7 = ExitVehicleUpsideDown1..3), -1: the end.
     static int ExitClip(const Driver& d, int at);
     float ExitLength(const Driver& d, int kind, int at) const;  // seconds; < 0: no such clip
     // How far the hips have come since the seat, to the left, up and ahead:
@@ -66,7 +68,7 @@ private:
     struct ExitPart { ClipBinding clip; bool reverse = false; };
     const ExitPart* PartOf(const Driver& d, int kind, int at) const;
     size_t SkeletonOf(const Driver& d) const;
-    std::vector<ExitPart> exit_[5][2][5];  // [kind][right][clip], per skeleton
+    std::vector<ExitPart> exit_[5][2][8];  // [kind][right][clip], per skeleton
     struct Clips { ClipBinding pose, steer; };
     const CharacterFile* file_ = nullptr;
     std::vector<Clips> clips_[5][2];  // [kind][reverse], per skeleton

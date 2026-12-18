@@ -48,7 +48,8 @@ const ActionName kNames[] = {
     { 0x3d, "Enter_Vehicle_EndGettingIn" }, { 0x43, "Exit_Vehicle_StartExit" }, { 0x44, "Exit_Vehicle_ReachForDoor" },
     { 0x9e, "Exit_Vehicle_NoDoor" },
     { 0x45, "Exit_Vehicle_SlamDoorShut" }, { 0x59, "ExitVehicleBale1" }, { 0x5a, "ExitVehicleBale2" },
-    { 0x5b, "ExitVehicleBale3" }, { 0x5c, "ExitVehicleBale4" }, { 0x84, "ReachIn" }, { 0x85, "PullOut" },
+    { 0x5b, "ExitVehicleBale3" }, { 0x5c, "ExitVehicleBale4" }, { 0x61, "ExitVehicleUpsideDown1" },
+    { 0x62, "ExitVehicleUpsideDown2" }, { 0x63, "ExitVehicleUpsideDown3" }, { 0x84, "ReachIn" }, { 0x85, "PullOut" },
     { 0x86, "ReachIn_TwoHander" }, { 0x87, "PullOut_TwoHander" }, { 0x8a, "Reload" },
 };
 
@@ -157,7 +158,7 @@ const char* OnFoot::Carry() const
 
 bool OnFoot::MakePlay(int act, Play& out) const
 {
-    const bool vehicle = (act >= 0x39 && act <= 0x5c) || act == kActExitNoDoor;
+    const bool vehicle = (act >= 0x39 && act <= 0x5c) || (act >= kActExitRoof1 && act <= kActExitRoof3) || act == kActExitNoDoor;
     const char* condition = vehicle ? "Default" : swim_ ? "Swimming" : jump_ ? "Jumping" : crouch_ ? "Crouch" : "Default";
     // The sedan's clips for every car (stand-in: the game picks sports,
     // truck .. by the vehicle); the tumble after a jump out is under Default.
@@ -838,15 +839,16 @@ void OnFoot::BeginEnter(const float seat[16], bool open)
     if (!PlayBody(step_, true)) SitIn();
 }
 
-void OnFoot::BeginExit(const float seat[16], const float vel[3], bool open)
+void OnFoot::BeginExit(const float seat[16], const float vel[3], bool open, bool roof)
 {
     if (!ready_ || where_ != Where::Seated) return;
     where_ = Where::Leaving;
-    bale_ = Length(vel) > 4.0f;  // stand-in for the game's test
+    roof_ = roof;  // 0x4d2180 asks this before jumping out
+    bale_ = !roof && Length(vel) > 4.0f;  // stand-in for the game's test
     memcpy(baleVel_, vel, sizeof(baleVel_));
     memcpy(seat_, seat, sizeof(seat_));
     open_ = open;
-    step_ = bale_ ? kActBale1 : kActExitStart;
+    step_ = roof ? kActExitRoof1 : bale_ ? kActBale1 : kActExitStart;
     PlayBody(step_, true);
 }
 
@@ -866,7 +868,8 @@ void OnFoot::TickVehicle(const float seat[16])
     if (body_.Done()) {
         if (where_ == Where::Entering) {
             if (step_ >= kActEnterSeated || !PlayBody(++step_, true)) SitIn();
-        } else if (bale_ || step_ >= kActExitSlam || !PlayBody(step_ = open_ ? kActExitNoDoor : step_ + 1, true)) {
+        } else if (roof_ ? step_ >= kActExitRoof3 || !PlayBody(++step_, true)
+                         : bale_ || step_ >= kActExitSlam || !PlayBody(step_ = open_ ? kActExitNoDoor : step_ + 1, true)) {
             Pose p;
             RestPose(*skeleton_, p);
             SamplePose(body_.clip, body_.Time(), p);
@@ -888,6 +891,7 @@ void OnFoot::TickVehicle(const float seat[16])
                 if (Ground(height)) pos[1] = height;
             }
             bale_ = false;
+            roof_ = false;
         }
     }
     Commit();

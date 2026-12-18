@@ -49,6 +49,7 @@
 #include "doors.h"
 #include "traffic.h"
 #include "peds.h"
+#include "carsound.h"
 
 #pragma comment(lib, "winmm.lib")  // waveOut (menu sounds, music)
 #pragma comment(lib, "dinput8.lib")  // joystick (DirectInput8Create, c_dfDIJoystick2)
@@ -3234,6 +3235,8 @@ public:
     void Leave() override
     {
         MouseLook(false);
+        carSounds_.Clear();
+        carSounds_.SetDevice(nullptr);
         city_.Release();
         view_.Close();
         loader_.Wait();
@@ -3386,6 +3389,21 @@ public:
             world_.onPairs = [this] { traffic_.PairsWith(world_); };
             trafficTicks_ = 0;
             traffic_.Fill(startEye_, TrafficSees());
+            // The cars' sounds (carsound.h): Take A Ride is in Miami
+            // (0x4aa100: NICE.VSB for cities 3 / 4, ISTANBUL.VSB for 5 / 6).
+            carSounds_.log = &::Log;
+            carSounds_.sample = [](int bank, int index, std::vector<uint8_t>& pcm, uint32_t& rate) {
+                GsdSample smp;
+                if (!LoadGsdSample(bank, index, smp) || smp.channels != 1) return false;
+                pcm = std::move(smp.pcm);
+                rate = smp.rate;
+                return true;
+            };
+            carSounds_.Load(g.gameDir + "\\Sounds\\MIAMI.VSB");
+            traffic_.doorSound = [this](const TrafficCar& c, bool slam) {
+                if (slam) carSounds_.DoorSlam(&c.world);
+                else carSounds_.DoorOpen(&c.world);
+            };
             peds_.Clear();
             peds_.collision = &collision_;
             peds_.ground = &loader_.City().ground;
@@ -3788,6 +3806,7 @@ private:
                 StepTraffic();
                 for (int inst : props_.TakeBroken()) city_.HideCityInstance(inst);
                 StepFoot();
+                StepSounds();
             }
             DrawFoot(float(carClock_ * 120.0));
             DrawTraffic(float(carClock_ * 120.0));
@@ -3826,6 +3845,7 @@ private:
             }
             chase_.Tick(&carBody_.matrix[0][0], carBody_.vel);  // the chase camera (0x5e19e0)
             StepFoot();
+            StepSounds();
         }
         // The draw sees the state blended between the last two ticks by the
         // fraction of a tick left over (the fixed loop 0x54dc70's remainder):
@@ -3961,6 +3981,41 @@ private:
         for (int k = 0; k < 3; ++k) p.foot[k] = footOn_ ? foot_.pos[k] : startEye_[k], p.footVel[k] = foot_.velocity[k];
         return p;
     }
+    // One world tick of the sounds (0x4aabd0, carsound.h). The listener is
+    // the game's camera: the chase camera's newest matrix in the car, the
+    // on-foot camera (a stand-in, onfoot.cpp) as a look-at matrix, else the
+    // start view; the free camera is not the game's.
+    void StepSounds()
+    {
+        carSounds_.SetDevice(g_videoSound.ds);
+        auto cat = [](int v) { return std::min(1.0f, std::max(0.0f, v * 0.01f)); };
+        carSounds_.SetVolume(g.soundDriver < 0 ? 0.0f : cat(g.vol.overall), cat(g.vol.effects));
+        float cam[16];
+        if (carOn_ && !OnFootNow()) {
+            chase_.Matrix(1.0f, cam);
+        } else {
+            float eye[3] = { startEye_[0], startEye_[1], startEye_[2] }, yaw = startYaw_, pitch = startPitch_;
+            if (OnFootNow()) foot_.Camera(1.0f, eye, yaw, pitch);
+            const float e[4] = { eye[0], eye[1], eye[2], 1 };
+            const float at[4] = { eye[0] + std::sin(yaw) * std::cos(pitch), eye[1] + std::sin(pitch),
+                                  eye[2] + std::cos(yaw) * std::cos(pitch), 1 };
+            const float up[4] = { 0, 1, 0, 0 };
+            CameraLookAt(e, at, up, cam);
+        }
+        std::vector<CarSoundCar> cars;
+        auto add = [&cars](const CarWorld& w, int id) {
+            CarSoundCar c;
+            c.key = &w;
+            c.id = id;
+            for (int k = 0; k < 3; ++k) c.pos[k] = w.body.matrix[3][k], c.vel[k] = w.body.vel[k];
+            cars.push_back(c);
+        };
+        if (carOn_ && carVehicle_) add(world_, carVehicle_->id);
+        for (const auto& c : traffic_.cars)
+            if (c->model && c->model->data) add(c->world, c->model->data->id);
+        carSounds_.Tick(cam, cars);
+    }
+
     void StepTraffic()
     {
         if (!traffic_.Active()) return;
@@ -4106,6 +4161,20 @@ private:
         for (int k = 0; k < 3; ++k) seat[12 + k] = body[12 + k] + s[0] * body[k] + y * body[4 + k] + s[2] * body[8 + k];
     }
 
+    // The crawl's frame (0x4d2ba0 with param 4): level axes by the car's
+    // heading, at the seat's x and z and the ground found below it.
+    void RoofFrame(float seat[16]) const
+    {
+        const float h = std::atan2(carBody_.matrix[2][0], carBody_.matrix[2][2]), sn = std::sin(h), cs = std::cos(h);
+        const float axes[12] = { cs, 0, -sn, 0, 0, 1, 0, 0, sn, 0, cs, 0 };
+        memcpy(seat, axes, sizeof(axes));
+        const float* b = &carBody_.matrix[0][0];
+        const float* s = carVehicle_->seat;
+        for (int k = 0; k < 3; k += 2) seat[12 + k] = b[12 + k] + s[0] * b[k] + s[1] * b[4 + k] + s[2] * b[8 + k];
+        seat[13] = roofGround_;
+        seat[15] = 1;
+    }
+
     void GetInOrOut()
     {
         if (!carOn_ || !carVehicle_ || !carVehicle_->hasSeat) return;
@@ -4114,6 +4183,27 @@ private:
         const float open = carDoor_.Open(*carVehicle_, damage_.records);
         const bool useless = open > 0.3f;  // 0x78ea00
         if (foot_.State() == OnFoot::Where::Seated) {
+            // 0x4d2180: on its roof (up axis y < 0.5) the way out is a
+            // crawl, 0x61..0x63, starting on the ground below the seat
+            // (0x4d2b00: a ray of 100 m; none: no way out, 0x4d25b0)
+            if (carBody_.matrix[1][1] < 0.5f) {
+                const float* b = &carBody_.matrix[0][0];
+                const float* s = carVehicle_->seat;
+                float at[3];
+                for (int k = 0; k < 3; ++k) at[k] = b[12 + k] + s[0] * b[k] + s[1] * b[4 + k] + s[2] * b[8 + k];
+                const float down[3] = { 0, -1, 0 };
+                CollisionWorld::Hit hit;
+                if (!collision_.Cast(&loader_.City().ground, at, down, 100.0f, hit)) {
+                    Log("On foot: the car is on its roof and there is no ground below the seat: no way out");
+                    return;
+                }
+                roofGround_ = at[1] - hit.distance;
+                RoofFrame(seat);
+                foot_.BeginExit(seat, carBody_.vel, useless, true);
+                Log("On foot: getting out of a car on its roof (%s), crawling from the ground at %.2f", foot_.lastClip.c_str(),
+                    roofGround_);
+                return;
+            }
             foot_.BeginExit(seat, carBody_.vel, useless);
             DoorClip(foot_.VehicleStep());
             Log("On foot: getting out (%s), the door %.2f open", foot_.lastClip.c_str(), open);
@@ -4131,6 +4221,18 @@ private:
     // of them, when there is one to move (0x4cfa70, 0x4d1370).
     void DoorClip(int action)
     {
+        // The opening sound (0x4aec90): getting in with 0x3a / 0x3f
+        // (0x4cfa70); getting out with 0x43 / 0x55 / 0x59 unless the door is
+        // missing (+0x5d) or open (+0x5c; 0x4d1ddc).
+        if (carOn_ && carVehicle_ && (action == 0x3a || action == 0x3f)) carSounds_.DoorOpen(&world_);
+        if (carOn_ && carVehicle_ && (action == 0x43 || action == 0x55 || action == 0x59)) {
+            bool missing = carDoor_.part < 0;
+            if (!missing) {
+                const int record = carVehicle_->parts[size_t(carDoor_.part)].record;
+                missing = record >= 0 && size_t(record) < damage_.records.size() && damage_.records[size_t(record)].state >= 2;
+            }
+            if (!missing && carDoor_.Open(*carVehicle_, damage_.records) <= 0.3f) carSounds_.DoorOpen(&world_);
+        }
         if (carVehicle_ && carDoor_.part >= 0) {
             const int record = carVehicle_->parts[size_t(carDoor_.part)].record;
             if (record >= 0 && size_t(record) < damage_.records.size() && damage_.records[size_t(record)].state >= 2) return;
@@ -4204,9 +4306,15 @@ private:
             if (!carVehicle_) return;
             float seat[16];
             SeatFrame(&carBody_.matrix[0][0], seat);
+            if (foot_.Crawling()) RoofFrame(seat);
             const bool inside = foot_.State() == OnFoot::Where::Seated;
             const int step = foot_.VehicleStep();
             foot_.TickVehicle(seat);
+            // The slam (0x4aed20) when 0x3d / 0x41 (0x4cfa13) or 0x45 / 0x57
+            // (0x4d1f61) ends.
+            const bool ended = foot_.VehicleStep() != step || foot_.State() == OnFoot::Where::Seated || OnFootNow();
+            if (!inside && ended && (step == 0x3d || step == 0x41 || step == 0x45 || step == 0x57) && carOn_)
+                carSounds_.DoorSlam(&world_);
             if (!inside && foot_.VehicleStep() != step) DoorClip(foot_.VehicleStep());
             if (!inside && OnFootNow() && step == kActBale1) DoorClip(CarDoor::kBaleEnd);
             return;
@@ -4516,6 +4624,8 @@ private:
     float controls_[5] = {};
     bool handbrake_ = false;
     CarDoor carDoor_;              // the driver's (doors.h)
+    CarSounds carSounds_;          // door sounds (carsound.h)
+    float roofGround_ = 0;         // crawling out of a car on its roof: the ground's height
     std::vector<float> carRest_;   // carLocal_ with the door shut
     std::vector<float> carLocal_, carWorld_;  // the parts relative to the body, and in the world
     WheelVisuals& wheelVis_ = world_.wheelVis;   // the slot's wheel block (slot+0x554)

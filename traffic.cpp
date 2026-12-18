@@ -1110,8 +1110,18 @@ void Traffic::Leave(TrafficCar& c, int reason, const TrafficPlayer& player)
     const VehicleData& v = *c.model->data;
     Driver& d = c.driver;
     const char* how = nullptr;
-    // on its roof one crawls out (0x61..0x63): not here
-    for (int side = 0; side < 2 && !how && c.world.body.matrix[1][1] >= 0.5f; ++side) {
+    // 0x4d2180: on its roof (the up axis' y below 0.5) one crawls out,
+    // 0x61..0x63, not by a side and without the door
+    d.roof = c.world.body.matrix[1][1] < 0.5f;
+    if (d.roof) {
+        d.right = false;
+        d.door = false;
+        c.door = CarDoor();
+        bool whole = true;
+        for (int k = 0; Drivers::ExitClip(d, k) >= 0; ++k) whole = whole && drivers->ExitLength(d, c.model->drive, k) > 0;
+        if (whole && Room(c, player)) how = "crawling, the car on its roof";
+    }
+    for (int side = 0; side < 2 && !how && !d.roof; ++side) {
         d.right = side != 0;
         c.door = CarDoor::Find(v, d.right ? CarDoor::kRight : CarDoor::kLeft);
         d.door = c.door.Open(v, c.world.damage.records) <= kDoorGone;
@@ -1138,12 +1148,18 @@ void Traffic::Leave(TrafficCar& c, int reason, const TrafficPlayer& player)
 }
 
 // The hips after path, along level axes (the car's heading only). k, 0..1:
-// how much of the car's lean is lost and of exitShift added.
+// how much of the car's lean is lost and of exitShift added. On the roof
+// the way starts on the ground below the seat and the axes are level from
+// the start (0x4d2ba0 with param 4: no lean to lose).
 static void ExitPlace(const TrafficCar& c, const float car[16], const float path[3], float k, float frame[16])
 {
     const float* s = c.model->data->seat;
     const float heading = std::atan2(car[8], car[10]), sn = std::sin(heading), cs = std::cos(heading);
     for (int j = 0; j < 3; ++j) frame[12 + j] = car[12 + j] + s[0] * car[j] + s[1] * car[4 + j] + s[2] * car[8 + j];
+    if (c.driver.roof) {
+        if (c.groundStart) frame[13] = c.startGround;
+        k = 1.0f;
+    }
     frame[12] += path[0] * cs + path[2] * sn;
     frame[13] += path[1] + c.exitShift * k;
     frame[14] += path[2] * cs - path[0] * sn;
@@ -1187,6 +1203,16 @@ bool Traffic::Room(TrafficCar& c, const TrafficPlayer& player) const
     const float height = drivers->ExitHeight(c.driver, c.model->drive);
     const float down[3] = { 0, -1, 0 };
     CollisionWorld::Hit h;
+    c.groundStart = false;
+    if (c.driver.roof) {
+        // 0x4d25b0 / 0x4d2b00: the ground below the person in the seat, a
+        // ray of 100 m (mask 0x17f); none: no way out
+        float at[3];
+        for (int k = 0; k < 3; ++k) at[k] = b[12 + k] + v.seat[0] * b[k] + v.seat[1] * b[4 + k] + v.seat[2] * b[8 + k];
+        if (!collision->Cast(ground, at, down, 100.0f, h)) return false;
+        c.groundStart = true;
+        c.startGround = at[1] - h.distance;
+    }
     ExitPlace(c, b, path, 1.0f, frame);
     if (!collision->Cast(ground, frame + 12, down, height + 1.5f, h) || h.distance < height - 0.75f) return false;
     c.exitShift = height - h.distance;
@@ -1201,8 +1227,14 @@ bool Traffic::Room(TrafficCar& c, const TrafficPlayer& player) const
         seat[k] = b[12 + k] + local[0] * b[k] + local[1] * b[4 + k] + local[2] * b[8 + k];
         foot[k] = seat[k] + (right ? -side[0] : side[0]) * b[k] + side[1] * b[4 + k] + side[2] * b[8 + k];
     }
-    if (!collision->Cast(ground, foot, down, 3.0f, h)) return false;
-    foot[1] -= h.distance;
+    if (c.driver.roof) {
+        // the game sweeps the person's shape at the ground below the seat
+        // (0x4d25b0's own branch, 0x4bc480): the tests below are made there
+        foot[0] = seat[0], foot[1] = c.startGround, foot[2] = seat[2];
+    } else {
+        if (!collision->Cast(ground, foot, down, 3.0f, h)) return false;
+        foot[1] -= h.distance;
+    }
     for (int i = 0; i < 8; ++i) {
         const float a = float(i) * kPi * 0.25f, dir[3] = { std::sin(a), 0, std::cos(a) };
         const float from[3] = { foot[0], foot[1] + (i & 1 ? 1.4f : 0.7f), foot[2] };
@@ -1211,7 +1243,7 @@ bool Traffic::Room(TrafficCar& c, const TrafficPlayer& player) const
     // the door's way, from the seat out and over
     float out[3] = { foot[0] - seat[0], 0, foot[2] - seat[2] };
     const float reach = std::sqrt(Dot3(out, out));
-    if (reach > 0.01f) {
+    if (reach > 0.01f && !c.driver.roof) {
         for (float& x : out) x /= reach;
         const float from[3] = { seat[0], foot[1] + 0.9f, seat[2] };
         if (collision->Ray(from, out, reach + 0.2f, h)) return false;
@@ -1257,9 +1289,14 @@ void Traffic::StepExit(TrafficCar& c)
         const int clip = Drivers::ExitClip(d, d.exit);
         if (clip == 1) c.door.Clip(d.right ? 0x55 : 0x43);
         if (clip == 3) c.door.Clip(d.right ? 0x57 : 0x45);
+        // 0x4d1e3e: the opening sound with the door, unless it is missing or
+        // open (then c.door has no part)
+        if (clip == 1 && c.door.part >= 0 && doorSound) doorSound(c, false);
     }
     d.exitTime += 1.0f / 120.0f;
     if (d.exitTime < drivers->ExitLength(d, c.model->drive, d.exit)) return;
+    // 0x4d1f7d: the slam when 0x45 / 0x57 ends
+    if (Drivers::ExitClip(d, d.exit) == 3 && doorSound) doorSound(c, true);
     if (Drivers::ExitClip(d, d.exit + 1) < 0) {
         FinishExit(c);
         return;

@@ -56,6 +56,8 @@ const float kUp[4] = { 0, 1, 0, 0 };
 
 }  // namespace
 
+void CameraLookAt(const float* eye, const float* at, const float* up, float* m) { LookAt(eye, at, up, m); }
+
 // 0x534790 (ecx = the chase matrix C+0xb0): the direction's pitch kept
 // within +-10 degrees (0x534af0), the frame R = look-at(origin -> dir), the
 // eye vector (0, (height - lookHeight) / distance, 1) through R, normalised

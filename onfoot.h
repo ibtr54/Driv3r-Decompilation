@@ -62,6 +62,7 @@ enum FootAction
     kActEnterReach = 0x39, kActEnterStart = 0x3c, kActEnterSeated = 0x3d,
     kActExitStart = 0x43, kActExitSlam = 0x45,
     kActBale1 = 0x59, kActBale2 = 0x5a, kActBale3 = 0x5b, kActBale4 = 0x5c,
+    kActExitRoof1 = 0x61, kActExitRoof3 = 0x63,  // ExitVehicleUpsideDown1..3
     kActReachIn = 0x84, kActPullOut = 0x85, kActReachIn2 = 0x86, kActPullOut2 = 0x87,
     kActReload = 0x8a, kActExitNoDoor = 0x9e,
 };
@@ -112,8 +113,11 @@ public:
     void SitIn();                                              // seated at once
     // open: the door is missing or already open.
     void BeginEnter(const float seat[16], bool open);          // the door, then in (0x4cf720: 0x39..0x3d, open 0x3c, 0x3d)
-    // 0x43..0x45, open 0x43, 0x9e; or out of a moving car 0x59..0x5c
-    void BeginExit(const float seat[16], const float vel[3], bool open);
+    // 0x43..0x45, open 0x43, 0x9e; or out of a moving car 0x59..0x5c; roof:
+    // crawling out of a car on its roof, 0x61..0x63 (0x4d2180; the caller
+    // then gives a level seat frame on the ground, 0x4d2b00)
+    void BeginExit(const float seat[16], const float vel[3], bool open, bool roof = false);
+    bool Crawling() const { return roof_; }
     int VehicleStep() const { return step_; }  // the clip of getting in or out that runs, or the last one that did
     void TickVehicle(const float seat[16]);
     enum class Where { Foot, Entering, Seated, Leaving };
@@ -219,6 +223,7 @@ private:
     int step_ = 0;
     bool open_ = false;  // the door, while getting out
     bool bale_ = false;
+    bool roof_ = false;  // 0x61..0x63
     float offset_[4] = {}, offsetLeft_ = 0;  // getting in: from where the player stood to the door (stand-in)
     float baleVel_[3] = {};
     size_t show_ = 0;

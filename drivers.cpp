@@ -107,13 +107,15 @@ bool Drivers::Init(const CharacterFile& file, const AnimBank& bank, const AnimLo
             }
         }
     if (!any || file.characters.empty()) return false;
-    static const char* const kOut[2][5] = {
-        { "", "Exit_Vehicle_StartExit", "Exit_Vehicle_ReachForDoor", "Exit_Vehicle_SlamDoorShut", "Exit_Vehicle_NoDoor" },
+    // male_crawl twice and male_get_up_back in every seat kind
+    static const char* const kOut[2][8] = {
+        { "", "Exit_Vehicle_StartExit", "Exit_Vehicle_ReachForDoor", "Exit_Vehicle_SlamDoorShut", "Exit_Vehicle_NoDoor",
+          "ExitVehicleUpsideDown1", "ExitVehicleUpsideDown2", "ExitVehicleUpsideDown3" },
         { "ExitVehicle_Rhs_Shuffle", "ExitVehicle_Rhs_Start", "ExitVehicle_Rhs_Reach_Door", "ExitVehicle_Rhs_Close_Door",
-          "ExitVehicle_Rhs_No_Door" } };
+          "ExitVehicle_Rhs_No_Door", "ExitVehicleUpsideDown1", "ExitVehicleUpsideDown2", "ExitVehicleUpsideDown3" } };
     for (int kind = 1; kind <= 4; ++kind)
         for (int right = 0; right < 2; ++right)
-            for (int k = 0; k < 5; ++k) {
+            for (int k = 0; k < 8; ++k) {
                 exit_[kind][right][k].assign(file.skeletons.size(), ExitPart());
                 const AnimLookup::Entry* e = lookup.Find("male", "Default", kNames[kind], "Default", kOut[right][k]);
                 for (size_t s = 0; e && s < file.skeletons.size(); ++s) {
@@ -132,6 +134,9 @@ size_t Drivers::SkeletonOf(const Driver& d) const
 
 int Drivers::ExitClip(const Driver& d, int at)
 {
+    // 0x4d22e9 (not in water, 0x526290): the car's up axis y < 0.5 -> 0x61,
+    // 0x62, 0x63, by no side, the door left as it is
+    if (d.roof) return at >= 0 && at < 3 ? 5 + at : -1;
     if (d.right && at-- == 0) return 0;
     if (at == 0) return 1;
     if (!d.door) return at == 1 ? 4 : -1;

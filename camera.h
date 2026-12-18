@@ -33,6 +33,10 @@
 
 #include "collision.h"
 
+// 0x52ad60 (camera.cpp): row 2 = normalise(eye - at), row 0 = normalise(up x
+// row 2), row 1 = normalise(row 2 x row 0), row 3 = eye; 4 floats each.
+void CameraLookAt(const float* eye, const float* at, const float* up, float* m);
+
 class ChaseCamera
 {
 public:

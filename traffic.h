@@ -115,6 +115,8 @@ struct TrafficCar
     float patience = 0;     // seconds of standing before it
     bool abandoned = false; // no longer one of the driving cars
     float exitShift = 0;    // what brings the clips' end onto the ground
+    bool groundStart = false; // on the roof: the way starts on the ground
+    float startGround = 0;    // (0x4d2b00 -> 0x4d2ba0 with param 4 set), there
     CarDoor door;
 
     // Drawing: the parts in the world after Traffic::Draw.
@@ -179,6 +181,8 @@ public:
 
     std::vector<std::unique_ptr<TrafficCar>> cars;
     std::vector<TrafficLeaver> left;   // since the caller last emptied it
+    // A driver opens (false) or slams (true) the car's door: 0x4aec90 / 0x4aed20.
+    std::function<void(const TrafficCar& car, bool slam)> doorSound;
     std::function<bool(const float at[3])> occupied;  // somebody on foot within 0.4 m
     int made = 0, removed = 0, hits = 0, gotOut = 0;
 
