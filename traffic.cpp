@@ -222,6 +222,37 @@ bool Traffic::Init(const RoadNetwork& roads, const std::vector<VehicleData>& veh
             models_.push_back(std::move(t));
             break;
         }
+    // the police model: loaded like the others, never picked (weight 0)
+    if (policeId >= 0) {
+        const size_t before = models_.size();
+        for (size_t k = 0; k < vehicles.size() && k < packages.size(); ++k) {
+            const VehicleData& v = vehicles[k];
+            if (v.id != policeId || packages[k] < 0 || v.collision.empty() || v.wheels.empty()) continue;
+            auto t = std::make_unique<TrafficModel>();
+            if (!handling(v.id, t->table)) break;
+            t->data = &v;
+            t->package = &all[size_t(packages[k])];
+            t->cls = HandlingClass(v.id);
+            t->offset = WheelOffset(t->table, t->cls);
+            t->lift = RestCompression(t->table) + t->offset;
+            t->weight = 0;
+            t->drive = DriveKindOf(v.id);
+            const float* size = v.collision[0].size;
+            t->half[0] = size[0], t->half[1] = size[2], t->half[2] = size[1];
+            t->radius = std::sqrt(Dot3(size, size));
+            for (int c = 0; c < 8; ++c) {
+                uint32_t rgba;
+                memcpy(&rgba, &t->table[142 + c], 4);
+                for (int j = 0; j < 4; ++j) t->colour[c][j] = float((rgba >> (24 - 8 * j)) & 0xff) * 0.00392156886f;
+            }
+            t->drawParts = v.body;
+            for (const VehicleWheel& w : v.wheels) t->drawParts.push_back(w.model);
+            if (v.rim >= 0) t->drawParts.insert(t->drawParts.end(), v.wheels.size(), v.rim);
+            models_.push_back(std::move(t));
+            break;
+        }
+        if (models_.size() == before && log) log("Traffic: the police model %d is not in this city", policeId);
+    }
     reserved_.assign(roads_.refs.size(), 0);
     for (size_t r = 0; r < roads_.entries.size(); ++r) {
         Bound b = { { 0, 0 }, -1 };
@@ -493,9 +524,73 @@ bool Traffic::PlaceMoving(const float eye[3], const TrafficPlayer& player, bool 
     if (made <= 40 && log) {
         log("Traffic: car %d (vehicle %d, colour %d, driver %d%s) on lane %d%s at (%.1f %.1f %.1f), %.1f m/s, %d of %d driving", made,
             m.data->id, car->colour, car->driver.character, car->driver.special ? " special" : "", ref, reversed ? " back" : "", p.pos[0], p.pos[1], p.pos[2], speed,
-            int(std::count_if(cars.begin(), cars.end(), [](const auto& x) { return !x->parked && !x->abandoned; })), density_.moving);
+            int(std::count_if(cars.begin(), cars.end(), [](const auto& x) { return !x->parked && !x->abandoned && !x->police; })), density_.moving);
     }
     return true;
+}
+
+int Traffic::PoliceCars() const
+{
+    return int(std::count_if(cars.begin(), cars.end(), [](const auto& x) { return x->police; }));
+}
+
+// 0x435db0 (no felon known): road entries where the circle of 180 m about
+// the player crosses them (0x443cc0, radius +0x408); a lane that comes
+// towards him. Stand-in for the game's choice among them (its scores of
+// direction and heading, 0x435db0 0x4361d0..): the one most ahead of him.
+TrafficCar* Traffic::SendPolice(const float eye[3], const float front[3], const TrafficPlayer& player)
+{
+    int model = -1;
+    for (size_t m = 0; m < models_.size(); ++m)
+        if (models_[m]->data->id == policeId) model = int(m);
+    if (model < 0) {
+        if (log) log("Traffic: a police car is due, but the police model is not known");
+        return nullptr;
+    }
+    std::vector<Candidate> list;
+    const float keep = density_.in;
+    density_.in = 180.0f;
+    Crossings(eye, list);
+    density_.in = keep;
+    std::sort(list.begin(), list.end(), [&](const Candidate& a, const Candidate& b) {
+        return a.dir[0] * front[0] + a.dir[1] * front[2] > b.dir[0] * front[0] + b.dir[1] * front[2];
+    });
+    const TrafficModel& m = *models_[size_t(model)];
+    for (const Candidate& c : list) {
+        const RoadNetwork::Entry& e = roads_.entries[size_t(c.road)];
+        for (int way = 0; way < 2; ++way) {
+            const bool reversed = way == 1;
+            const std::vector<int>& lanes = reversed ? e.back : e.forward;
+            if (lanes.empty()) continue;
+            const int ref = lanes[0];
+            if (reserved_[size_t(ref)]) continue;
+            const RoadPoint p = roads_.RefPoint(ref, c.t);
+            float dir[3];
+            for (int k = 0; k < 3; ++k) dir[k] = reversed ? -p.dir[k] : p.dir[k];
+            if (!((p.pos[0] - eye[0]) * dir[0] + (p.pos[2] - eye[2]) * dir[2] < 0)) continue;
+            const float speed = 14.0f;
+            if (!Clear(p.pos, dir, speed, m.radius * 1.5f, 3.0f, player)) continue;
+            TrafficCar* car = Spawn(model, p.pos, dir, speed);
+            car->police = true;
+            car->mayLeave = false;
+            car->pace = 1.0f;
+            RouteStep s;
+            s.id = ref;
+            s.reversed = reversed;
+            s.length = roads_.Length(ref);
+            car->route.push_back(s);
+            car->s = (reversed ? 1.0f - c.t : c.t) * s.length;
+            Extend(*car);
+            Track(*car);
+            if (log)
+                log("Traffic: police car (vehicle %d) sent to lane %d%s at (%.1f %.1f %.1f), %.0f m away", m.data->id, ref,
+                    reversed ? " back" : "", p.pos[0], p.pos[1], p.pos[2],
+                    std::sqrt((p.pos[0] - eye[0]) * (p.pos[0] - eye[0]) + (p.pos[2] - eye[2]) * (p.pos[2] - eye[2])));
+            return car;
+        }
+    }
+    if (log) log("Traffic: no lane for a police car (%zu crossings at 180 m)", list.size());
+    return nullptr;
 }
 
 // Kind 1: along the kerb, 0.1..1.0 m from the parking lane's line on the
@@ -535,7 +630,7 @@ void Traffic::Place(const float eye[3], const TrafficPlayer& player, bool first)
 {
     int driving = 0, parked = 0;
     for (const auto& c : cars)
-        if (!c->abandoned) ++(c->parked ? parked : driving);
+        if (!c->abandoned && !c->police) ++(c->parked ? parked : driving);
     for (int fails = 0; driving < density_.moving && fails < (first ? 40 : 4);) {
         if (!PlaceMoving(eye, player, first)) { ++fails; continue; }
         if (!first) return;
@@ -868,7 +963,7 @@ void Traffic::Drive(TrafficCar& c, const TrafficPlayer& player)
             scared = c.flees = true;
             mood(2, "flees after a hit");
         }
-    } else if (armed_) {
+    } else if (armed_ && !c.police) {
         const float d[3] = { armedAt_[0] - pos[0], armedAt_[1] - pos[1], armedAt_[2] - pos[2] };
         const float d2 = Dot3(d, d);
         if (d2 < kGunNear2) {
@@ -1083,7 +1178,7 @@ void Traffic::Kill(TrafficCar& c, const char* how)
 int Traffic::WantsOut(TrafficCar& c) const
 {
     const Driver& d = c.driver;
-    if (d.character < 0 || d.dead || d.exit >= 0 || !c.mayLeave) return 0;
+    if (c.police || d.character < 0 || d.dead || d.exit >= 0 || !c.mayLeave) return 0;
     const float speed = std::sqrt(Dot3(c.world.body.vel, c.world.body.vel));
     if (((c.offRoute && !d.special) || c.world.hardest > kStops) && speed < 0.3f) {
         c.patience -= 1.0f / 3.0f;
@@ -1183,6 +1278,67 @@ static void Across(const VehicleData& v, float out[3])
     for (int k = 0; k < 3; ++k) out[k] = v.hasPassenger ? v.passenger[k] - v.seat[k] : k == 0 ? -2.0f * v.seat[0] : 0.0f;
 }
 
+// 0x4d25b0, a car on its roof (row1.y < 0.5, the kind of exit not 5): after
+// the ground ray (0x4d2b00) the person's shape is tried once, then nothing
+// else (no place beside the door, no other test).
+// - A level frame (0x417d10, 0x41ea80 = b x a, 0x417ea0): row1 = (0, 1, 0);
+//   when the car's z axis has y <= 0.9 (0x78e9c4): row0 = up x z, row2 =
+//   row0 x up (the car's heading); else row0 = up x z, row2 = up x -x.
+// - The place: the person (in the seat) at y = ground + 1.1 (0x78e9c8), plus
+//   (-1.238, 0, 0.7875) in that frame (0x605119 = vector x matrix); that is
+//   beside the car on the seat's side, a little ahead.
+// - The shape (0x4bc480 defaults; 0x4c74e0 -> 0x5a1930, mask 0x17f): a
+//   capsule of radius 0.4 and length 1.3 at y + 0.05, swept 1.4125 m down;
+//   no room when it starts inside something (result kind 2, +0x28).
+// Stand-in for the capsule: rays of that radius (inflate 0.4), started at
+// three heights over its length, hit at 0 = inside; and the cars' boxes
+// widened by 0.4 at those points.
+bool Traffic::RoofRoom(const float car[16], const float seat[3], float groundY, const CarWorld* self,
+                       const CarWorld* playerCar, float place[3]) const
+{
+    const float* x = car;
+    const float* z = car + 8;
+    auto level = [](float a, float b, float out[3]) {
+        const float n = std::sqrt(a * a + b * b);
+        out[0] = n > 1e-6f ? a / n : 0.0f, out[1] = 0, out[2] = n > 1e-6f ? b / n : 0.0f;
+    };
+    float row0[3], row2[3];
+    level(z[2], -z[0], row0);  // up x z = (z.z, 0, -z.x)
+    if (z[1] <= 0.9f)
+        level(-row0[2], row0[0], row2);  // row0 x up = (-row0.z, 0, row0.x)
+    else
+        level(-x[2], x[0], row2);  // up x -x = (-x.z, 0, x.x)
+    for (int k = 0; k < 3; ++k) place[k] = seat[k] - 1.238f * row0[k] + 0.7875f * row2[k];
+    place[1] = groundY + 1.1f;
+    if (!collision) return true;
+    static const float kHeights[3] = { -0.6f, 0.05f, 0.7f };  // over the capsule, about its middle
+    const float down[3] = { 0, -1, 0 };
+    CollisionWorld::Hit h;
+    for (float dy : kHeights) {
+        const float from[3] = { place[0], place[1] + dy, place[2] };
+        if (collision->Ray(from, down, 0.01f, h, 0.4f) && h.distance <= 0.0f) return false;
+    }
+    auto inside = [&](const CarWorld& w) {
+        for (const VehicleData::Shape& shape : w.shapes) {
+            if (shape.type != 0) continue;
+            float m[16];
+            Mul(shape.local, &w.body.matrix[0][0], m);
+            for (float dy : kHeights) {
+                const float d[3] = { place[0] - m[12], place[1] + dy - m[13], place[2] - m[14] };
+                if (std::fabs(Dot3(d, m)) < shape.size[0] + 0.4f && std::fabs(Dot3(d, m + 4)) < shape.size[1] + 0.4f &&
+                    std::fabs(Dot3(d, m + 8)) < shape.size[2] + 0.4f) return true;
+            }
+        }
+        return false;
+    };
+    for (const auto& o : cars)
+        if (inside(o->world)) return false;
+    if (playerCar && playerCar != self && inside(*playerCar)) return false;
+    if (self && !std::any_of(cars.begin(), cars.end(), [&](const auto& o) { return &o->world == self; }) && inside(*self))
+        return false;
+    return true;
+}
+
 // 0x4d25b0: ground to stand on, nobody and nothing there, and nothing beside
 // the door. (Rays and boxes in place of the game's shapes.) The place
 // (0x50d4f0) is a fixed one beside the seat and only looked at: nobody is led
@@ -1214,6 +1370,17 @@ bool Traffic::Room(TrafficCar& c, const TrafficPlayer& player) const
         c.startGround = at[1] - h.distance;
     }
     ExitPlace(c, b, path, 1.0f, frame);
+    if (c.driver.roof) {
+        // the clips' end onto the ground where it is found (else as they are)
+        if (collision->Cast(ground, frame + 12, down, height + 1.5f, h)) c.exitShift = height - h.distance;
+        float seatAt[3], place[3];
+        for (int k = 0; k < 3; ++k) seatAt[k] = b[12 + k] + v.seat[0] * b[k] + v.seat[1] * b[4 + k] + v.seat[2] * b[8 + k];
+        const bool room = RoofRoom(b, seatAt, c.startGround, &c.world, player.car, place);
+        if (log)
+            log("Traffic: vehicle %d on its roof: the shape tried at (%.1f %.2f %.1f), %s", v.id, place[0], place[1],
+                place[2], room ? "room" : "no room");
+        return room;
+    }
     if (!collision->Cast(ground, frame + 12, down, height + 1.5f, h) || h.distance < height - 0.75f) return false;
     c.exitShift = height - h.distance;
     // the place beside the seat
@@ -1227,14 +1394,8 @@ bool Traffic::Room(TrafficCar& c, const TrafficPlayer& player) const
         seat[k] = b[12 + k] + local[0] * b[k] + local[1] * b[4 + k] + local[2] * b[8 + k];
         foot[k] = seat[k] + (right ? -side[0] : side[0]) * b[k] + side[1] * b[4 + k] + side[2] * b[8 + k];
     }
-    if (c.driver.roof) {
-        // the game sweeps the person's shape at the ground below the seat
-        // (0x4d25b0's own branch, 0x4bc480): the tests below are made there
-        foot[0] = seat[0], foot[1] = c.startGround, foot[2] = seat[2];
-    } else {
-        if (!collision->Cast(ground, foot, down, 3.0f, h)) return false;
-        foot[1] -= h.distance;
-    }
+    if (!collision->Cast(ground, foot, down, 3.0f, h)) return false;
+    foot[1] -= h.distance;
     for (int i = 0; i < 8; ++i) {
         const float a = float(i) * kPi * 0.25f, dir[3] = { std::sin(a), 0, std::cos(a) };
         const float from[3] = { foot[0], foot[1] + (i & 1 ? 1.4f : 0.7f), foot[2] };
@@ -1243,7 +1404,7 @@ bool Traffic::Room(TrafficCar& c, const TrafficPlayer& player) const
     // the door's way, from the seat out and over
     float out[3] = { foot[0] - seat[0], 0, foot[2] - seat[2] };
     const float reach = std::sqrt(Dot3(out, out));
-    if (reach > 0.01f && !c.driver.roof) {
+    if (reach > 0.01f) {
         for (float& x : out) x /= reach;
         const float from[3] = { seat[0], foot[1] + 0.9f, seat[2] };
         if (collision->Ray(from, out, reach + 0.2f, h)) return false;
@@ -1336,7 +1497,9 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
     if (tick_ % 480 == 0) roads_.TickLights(4.0f);
     for (size_t k = cars.size(); k-- > 0;) {
         const TrafficCar& c = *cars[k];
-        const float x = c.world.body.pos[0] - eye[0], z = c.world.body.pos[2] - eye[2], r = density_.out + c.model->radius;
+        // police cars: 200 m (+0x414, 0x4384e0; inferred as their limit)
+        const float x = c.world.body.pos[0] - eye[0], z = c.world.body.pos[2] - eye[2],
+                    r = (c.police ? 200.0f : density_.out) + c.model->radius;
         if (x * x + z * z > r * r || c.world.body.pos[1] < -60.0f) Remove(k);
     }
     if (tick_ % 30 == 0) Place(eye, player, false);

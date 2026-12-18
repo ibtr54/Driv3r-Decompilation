@@ -50,6 +50,7 @@
 #include "traffic.h"
 #include "peds.h"
 #include "carsound.h"
+#include "police.h"
 
 #pragma comment(lib, "winmm.lib")  // waveOut (menu sounds, music)
 #pragma comment(lib, "dinput8.lib")  // joystick (DirectInput8Create, c_dfDIJoystick2)
@@ -3230,6 +3231,9 @@ public:
     // Take A Ride start point (front end +0xc8 -> setup +0x15a8, or the
     // replay header +0x40) and vehicle id (setup +0x15ac, replay +0x3c).
     int rideStart = 0, rideVehicle = 6;
+    // Take A Ride cops (front end +0xcc -> setup +0x15b0, replay +0x39):
+    // off clears the police dispatch (police.h).
+    bool rideCops = true;
 
     void Enter() override { StartLoading(); }
     void Leave() override
@@ -3307,6 +3311,9 @@ public:
             traffic_.log = &::Log;
             traffic_.drivers = haveActor && drivers_.Init(foot_.File(), foot_.Bank(), foot_.Lookup()) ? &drivers_ : nullptr;
             if (!traffic_.drivers) Log("Level 0x%02x: no drivers (no character file or seated clips)", mission);
+            // The police model (police.h) is not identified yet (one of 43, 64,
+            // 66, 80): no patrol car is sent until it is.
+            traffic_.policeId = -1;
             const bool haveTraffic = traffic_.Init(loader_.Roads(), loader_.Vehicles(), loader_.VehiclePackages(),
                                                    loader_.Packages(), density, RideHandling, seed);
             Log("Level 0x%02x: traffic %s: %d moving, %d parked, from %.1f m to %.1f m (%s); %zu models, seed %u", mission,
@@ -3388,6 +3395,8 @@ public:
             traffic_.occupied = [this](const float at[3]) { return peds_.Near(at, 0.4f); };
             world_.onPairs = [this] { traffic_.PairsWith(world_); };
             trafficTicks_ = 0;
+            police_.log = &::Log;
+            police_.Reset(rideCops || mission < 0x4d || mission > 0x54);
             traffic_.Fill(startEye_, TrafficSees());
             // The cars' sounds (carsound.h): Take A Ride is in Miami
             // (0x4aa100: NICE.VSB for cities 3 / 4, ISTANBUL.VSB for 5 / 6).
@@ -3807,6 +3816,7 @@ private:
                 for (int inst : props_.TakeBroken()) city_.HideCityInstance(inst);
                 StepFoot();
                 StepSounds();
+                StepPolice();
             }
             DrawFoot(float(carClock_ * 120.0));
             DrawTraffic(float(carClock_ * 120.0));
@@ -3846,6 +3856,7 @@ private:
             chase_.Tick(&carBody_.matrix[0][0], carBody_.vel);  // the chase camera (0x5e19e0)
             StepFoot();
             StepSounds();
+            StepPolice();
         }
         // The draw sees the state blended between the last two ticks by the
         // fraction of a tick left over (the fixed loop 0x54dc70's remainder):
@@ -3972,6 +3983,29 @@ private:
 
     // --------------------------------------------------------- traffic --
     // The civilian traffic (traffic.h, BOOT_TO_MENU.md section 107).
+    // One world tick of the police (police.h): the units are the police
+    // cars; a patrol car is sent when the dispatcher says so.
+    void StepPolice()
+    {
+        if (!traffic_.Active()) return;
+        std::vector<PoliceUnit> units;
+        for (const auto& c : traffic_.cars) {
+            if (!c->police) continue;
+            PoliceUnit u;
+            for (int k = 0; k < 3; ++k) u.pos[k] = c->world.body.pos[k], u.front[k] = c->world.body.matrix[2][k];
+            units.push_back(u);
+        }
+        const TrafficPlayer p = TrafficSees();
+        float at[3], front[3];
+        const bool inCar = !p.onFoot && carOn_;
+        for (int k = 0; k < 3; ++k) at[k] = inCar ? carBody_.pos[k] : p.foot[k];
+        if (inCar) {
+            for (int k = 0; k < 3; ++k) front[k] = carBody_.matrix[2][k];
+        } else {
+            front[0] = std::sin(foot_.heading), front[1] = 0, front[2] = std::cos(foot_.heading);
+        }
+        if (police_.Tick(at, inCar, p.armed, units, traffic_.PoliceCars())) traffic_.SendPolice(at, front, p);
+    }
     TrafficPlayer TrafficSees()
     {
         TrafficPlayer p;
@@ -4198,10 +4232,17 @@ private:
                     return;
                 }
                 roofGround_ = at[1] - hit.distance;
+                // 0x4d25b0's roof branch: the shape beside the seat
+                float place[3];
+                if (!traffic_.RoofRoom(b, at, roofGround_, &world_, nullptr, place)) {
+                    Log("On foot: the car is on its roof and there is no room at (%.1f %.2f %.1f): no way out", place[0],
+                        place[1], place[2]);
+                    return;
+                }
                 RoofFrame(seat);
                 foot_.BeginExit(seat, carBody_.vel, useless, true);
-                Log("On foot: getting out of a car on its roof (%s), crawling from the ground at %.2f", foot_.lastClip.c_str(),
-                    roofGround_);
+                Log("On foot: getting out of a car on its roof (%s), crawling from the ground at %.2f, room at (%.1f %.2f %.1f)",
+                    foot_.lastClip.c_str(), roofGround_, place[0], place[1], place[2]);
                 return;
             }
             foot_.BeginExit(seat, carBody_.vel, useless);
@@ -4625,6 +4666,7 @@ private:
     bool handbrake_ = false;
     CarDoor carDoor_;              // the driver's (doors.h)
     CarSounds carSounds_;          // door sounds (carsound.h)
+    Police police_;                // felony and patrol cars (police.h)
     float roofGround_ = 0;         // crawling out of a car on its roof: the ground's height
     std::vector<float> carRest_;   // carLocal_ with the door shut
     std::vector<float> carLocal_, carWorld_;  // the parts relative to the body, and in the world
@@ -5126,6 +5168,7 @@ private:
             g_mission.rideWeather = weather_;
             g_mission.rideStart = startPoint_;
             g_mission.rideVehicle = VehicleId();
+            g_mission.rideCops = cops_;
             g_story.ClearBlock();
             g_story.RunMission(RideLevel());
             return;
@@ -5776,6 +5819,7 @@ private:
             g_mission.rideWeather = d[0x38];
             g_mission.rideStart = start;
             g_mission.rideVehicle = vehicle;
+            g_mission.rideCops = d[0x39] != 0;
         }
         g_story.RunMission(level);
         if (level >= 0x4d && level <= 0x54)

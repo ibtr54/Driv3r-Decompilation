@@ -89,6 +89,7 @@
     <ClCompile Include="drivers.cpp" />
     <ClCompile Include="peds.cpp" />
     <ClCompile Include="carsound.cpp" />
+    <ClCompile Include="police.cpp" />
     <ClCompile Include="doors.cpp" />
     <ClCompile Include="traffic.cpp" />
     <ClCompile Include="treeshadow.cpp" />
@@ -121,6 +122,7 @@
     <ClInclude Include="drivers.h" />
     <ClInclude Include="peds.h" />
     <ClInclude Include="carsound.h" />
+    <ClInclude Include="police.h" />
     <ClInclude Include="doors.h" />
     <ClInclude Include="traffic.h" />
     <ClInclude Include="treeshadow.h" />

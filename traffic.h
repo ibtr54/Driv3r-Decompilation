@@ -114,6 +114,7 @@ struct TrafficCar
     bool mayLeave = false;  // this driver is one who does
     float patience = 0;     // seconds of standing before it
     bool abandoned = false; // no longer one of the driving cars
+    bool police = false;    // a patrol car sent by the police (police.h)
     float exitShift = 0;    // what brings the clips' end onto the ground
     bool groundStart = false; // on the roof: the way starts on the ground
     float startGround = 0;    // (0x4d2b00 -> 0x4d2ba0 with param 4 set), there
@@ -148,6 +149,11 @@ struct TrafficPlayer
 class Traffic
 {
 public:
+    // 0x4d25b0's branch for a car on its roof: the person's shape at a place
+    // beside the seat, on the ground (place: where it was tried). self: the
+    // car being left; playerCar: the player's, when not that one.
+    bool RoofRoom(const float car[16], const float seat[3], float groundY, const CarWorld* self,
+                  const CarWorld* playerCar, float place[3]) const;
     const CollisionWorld* collision = nullptr;
     const CityGround* ground = nullptr;
     Props* props = nullptr;
@@ -174,6 +180,11 @@ public:
     TrafficCar* DriverOnRay(const float from[3], const float dir[3], float& distance) const;
     // 0x4c1d20: in a vehicle any hit kills.
     void Kill(TrafficCar& c, const char* how);
+    // 0x435db0's patrol: a police car on a lane about 180 m away (+0x408),
+    // coming towards the player; policeId: the city's police model.
+    TrafficCar* SendPolice(const float eye[3], const float front[3], const TrafficPlayer& player);
+    int PoliceCars() const;
+    int policeId = -1;
 
     // The frame of a driver who is getting out of a car with this matrix: the
     // axes, and the place of the hips.
