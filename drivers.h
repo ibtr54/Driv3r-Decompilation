@@ -45,6 +45,7 @@ public:
     bool Ready() const { return file_ != nullptr; }
     // 0x4c6f30 / 0x4c7050: the character for a car, by a random number.
     int Pick(bool heavy, bool special, uint32_t random) const;
+    int PickOfficer(uint32_t random) const;  // 0x4385d0: a police officer
     const CharacterData& Character(int i) const { return file_->characters[size_t(i)]; }
     // The World and skinning matrices (as OnFoot::Draw's) of a driver in a
     // car with this matrix and driver's seat point.
@@ -65,6 +66,7 @@ public:
     bool DrawExit(const Driver& d, int kind, const float frame[16], float world[16], std::vector<float>& skin) const;
 
 private:
+    int PickFlags(uint32_t mask, uint32_t random) const;  // 0x4c6f30 / 0x4c7050
     struct ExitPart { ClipBinding clip; bool reverse = false; };
     const ExitPart* PartOf(const Driver& d, int kind, int at) const;
     size_t SkeletonOf(const Driver& d) const;

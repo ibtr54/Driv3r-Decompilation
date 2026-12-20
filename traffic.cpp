@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 
 #include "damage.h"
 
@@ -251,7 +252,17 @@ bool Traffic::Init(const RoadNetwork& roads, const std::vector<VehicleData>& veh
             models_.push_back(std::move(t));
             break;
         }
-        if (models_.size() == before && log) log("Traffic: the police model %d is not in this city", policeId);
+        if (models_.size() == before && log) {
+            std::string ids;
+            for (size_t k = 0; k < vehicles.size(); ++k) {
+                ids += " " + std::to_string(vehicles[k].id);
+                if (vehicles[k].id == policeId)
+                    ids += " (package " + std::to_string(k < packages.size() ? packages[k] : -2) + ", " +
+                           std::to_string(vehicles[k].collision.size()) + " shapes, " + std::to_string(vehicles[k].wheels.size()) + " wheels)";
+            }
+            log("Traffic: the police model %d is not in this city (or has no handling); the city's vehicles:%s",
+                policeId, ids.c_str());
+        }
     }
     reserved_.assign(roads_.refs.size(), 0);
     for (size_t r = 0; r < roads_.entries.size(); ++r) {
@@ -572,6 +583,13 @@ TrafficCar* Traffic::SendPolice(const float eye[3], const float front[3], const 
             if (!Clear(p.pos, dir, speed, m.radius * 1.5f, 3.0f, player)) continue;
             TrafficCar* car = Spawn(model, p.pos, dir, speed);
             car->police = true;
+            // 0x439790: the officers, the driver (0x439090 with 0: seat id 10)
+            // and, if he was made, a second one (with 1: seat id 0xb); each
+            // character by 0x4385d0 (the bits 4 of 0x4c6800).
+            if (drivers && drivers->Ready() && m.data->hasSeat) {
+                car->driver.character = drivers->PickOfficer(random_.Next());
+                if (m.data->hasPassenger) car->passenger.character = drivers->PickOfficer(random_.Next());
+            }
             car->mayLeave = false;
             car->pace = 1.0f;
             RouteStep s;
@@ -583,7 +601,8 @@ TrafficCar* Traffic::SendPolice(const float eye[3], const float front[3], const 
             Extend(*car);
             Track(*car);
             if (log)
-                log("Traffic: police car (vehicle %d) sent to lane %d%s at (%.1f %.1f %.1f), %.0f m away", m.data->id, ref,
+                log("Traffic: police car (vehicle %d, officers %d and %d) sent to lane %d%s at (%.1f %.1f %.1f), %.0f m away",
+                    m.data->id, car->driver.character, car->passenger.character, ref,
                     reversed ? " back" : "", p.pos[0], p.pos[1], p.pos[2],
                     std::sqrt((p.pos[0] - eye[0]) * (p.pos[0] - eye[0]) + (p.pos[2] - eye[2]) * (p.pos[2] - eye[2])));
             return car;

@@ -105,6 +105,9 @@ struct TrafficCar
     bool handbrake = false;
     int age = 0;
     Driver driver;          // who drives; nobody in a parked car
+    // A police car's second officer (0x439790 -> 0x439090 with 1: the part
+    // of type 3 and id 0xb); nobody in the others.
+    Driver passenger;
     bool dead = false;      // car +0x60: noticed every 40 ticks
     bool flees = false;     // faster, and past lights and crossings
     int mood = 0;           // what was last logged of it

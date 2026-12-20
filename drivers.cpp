@@ -33,14 +33,22 @@ const struct { uint32_t crc, flags; } kDriverFlags[] = {
     { 0xf11a001c, 0x10020 }, { 0xf157cead, 0x10020 }, { 0xf52db73b, 0x10020 }, { 0xf74a9cc8, 0x10020 },
     { 0xfb92c7b4, 0x10020 }, { 0xfd500e0f, 0x10020 },
 };
+// The characters with the bit 4 of 0x4c6800 (the police officers): all
+// with 0x101a5. Found by running 0x4c6800 (unicorn) on every name crc it
+// tests (BOOT_TO_MENU section 117).
+const uint32_t kOfficers[] = { 0x021af0c1, 0x12f16281, 0x18346b98, 0x629b960e, 0x65f65217,
+                               0x685e9f17, 0x6f335b0e, 0x751dc057, 0x8650fe3b, 0x8c95f722,
+                               0x9c7e6562, 0xeb7955f4, 0xec1491ed, 0xf157cead, 0xfb92c7b4 };
 constexpr float kSlumpFade = 0.15f;
-constexpr uint32_t kCar = 0x10, kHeavy = 0x20, kSpecial = 0x20000;
+constexpr uint32_t kOfficer = 0x4, kCar = 0x10, kHeavy = 0x20, kSpecial = 0x20000;
 
 uint32_t FlagsOf(uint32_t crc)
 {
+    uint32_t officer = 0;
+    for (uint32_t o : kOfficers) officer = officer | (o == crc ? kOfficer : 0);
     for (const auto& f : kDriverFlags)
-        if (f.crc == crc) return f.flags;
-    return 0;
+        if (f.crc == crc) return f.flags | officer;
+    return officer;
 }
 
 // 0x44f080, by vehicle id.
@@ -222,8 +230,16 @@ bool Drivers::DrawExit(const Driver& d, int kind, const float frame[16], float w
 
 int Drivers::Pick(bool heavy, bool special, uint32_t random) const
 {
+    return PickFlags((special ? kSpecial : kCar) | (heavy ? kHeavy : 0), random);
+}
+
+// 0x4385d0 (the police group, +4 = 0): 0x4c6f30(0, 0, 0) with the bits 4,
+// then 0x4c7050 with the group's own random number (+0x3a8 / +0x3ac).
+int Drivers::PickOfficer(uint32_t random) const { return PickFlags(kOfficer, random); }
+
+int Drivers::PickFlags(uint32_t mask, uint32_t random) const
+{
     if (!file_) return -1;
-    const uint32_t mask = (special ? kSpecial : kCar) | (heavy ? kHeavy : 0);
     std::vector<int> list;
     int best = 0;
     for (size_t i = 0; i < file_->characters.size(); ++i) {

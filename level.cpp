@@ -49,6 +49,8 @@ void LevelLoader::Start(const std::string& gameDir, const std::vector<std::strin
     cityFirst_ = cityEnd_ = 0;
     vehicles_.clear();
     vehiclePackages_.clear();
+    vvvVehicles_.clear();
+    vvvPackages_.clear();
     worker_ = std::thread([this, gameDir, files] {
         auto t0 = std::chrono::steady_clock::now();
         for (const std::string& f : files) {
@@ -60,6 +62,13 @@ void LevelLoader::Start(const std::string& gameDir, const std::vector<std::strin
             bytes_ += d.size();
             if (f.size() > 4 && _stricmp(f.c_str() + f.size() - 4, ".d3c") == 0) LoadCity(gameDir, f, d);
             else DecodePackages(f, d);
+        }
+        for (size_t k = 0; k < vvvVehicles_.size(); ++k) {
+            bool have = false;
+            for (const VehicleData& v : vehicles_) have = have || v.id == vvvVehicles_[k].id;
+            if (have) continue;
+            vehicles_.push_back(vvvVehicles_[k]);
+            vehiclePackages_.push_back(vvvPackages_[k]);
         }
         seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         done_ = true;
@@ -95,6 +104,14 @@ void LevelLoader::DecodePackages(const std::string& f, const std::vector<uint8_t
     if (f.size() > 4 && _stricmp(f.c_str() + f.size() - 4, ".vvs") == 0 && ReadVehicles(d, vehicles_))
         for (const VehicleData& v : vehicles_)
             vehiclePackages_.push_back(v.mdpc >= 0 && size_t(v.mdpc) < chunkPackage.size() ? chunkPackage[size_t(v.mdpc)] : -1);
+    if (f.size() > 4 && _stricmp(f.c_str() + f.size() - 4, ".vvv") == 0) {
+        std::vector<VehicleData> list;
+        if (ReadVehicles(d, list))
+            for (const VehicleData& v : list) {
+                vvvVehicles_.push_back(v);
+                vvvPackages_.push_back(v.mdpc >= 0 && size_t(v.mdpc) < chunkPackage.size() ? chunkPackage[size_t(v.mdpc)] : -1);
+            }
+    }
     if (!chunks.empty()) {
         char line[256];
         snprintf(line, sizeof(line), "%s: %zu model packages, %zu models, %zu triangles (level 0)%s", f.c_str(),

@@ -3311,9 +3311,17 @@ public:
             traffic_.log = &::Log;
             traffic_.drivers = haveActor && drivers_.Init(foot_.File(), foot_.Bank(), foot_.Lookup()) ? &drivers_ : nullptr;
             if (!traffic_.drivers) Log("Level 0x%02x: no drivers (no character file or seated clips)", mission);
-            // The police model (police.h) is not identified yet (one of 43, 64,
-            // 66, 80): no patrol car is sent until it is.
-            traffic_.policeId = -1;
+            // The police model (police.h): the manager's constructor 0x4313e0
+            // puts one model in group 0's car list (+0x135c +0x298, 0x431771)
+            // from 0x71b584 by city (setup vtbl+0x28: 1 / 2 Miami, 3 / 4 Nice,
+            // 5 / 6 Istanbul): 9, 57, 14; the patrol dispatch picks from that
+            // list (0x4399d0 -> 0x438dc0 -> 0x438750 with flag 0). The second
+            // list (0x71b590: 89, 90, 91) is the one picked with flag 1.
+            {
+                static const int kPoliceModel[3] = { 9, 57, 14 };  // 0x71b584
+                const int c = mission >= 0x4d && mission <= 0x54 ? (mission - 0x4d) / 3 : -1;
+                traffic_.policeId = c >= 0 ? kPoliceModel[c] : -1;
+            }
             const bool haveTraffic = traffic_.Init(loader_.Roads(), loader_.Vehicles(), loader_.VehiclePackages(),
                                                    loader_.Packages(), density, RideHandling, seed);
             Log("Level 0x%02x: traffic %s: %d moving, %d parked, from %.1f m to %.1f m (%s); %zu models, seed %u", mission,
@@ -4072,6 +4080,13 @@ private:
                 trafficTicks_ / 120, driving, driving ? speed / float(driving) : 0.0f, standing, off, traffic_.cars.size(),
                 traffic_.made, traffic_.removed, traffic_.gotOut);
         }
+        if (trafficTicks_ % 240 == 0)
+            for (const auto& c : traffic_.cars) {
+                if (!c->police) continue;
+                const float* q = c->world.body.pos;
+                Log("Police: car (vehicle %d) at (%.1f %.1f %.1f), %.0f m from the camera, %.1f m/s", c->model->data->id, q[0], q[1],
+                    q[2], std::sqrt((q[0] - eye[0]) * (q[0] - eye[0]) + (q[2] - eye[2]) * (q[2] - eye[2])), c->Speed());
+            }
     }
     // The vehicles as the people on foot meet them.
     static PedVehicle Meet(const CarWorld& car, bool driven)
@@ -4132,6 +4147,17 @@ private:
             t.dents = &c->dent;
             memcpy(t.colour, c->model->colour[c->colour], sizeof(t.colour));
             items.push_back(t);
+            // a police car's second officer: the driver's seated pose at the
+            // passenger's seat point (stand-in: the pose 0x439090 asks for, 10
+            // and 2 to 0x4ca700, is not decoded), the wheel held straight
+            if (c->passenger.character >= 0 && c->model->data->hasPassenger) {
+                CityRenderer::PersonItem q;
+                if (drivers_.Draw(c->passenger, c->model->drive, c->drawn, c->model->data->passenger, q.world, q.skin)) {
+                    q.model = drivers_.Character(c->passenger.character).model;
+                    q.shadowModel = drivers_.Character(c->passenger.character).shadowModel;
+                    people.push_back(std::move(q));
+                }
+            }
             CityRenderer::PersonItem p;
             float frame[16];
             const bool leaves = c->driver.exit >= 0;

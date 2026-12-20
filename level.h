@@ -67,8 +67,11 @@ public:
     size_t CityEnd() const { return cityEnd_; }
     // The first package decoded from a file of the list (nullptr: none).
     const MdpcPackage* FirstPackageOf(const std::string& file) const;
-    // The vehicles of the .vvs (vehicle.h) and the package of each (index
-    // into Packages(), -1: its MDPC was not read).
+    // The vehicles of the .vvs (vehicle.h), then those of the .vvv that the
+    // .vvs has not (the police cars: 9, 89 in Miami.vvv, 57, 90 in Nice, 14,
+    // 91 in Istanbul), and the package of each (index into Packages(), -1:
+    // its MDPC was not read). The .vvv: one CHNK holding the UPVHs and one
+    // MDPC that all of them use.
     const std::vector<VehicleData>& Vehicles() const { return vehicles_; }
     const std::vector<int>& VehiclePackages() const { return vehiclePackages_; }
 
@@ -87,6 +90,8 @@ private:
     size_t cityFirst_ = 0, cityEnd_ = 0;
     std::vector<VehicleData> vehicles_;
     std::vector<int> vehiclePackages_;
+    std::vector<VehicleData> vvvVehicles_;  // the .vvv's, merged after the loop
+    std::vector<int> vvvPackages_;
 };
 
 // OVERLAYS\*.GFX: CHNK { UPST, MDPC }. UPST (as found in LOADING.GFX, not

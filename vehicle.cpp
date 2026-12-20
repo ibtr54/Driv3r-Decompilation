@@ -44,8 +44,11 @@ int WheelSlot(int id)
 }
 
 // One UPVH (0x5126a9..). False when the tables do not fit or the physics
-// block is not where the counts put it.
-bool ReadUpvh(const std::vector<uint8_t>& d, size_t up, size_t size, VehicleData& v)
+// block is not where the counts put it. A part's model: +0x12 = package
+// uid (6 bits) << 10 | model; own: the uid of the vehicle's MDPC (& 0x3f:
+// 0x3f for the .vvs, whose MDPCs are uid 0xff; 0x2d for Miami.vvv's shared
+// one).
+bool ReadUpvh(const std::vector<uint8_t>& d, size_t up, size_t size, VehicleData& v, unsigned own)
 {
     if (size < 0x30 || up + size > d.size() || memcmp(&d[up], "AWHF", 4) != 0 || U32(d, up + 0xc) < 5) return false;
     v.id = int(U32(d, up + 0x14));
@@ -72,10 +75,10 @@ bool ReadUpvh(const std::vector<uint8_t>& d, size_t up, size_t size, VehicleData
         }
         if (type == 8 && U16(d, r + 2) == 0x48 && !rimFound) {  // 0x5139f0: the first match
             rimFound = true;
-            v.rim = (ref >> 8) == 0xfc ? ref & 0xff : -1;
+            v.rim = unsigned(ref >> 10) == own ? ref & 0x3ff : -1;
         }
-        if ((ref >> 8) != 0xfc) continue;  // no model
-        int model = ref & 0xff;
+        if (unsigned(ref >> 10) != own) continue;  // no model (of this package)
+        int model = ref & 0x3ff;
         if (type == 1) {
             v.body.push_back(model);
             v.bodyParts.push_back(int(i));
@@ -230,11 +233,17 @@ bool ReadVehicles(const std::vector<uint8_t>& d, std::vector<VehicleData>& out)
         if (memcmp(&d[e], "MDPC", 4) == 0) continue;
         // A vehicle entry: a CHNK with its UPVH.
         if (off + 16 > d.size() || memcmp(&d[off], "CHNK", 4) != 0) continue;
+        // a .vvv: the UPVHs and the MDPC they share in this CHNK
+        unsigned own = 0x3f;
+        for (uint32_t j = 0; j < U32(d, off + 8); ++j) {
+            size_t f = off + 16 + size_t(j) * 16, m = off + U32(d, f + 4);
+            if (f + 16 <= d.size() && memcmp(&d[f], "MDPC", 4) == 0 && m + 8 <= d.size()) own = U32(d, m + 4) & 0x3f;
+        }
         for (uint32_t j = 0; j < U32(d, off + 8); ++j) {
             size_t f = off + 16 + size_t(j) * 16;
             if (f + 16 > d.size() || memcmp(&d[f], "UPVH", 4) != 0) continue;
             VehicleData v;
-            if (!ReadUpvh(d, off + U32(d, f + 4), U32(d, f + 12), v)) continue;
+            if (!ReadUpvh(d, off + U32(d, f + 4), U32(d, f + 12), v, own)) continue;
             v.mdpc = mdpc;
             out.push_back(v);
         }
