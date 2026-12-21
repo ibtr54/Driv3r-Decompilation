@@ -37,7 +37,7 @@
 struct GunType
 {
     int clip;          // +0x04
-    int maxAmmo;       // +0x0c
+    int maxAmmo;       // +0x0c (the gun's +0xc, 0x4d56e0: also the rounds a minute of the officers' fire, 0x41c17a)
     int carry;         // +0x18: 3 single right, 5 two-hander, 6 rifle, 8 grenade launcher
     int model;         // +0x1c
     float range;       // +0x20, metres
@@ -153,6 +153,9 @@ public:
     int CrouchState() const { return crouch_; }
     bool Swimming() const { return swim_; }
     bool Reloading() const { return reloading_; }
+    // 0x4c1d20's last part: health - amount; at none he dies (section 128:
+    // public for the officers' bullets).
+    void Hurt(float amount);
     std::string lastClip;
 
 private:
@@ -182,7 +185,6 @@ private:
     bool Ground(float& height) const;
     void Commit();
     const char* Carry() const;
-    void Hurt(float amount);
     void BarrelPitch(const char* set, bool crouched, float out[5]) const;
     void DropGun();
 

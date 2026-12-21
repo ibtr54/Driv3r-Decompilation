@@ -123,6 +123,10 @@ public:
 
     float Felony() const { return felony_; }  // +0x18, 0..1 (the HUD's bar)
     bool Seen() const { return seen_; }       // +0x31
+    // Section 128: the gun an officer made now gets (0x438850 on the list at
+    // +0x16e8: 1 from 0x4317a5; 0x434230 swaps it for 4 while he is seen,
+    // +0x2640, and back).
+    int OfficerGun() const { return shotgun_ ? 4 : 1; }
     bool Heard() const { return heard_; }     // +0x32
 
 private:
@@ -136,6 +140,7 @@ private:
     float raiseC_ = 0;              // +0x24: table B
     bool afterB_ = false;           // +0x35
     bool seen_ = false, heard_ = false;
+    bool shotgun_ = false;  // +0x2640
     bool wanted_ = false;           // +0x1350: someone's felony above 0
     int limit_ = 0xc80;             // +0x2a: A17's speed limit x 32
     int wantedTicks_ = 0;           // +0x28: ticks with a felony above 0

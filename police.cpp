@@ -317,6 +317,13 @@ int Police::Tick(const float player[3], bool inVehicle, bool gunInHand, std::vec
     if (group_ != 0) return kSendNone;
     felony_ = std::min(std::max(raiseA_, raiseB_) + raiseC_, 1.0f);
     Look(player, forward, units);
+    // 0x434d37..0x434dae (section 128): seen by somebody (+0x31) -> the
+    // officers' gun list gets 4 for 1 (0x4307f0 / 0x437660), +0x2640 set;
+    // unseen again -> 1 for 4
+    if (seen_ != shotgun_) {
+        shotgun_ = seen_;
+        if (log) log("Police: officers now get gun %d", OfficerGun());
+    }
     wanted_ = felony_ > 0;
     Allocate(units, speed);
     // 0x435db0 (section 126), when its time is up (+0x3a4, set again at

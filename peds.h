@@ -45,6 +45,22 @@ struct PedPlayer
     bool onFoot = false, armed = false, dead = false;
     float pos[3] = {};  // the feet
     float felony = 0;   // the police's (0x8ac320 vtbl+0x54), section 127
+    // Section 128: where the officers aim and how wide he is to a bullet
+    // (on foot the program's body, 0.3 m; in a car the car's half width,
+    // a stand-in for its box); arrested (character +0x184f, vtbl+0x134).
+    float target[3] = {};
+    float body[3] = {}, radius = 0.3f, halfHeight = 0.9f;  // his shape to a bullet
+    bool busted = false;
+};
+
+// An officer's shot (0x41a990 -> character vtbl+0x1f4 = 0x4c13e0): from his
+// eye along his facing with the gun's spread; real: a bullet ([0x8ac49c]
+// vtbl+4), else only the gesture (section 128).
+struct PedShot
+{
+    float from[3], dir[3];
+    int gun = 1, shooter = -1;
+    bool real = false;
 };
 
 struct Pedestrian
@@ -103,6 +119,27 @@ struct Pedestrian
     float face = 0;
     bool facing = false;        // type 0 / 5 turn him this tick (0x41c890 param_2)
 
+    // Section 128: the gun fight (type 6, class 0x6d, 0x41bd40) and the aim
+    // controller (character +0x318, 0x526450). gun: the type 0x438850 gave
+    // him (1, or 4 while the player is seen); drawn at the first look at a
+    // wanted target (0x41a990 0 -> 0x4c1290).
+    int gun = -1, gunType = -1; // +0x24: the type the wait was counted for
+    bool gunOut = false;        // +0x1634
+    bool crouchOnHit = false, dive = false;  // +0x3c, +0x3e
+    float burstLength = 0, pauseLength = 0;  // +0x54, +0x58
+    float burst = 0, pause = 0; // +0x4c, +0x50
+    int shotWait = 0;           // +0x28, ticks
+    int crouchTicks = 0;        // +0x5c
+    bool crouched = false;      // +0x1708 (0x4c2a90 holds him still)
+    float lastHealth = 1;       // +0x60
+    int shout = 0, arrest = 0;  // +0x44, +0x68
+    int aimTicks = 0;           // controller +0xbc
+    bool aimFresh = true;       // controller +0xb8
+    bool aimKept = false;       // controller +0xb4: the player is its target
+    bool aimHas = false;        // +0x364: in the cone this tick
+    int answer = 0;             // type 6's last answer (7: hit; 1: firing near)
+    int busy = 0;               // ticks a whole-body action (dive, crouch) holds him
+
     float velocity[3] = {};     // thrown or falling
     Play body, from, hit;       // from: the clip it fades out of
     float fade = 1;
@@ -133,7 +170,7 @@ public:
     void Add(int character, const float feet[3], float heading, bool dead);
     // 0x439790 / 0x4396c0 (section 127): a police officer on foot, from his
     // car or at a road block.
-    void AddOfficer(const TrafficLeaver& l);
+    void AddOfficer(const TrafficLeaver& l, int gun);
     // The allocator's order back into the car (0x434dd0's tail): to the door.
     void Enter(size_t i, const float door[3], float heading);
     // Officers who reached their door this tick (car serial, character): the
@@ -147,8 +184,19 @@ public:
     void Alarm(const float at[3]);
     // The nearest living one on a bullet's way (dir of length 1); -1: none.
     int OnRay(const float from[3], const float dir[3], float& distance) const;
-    // 0x4c1d20: damage 1 is a full health.
+    // 0x4c1d20: damage 1 is a full health (an officer takes half).
     void Hurt(int i, float damage, const float from[3]);
+    // Section 128. An officer on a bullet's way from shooter (excluded); as
+    // OnRay.
+    int OnRayBut(const float from[3], const float dir[3], float& distance, int shooter) const;
+    // 0x41a8f0 from 0x527ad0: the player hurt somebody of category 1 (an
+    // officer): 0x7e989c[1] up to 3; the police attack (+0x3ec) from then.
+    void PlayerHurtOfficer();
+    int Hostility() const { return hostile_; }
+    // The officers' shots of this tick (section 128): the caller fires them.
+    std::vector<PedShot> shots;
+    // 0x41c320: an officer held the player 320 ticks (section 128).
+    bool busted = false;
 
     // As Drivers::Draw.
     bool Draw(const Pedestrian& p, float f, float world[16], std::vector<float>& skin) const;
@@ -175,6 +223,13 @@ private:
     bool Seek(Pedestrian& p, const float at[3], float stop, float slow, bool face, float out[2]);
     bool ToDoor(Pedestrian& p, float out[2]);
     void Choose(const PedPlayer& player);
+    int Fight(Pedestrian& p, const PedPlayer& player);
+    void Aim(Pedestrian& p, const PedPlayer& player);
+    bool Sight(const float from[3], const float to[3]) const;
+    bool ArrestOrShoot(Pedestrian& p, float d2, const PedPlayer& player);
+    bool LineOfFire(const Pedestrian& p, const PedPlayer& player) const;
+    int DiveAction(Pedestrian& p);
+    void Shoot(Pedestrian& p, bool real);
     void Move(Pedestrian& p, const float wish[2]);
     void Collide(Pedestrian& p, const std::vector<PedVehicle>& cars);
     bool Ground(const Pedestrian& p, float& height) const;
@@ -200,4 +255,5 @@ private:
     bool haveEye_ = false;
     int alarm_ = 0;
     float alarmAt_[3] = {};
+    int hostile_ = 0;  // 0x7e989c[1]
 };

@@ -101,6 +101,8 @@ bool Pedestrians::Init(const RoadNetwork& roads, const CharacterFile& file, cons
     roads_ = &roads, file_ = &file, bank_ = &bank, lookup_ = &lookup, who_ = &who;
     random_.Seed(seed);
     made = removed = tick_ = logged_ = alarm_ = 0;
+    hostile_ = 0, busted = false;  // 0x419a0a clears 0x7e989c
+    shots.clear();
     wait_ = kWait;  // the first one at once, anywhere in the circle
     later_ = haveEye_ = false;
     eyeSpeed_ = 0;
@@ -261,7 +263,7 @@ bool Pedestrians::NearestPath(Pedestrian& p, float& least)
     return true;
 }
 
-void Pedestrians::AddOfficer(const TrafficLeaver& l)
+void Pedestrians::AddOfficer(const TrafficLeaver& l, int gun)
 {
     if (!active_ || l.character < 0 || size_t(l.character) >= file_->characters.size()) return;
     Pedestrian p;
@@ -275,6 +277,14 @@ void Pedestrians::AddOfficer(const TrafficLeaver& l)
     // all around; the mover's numbers are the character's (here the
     // civilians' 2 and 2; 0x4bc910's run speed +0x1790 taken as 5)
     p.alert = p.look = true;
+    // section 128: his gun (0x439090: +0x388 -> vtbl+0x208(0x438850)); type
+    // 6's record (0x41bba0): +0x10 -> +0x3c crouch when hit, +0x18 -> +0x54
+    // burst, +0x1c -> +0x58 pause, +0x20 -> +0x3e dive when hit (+0x14,
+    // +0x24, +0x28, +0x2c: 0 for both). DEFAULT.ACP: 3 {10, 1, 0, 2.0,
+    // 0.5, 0..}, 4 {10, 0, 0, 3.0, 2.0, 1, 0..}.
+    p.gun = gun;
+    p.crouchOnHit = l.officer == 3, p.dive = l.officer == 4;
+    p.burstLength = l.officer == 3 ? 2.0f : 3.0f, p.pauseLength = l.officer == 3 ? 0.5f : 2.0f;
     float height;
     if (Ground(p, height)) p.pos[1] = p.before[1] = height;
     Play(p, kActIdleP, "Idle");
@@ -282,8 +292,8 @@ void Pedestrians::AddOfficer(const TrafficLeaver& l)
     if (l.dead) Die(p, kActDie);
     people.push_back(p);
     if (log)
-        log("People: a police officer (character %d, personality %d%s) stands at (%.1f %.2f %.1f)", l.character, l.officer,
-            l.car >= 0 ? ", from his car" : ", at a road block", p.pos[0], p.pos[1], p.pos[2]);
+        log("People: a police officer (character %d, personality %d%s, gun %d) stands at (%.1f %.2f %.1f)", l.character, l.officer,
+            l.car >= 0 ? ", from his car" : ", at a road block", gun, p.pos[0], p.pos[1], p.pos[2]);
 }
 
 void Pedestrians::Enter(size_t i, const float door[3], float heading)
@@ -599,6 +609,248 @@ void Pedestrians::Choose(const PedPlayer& player)
     }
 }
 
+// ------------------------------------------------------- the gun fight --
+
+// 0x41a8f0 (from 0x527ad0, the shooter the player): the victim's category c
+// not one the player's row of 0x788c20 is hostile to (1, the police: row 0
+// has 0) -> its entry made alert (+0xc = -1) and 0x7e989c[c] + 1, at most
+// 3 (cleared at 0x419a0a).
+void Pedestrians::PlayerHurtOfficer()
+{
+    if (hostile_ < 3) ++hostile_;
+    if (log) log("Police: an officer is hurt by the player: 0x7e989c[1] = %d", hostile_);
+}
+
+bool Pedestrians::Sight(const float from[3], const float to[3]) const
+{
+    float d[3] = { to[0] - from[0], to[1] - from[1], to[2] - from[2] };
+    const float l = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (l < 1e-4f || !collision) return true;
+    for (float& x : d) x /= l;
+    CollisionWorld::Hit h;
+    return !collision->Cast(ground, from, d, l, h) || h.distance >= l;
+}
+
+// The aim controller (character +0x318, vtbl 0x788c04; its update +0xc =
+// 0x526450, fed by 0x4c1b40 with the eye, position + (0, 0.3, 0) at
+// 0x8b38ac, and the facing, vtbl+0x74). Nobody gives an officer a point
+// (+0xc8: type 6's 0x41c2b0 only with +0x42, 0 here), so it looks itself:
+// every 31st tick (+0xbc > 30; a fresh one, +0xb8, waits for it) it keeps
+// its target while 0x527210 still sees it, else 0x526cb0 searches the
+// categories its row of 0x788c20 is hostile to (row 1: the player and 2..11;
+// civilians are 12, 0x41830a) for the living (vtbl+0x80) with the best
+// 0x527430 score: the cosine to the target's point (+0.3, 0x8b4ccc) if at
+// least 0.8 (0x5275b0 for a shooter not the player), x 1 within 10 m, then
+// 1 - (d - 10) / 90, -1000 from 100 m, x 2; above 0 and in sight. Every tick
+// the target counts (+0x364) while its cosine is at least 0.8 (0x5267eb).
+void Pedestrians::Aim(Pedestrian& p, const PedPlayer& player)
+{
+    const float eye[3] = { p.pos[0], p.pos[1] + kCentre + 0.3f, p.pos[2] };
+    const float at[3] = { player.target[0], player.target[1] + 0.3f, player.target[2] };
+    const float f[3] = { std::sin(p.heading), 0, std::cos(p.heading) };
+    const float d[3] = { at[0] - eye[0], at[1] - eye[1], at[2] - eye[2] };
+    const float l = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    const float c = l > 1e-4f ? (f[0] * d[0] + f[2] * d[2]) / l : 1.0f;
+    if (++p.aimTicks > 30) {
+        p.aimTicks = 0;
+        const bool fresh = p.aimFresh;
+        p.aimFresh = false;
+        if (fresh || !p.aimKept || !Sight(eye, at)) {
+            p.aimKept = false;
+            const float near = l <= 10.0f ? 1.0f : (10.0f - l) * (1.0f / 90.0f) + 1.0f;
+            const float score = l < 100.0f ? near * (c >= 0.8f ? c : 0.0f) * 2.0f : -1000.0f;
+            p.aimKept = !player.dead && score > 0 && Sight(eye, at);
+        }
+    } else if (p.aimFresh) {
+        p.aimHas = false;
+        return;
+    }
+    if (p.aimKept && player.dead) p.aimKept = false;
+    p.aimHas = p.aimKept && c >= 0.8f;
+}
+
+// 0x41c320 (police only): a wanted player below 0.25 (0x78e9a8) is not shot
+// at: within 6.1 m (37.21, 0x78f068) he is held, and after 320 ticks (+0x68)
+// the officer arrests him (0x41a960 0xac, eAct_GetArrested; his +0x184f,
+// vtbl+0x138); every 342 ticks (+0x44) a shout (vtbl+0xf4, 0x4a8700: not
+// here).
+bool Pedestrians::ArrestOrShoot(Pedestrian& p, float d2, const PedPlayer& player)
+{
+    const bool shoot = !(player.felony > 1e-5f && player.felony < 0.25f);
+    if (p.shout == 0) {
+        p.shout = 342;
+        if (log) log("Police: an officer shouts at (%.1f %.1f)", p.pos[0], p.pos[2]);
+    }
+    --p.shout;
+    if (shoot) {
+        p.arrest = 0;
+        return true;
+    }
+    if (d2 < 37.21f && !player.busted && !busted && ++p.arrest > 320) {
+        busted = true;
+        if (log) log("Police: an officer arrests the player at (%.1f %.1f), felony %.2f", p.pos[0], p.pos[2], player.felony);
+    }
+    return false;
+}
+
+// 0x41c400: the shot's way ([0x8ac49c] vtbl+8 from the position along the
+// facing, the gun's range) is taken only when it meets one the shooter's row
+// of 0x788c20 is hostile to (0x526c80; 0xc: the player): the world, an
+// officer or a civilian first -> no bullet.
+bool Pedestrians::LineOfFire(const Pedestrian& p, const PedPlayer& player) const
+{
+    const float eye[3] = { p.pos[0], p.pos[1] + kCentre + 0.3f, p.pos[2] };
+    const float f[3] = { std::sin(p.heading), 0, std::cos(p.heading) };
+    const float range = GunInfo(p.gun).range;
+    // the player as a vertical cylinder
+    const float o[2] = { player.body[0] - eye[0], player.body[2] - eye[2] };
+    const float t = o[0] * f[0] + o[1] * f[2];
+    if (t < 0 || t > range) return false;
+    const float x = eye[0] + f[0] * t - player.body[0], z = eye[2] + f[2] * t - player.body[2];
+    if (x * x + z * z > player.radius * player.radius || std::fabs(eye[1] - player.body[1]) > player.halfHeight) return false;
+    float other = 0;
+    if (OnRayBut(eye, f, other, int(&p - people.data())) >= 0 && other < t) return false;
+    CollisionWorld::Hit h;
+    return !collision || !collision->Cast(ground, eye, f, t, h) || h.distance >= t;
+}
+
+// 0x41c500: hit while standing, one time in four (the mission's random,
+// [0x8ac314] +0x6a98) he moves aside: a side by the next draw's sign, 6 m of
+// room asked by 0x41c700 (0.45 m up; within 2 m blocked: the other side, then
+// none); with the room free a dive one time in three (0x41bae0), else the
+// step aside. 0xa8 Dive_Left, 0xa9 ShotAvoid_Left, 0xaa Dive_Right, 0xab
+// ShotAvoid_Right; 0 none.
+int Pedestrians::DiveAction(Pedestrian& p)
+{
+    if ((random_.Next() & 3) != 1) return 0;
+    bool left = int32_t(random_.Next()) < 0;
+    const float f[2] = { std::sin(p.heading), std::cos(p.heading) };
+    const float start[3] = { p.pos[0], p.pos[1] + kCentre + 0.45f, p.pos[2] };
+    auto room = [&](bool l, float& d) {
+        const float dir[3] = { l ? f[1] : -f[1], 0, l ? -f[0] : f[0] };
+        CollisionWorld::Hit h;
+        if (!collision || !collision->Cast(ground, start, dir, 6.0f, h)) return false;
+        d = h.distance;
+        return true;
+    };
+    float d = 0;
+    int kind = 3;
+    if (room(left, d)) {
+        if (d < 2.0f) {
+            left = !left;
+            if (room(left, d)) {
+                if (d < 2.0f) return 0;
+                kind = 1;
+            }
+        } else {
+            kind = 1;
+        }
+    }
+    const uint32_t u = random_.Next();
+    if (kind != 1 && u % 3 == 1) return left ? 0xa8 : 0xaa;
+    return left ? 0xa9 : 0xab;
+}
+
+// 0x41a990 2 / 3 -> vtbl+0x1f4 (0x4c13e0) with real 0 / 1: the Shoot
+// action (0x8b; not drawn here); from the eye along the facing (vtbl+0x74,
+// no aim point: +0x33c clear) plus a spread from the character's random
+// (+0x17ec, 2r - 1 per axis): 0.087 for guns 0, 1, 2, 7, else 0.118
+// (the player's 0.03); real: a bullet, the round counted (0x4d5950; the
+// bullet is sent whatever is left: no reloads here).
+void Pedestrians::Shoot(Pedestrian& p, bool real)
+{
+    const float s = (p.gun == 0 || p.gun == 1 || p.gun == 2 || p.gun == 7) ? 0.0870000f : 0.118f;
+    PedShot shot;
+    shot.from[0] = p.pos[0], shot.from[1] = p.pos[1] + kCentre + 0.3f, shot.from[2] = p.pos[2];
+    float d[3] = { std::sin(p.heading), 0, std::cos(p.heading) };
+    for (float& x : d) x += s * (random_.Float() * 2.0f - 1.0f);
+    const float l = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    for (int k = 0; k < 3; ++k) shot.dir[k] = d[k] / l;
+    shot.gun = p.gun, shot.shooter = int(&p - people.data()), shot.real = real;
+    shots.push_back(shot);
+}
+
+// Type 6 (0x41bd40) for an officer (category 1; +0x40, +0x41, +0x42 clear):
+//   - no burst and no pause: a burst (+0x4c = +0x54);
+//   - the aim (vtbl+0x98 / vtbl+0xec: the controller above);
+//   - crouched after a hit (+0x3c): up again after 267 ticks (+0x5c);
+//   - hit since the last tick (vtbl+0xb4 below +0x60) while standing (its
+//     speed, +0x178c, at most 1e-5): crouch (+0x3c) or move aside (+0x3e),
+//     answer 7;
+//   - no target in the cone, or a player not wanted: 0;
+//   - armed, alert, gun not out: drawn (0x41a990 0);
+//   - the gun changed: the wait cleared; cl = 0x41c320;
+//   - the wait over (+0x28), in a burst, armed: cl and 0x41c400 -> a
+//     bullet, else the gesture; the wait 60 / the gun's +0xc x 120 ticks
+//     (the table's +0xc: 200 a minute for 1, 60 for 4);
+//   - within 20 m (400) in a burst: answer 1;
+//   - pausing (+0x50 above 0.01): the pause runs, answer 0; else the wait
+//     and the burst run, a burst over starts the pause (+0x58).
+int Pedestrians::Fight(Pedestrian& p, const PedPlayer& player)
+{
+    const bool armed = p.gun >= 0;
+    const float x = std::fabs(p.speed);
+    if (p.pause == 0 && p.burst == 0) p.burst = p.burstLength;
+    Aim(p, player);
+    if (p.crouchOnHit && p.crouchTicks > 0) {
+        if (p.crouchTicks > 0x10b && p.crouched) {
+            p.crouched = false, p.crouchTicks = 0;
+            if (Play(p, 0x25, "StandUp")) p.busy = int(p.body.clip.clip->duration * 120.0f);
+        } else {
+            ++p.crouchTicks;
+        }
+    }
+    if (p.health < p.lastHealth) {
+        p.lastHealth = p.health;
+        if (x <= 1e-5f) {
+            if (p.crouchOnHit && p.crouchTicks == 0) {
+                p.crouched = true, p.crouchTicks = 1;
+                Play(p, 0x24, "Crouch");
+                if (log) log("Police: an officer is hit and crouches at (%.1f %.1f)", p.pos[0], p.pos[2]);
+                return 7;
+            }
+            if (!p.crouched && p.dive) {
+                if (const int a = DiveAction(p)) {
+                    static const char* const kNames[4] = { "Dive_Left", "ShotAvoid_Left", "Dive_Right", "ShotAvoid_Right" };
+                    if (Play(p, a, kNames[a - 0xa8])) p.busy = int(p.body.clip.clip->duration * 120.0f);
+                    if (log)
+                        log("Police: an officer is hit: %s (clip %s) at (%.1f %.1f)", kNames[a - 0xa8],
+                            p.busy && p.body.clip.clip ? p.body.clip.clip->name.c_str() : "-", p.pos[0], p.pos[2]);
+                    return 7;
+                }
+            }
+        }
+    }
+    if (!p.aimHas) return 0;
+    if (player.felony <= 1e-5f) return 0;  // the target is the player (category 0)
+    if (armed && !p.gunOut) {
+        p.gunOut = true;
+        if (log) log("Police: an officer draws gun %d at (%.1f %.1f)", p.gun, p.pos[0], p.pos[2]);
+    }
+    bool near = false;
+    if (p.gunOut) {
+        if (p.gun != p.gunType) p.gunType = p.gun, p.shotWait = 0;
+        const float d[3] = { player.target[0] - p.pos[0], player.target[1] - (p.pos[1] + kCentre), player.target[2] - p.pos[2] };
+        const float d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        bool cl = ArrestOrShoot(p, d2, player);
+        if (p.shotWait <= 0 && p.burst > 0 && armed) {
+            if (cl) cl = LineOfFire(p, player);
+            Shoot(p, cl);
+            p.shotWait = int(60.0f / float(GunInfo(p.gun).maxAmmo) * 120.0f);
+        }
+        near = p.burst > 0 && d2 < 400.0f;
+    }
+    if (p.pause > 0.01f) {
+        p.pause -= kTick;
+        if (p.pause <= 0.01f) p.pause = 0;
+        return 0;
+    }
+    p.shotWait = p.shotWait > 0 ? p.shotWait - 1 : 0;
+    p.burst -= kTick;
+    if (p.burst <= 0) p.pause = p.pauseLength, p.burst = 0;
+    return near ? 1 : 0;
+}
+
 // Type 0 (class 0x68, 0x41c890; set up 0x41c7d0 with the record's p1 = stop
 // (+0x28), p2 = slow (+0x24), p3 = face (+0x31)): further than stop, towards
 // the point at min(d / slow, 1) x the top speed (vtbl+0x100, +0x1798); with
@@ -677,13 +929,19 @@ void Pedestrians::OfficerWish(Pedestrian& p, const std::vector<PedVehicle>& cars
     if (p.hasTarget || p.entering) p.askSpeed = 5.0f;  // 0x41c830 -> vtbl+0x114 (stand-in for +0x1790)
     if (p.officer == 3) {
         if (ToDoor(p, out)) return;
-        bool any = wallsAnswer();
+        // group 1: {6, 2, 9} (section 128: type 6 answers too)
+        p.answer = Fight(p, player);
+        bool any = p.answer != 0;
+        any = wallsAnswer() || any;
         any = Dodge(p, cars, out) || any;
         if (any) return;
         if (p.hasTarget) Seek(p, player.pos, 1024.0f, 1.0f, false, out);
         return;
     }
-    if (wallsAnswer()) return;
+    // group 0: {6, 2} (section 128: type 6 answers too)
+    p.answer = Fight(p, player);
+    const bool fight = p.answer != 0;
+    if (wallsAnswer() || fight) return;
     if (p.hasTarget) {
         if (Seek(p, player.pos, 6.0f, 10.0f, true, out)) return;
         p.ref = -1;  // type 4 with its flag: the path dropped
@@ -872,7 +1130,15 @@ void Pedestrians::Step(const float eye[3], const std::vector<PedVehicle>& cars, 
         auto done = [&p] { return !p.body.clip.clip || p.body.t >= p.body.clip.clip->duration; };
         switch (p.state) {
         case Pedestrian::State::Walk:
-            Move(p, &wishes[2 * i]);
+            if (p.busy > 0 || p.crouched) {
+                // a whole-body action or the crouch (0x4c2a90 clears the
+                // asked velocity): no steps (the clips' root motion is not
+                // applied here)
+                if (p.busy > 0) --p.busy;
+                p.speed = p.accel[0] = p.accel[1] = 0;
+            } else {
+                Move(p, &wishes[2 * i]);
+            }
             if (p.facing) p.heading = p.face, p.facing = false;
             break;
         case Pedestrian::State::Thrown:
@@ -945,10 +1211,15 @@ void Pedestrians::Alarm(const float at[3])
 // 0x529730, the same body as a driver's.
 int Pedestrians::OnRay(const float from[3], const float dir[3], float& distance) const
 {
+    return OnRayBut(from, dir, distance, -1);
+}
+
+int Pedestrians::OnRayBut(const float from[3], const float dir[3], float& distance, int shooter) const
+{
     int who = -1;
     for (size_t i = 0; i < people.size(); ++i) {
         const Pedestrian& p = people[i];
-        if (p.state == Pedestrian::State::Dead) continue;
+        if (p.state == Pedestrian::State::Dead || int(i) == shooter) continue;
         const float at[3] = { p.pos[0], p.pos[1] + kCentre, p.pos[2] };
         const float t = (at[0] - from[0]) * dir[0] + (at[1] - from[1]) * dir[1] + (at[2] - from[2]) * dir[2];
         if (t < 0 || (who >= 0 && t >= distance)) continue;
@@ -968,6 +1239,7 @@ void Pedestrians::Hurt(int i, float damage, const float from[3])
     if (i < 0 || size_t(i) >= people.size() || damage == 0) return;
     Pedestrian& p = people[size_t(i)];
     if (p.state == Pedestrian::State::Dead) return;
+    if (p.officer) damage *= 0.5f;  // category 1 (0x78e864); 2..11 x 0.6, the civilians (12) x 1
     p.health -= damage;
     if (p.health > 1e-5f) {
         const AnimLookup::Entry* e = lookup_->Find("male", "Default", "Default", "Default", "Shot");

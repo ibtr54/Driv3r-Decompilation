@@ -3417,6 +3417,7 @@ public:
             trafficTicks_ = 0;
             police_.log = &::Log;
             police_.Reset(rideCops || mission < 0x4d || mission > 0x54);
+            busted_ = false, gestures_ = 0;
             // The crimes' sources (police.h, BOOT_TO_MENU.md section 120)
             police_.roadAt = [this](const float p[3]) {
                 const RoadNetwork& roads = traffic_.Roads();
@@ -4241,7 +4242,7 @@ private:
     void StepPeople(const float* eye)
     {
         for (const TrafficLeaver& l : traffic_.left) {
-            if (l.officer) peds_.AddOfficer(l);
+            if (l.officer) peds_.AddOfficer(l, police_.OfficerGun());
             else peds_.Add(l.character, l.pos, l.heading, l.dead);
         }
         traffic_.left.clear();
@@ -4261,8 +4262,26 @@ private:
         who.dead = foot_.dead;
         for (int k = 0; k < 3; ++k) who.pos[k] = footOn_ ? foot_.pos[k] : startEye_[k];
         who.felony = police_.Felony();
+        // section 128: the officers' target: the character's place (feet +
+        // 1.0625, peds.cpp kCentre) on foot, the car's in it; to a bullet
+        // the body, or the car (its half width: a stand-in for its box)
+        if (who.onFoot || !carOn_) {
+            for (int k = 0; k < 3; ++k) who.target[k] = who.body[k] = who.pos[k];
+            who.target[1] += 1.0625f, who.body[1] += 0.9f;
+            who.radius = 0.3f, who.halfHeight = 0.9f;
+        } else {
+            for (int k = 0; k < 3; ++k) who.target[k] = who.body[k] = carBody_.pos[k];
+            who.radius = 1.0f, who.halfHeight = 0.8f;
+        }
+        who.busted = busted_;
         float push[2];
         peds_.Step(eye, cars, who, push);
+        for (const PedShot& s : peds_.shots) OfficerShot(s);
+        peds_.shots.clear();
+        if (peds_.busted && !busted_) {
+            busted_ = true;  // the arrest's course (the player's GetArrested, the mission) is not here
+            Log("Police: the player is arrested (felony %.2f)", police_.Felony());
+        }
         // officers at their door sit in again (section 127)
         for (const auto& e : peds_.entered)
             if (!traffic_.CrewIn(e.first, e.second)) Log("Police: an officer finds his car (%d) gone", e.first);
@@ -4626,7 +4645,9 @@ private:
                 police_.ShotHit();
                 if (!bulletDriver_) police_.ShotFired();
             } else if (who >= 0) {
+                const bool officer = peds_.people[size_t(who)].officer != 0;
                 peds_.Hurt(who, GunDamage(shot.gun, at), shot.from);
+                if (officer) peds_.PlayerHurtOfficer();  // 0x41a8f0 (section 128)
                 ++person;
                 police_.Attack(false, peds_.people[size_t(who)].health <= 0);
                 police_.ShotHit();
@@ -4644,6 +4665,67 @@ private:
             ++shotLog_;
             Log("Shot: gun %d (%d left, %d spare): %d on the car, %d on people, %d on the world (%.1f m)", shot.gun,
                 foot_.guns[shot.gun].loaded, foot_.guns[shot.gun].ammo, car, person, world, nearest);
+        }
+    }
+
+    // Section 128: an officer's shot (0x4c13e0 -> [0x8ac49c] vtbl+4, the
+    // bullets of 0x5277a0 / 0x527ad0 as Fire above, the shotgun's five
+    // pellets). The player hit takes a tenth (0x4c1d20: category 0 x 0.1,
+    // +0x1838 = 1); no crimes (the shooter is not the player). A gesture
+    // (real clear) is only counted.
+    void OfficerShot(const PedShot& shot)
+    {
+        if (!shot.real) {
+            ++gestures_;
+            return;
+        }
+        const GunType& gun = GunInfo(shot.gun);
+        int world = 0, car = 0, person = 0, player = 0;
+        for (int p = 0; p < gun.pellets; ++p) {
+            float d[3], n = 0;
+            for (int k = 0; k < 3; ++k) {
+                d[k] = shot.dir[k] + (gun.pellets > 1 ? 0.045f * Random() : 0.0f);
+                n += d[k] * d[k];
+            }
+            for (float& x : d) x /= std::sqrt(n);
+            CollisionWorld::Hit hit;
+            const bool any = collision_.Cast(&loader_.City().ground, shot.from, d, gun.range + 1.0f, hit);
+            float reach = any ? hit.distance : gun.range + 1.0f, at = 0;
+            int who = peds_.OnRayBut(shot.from, d, at, shot.shooter);
+            if (at >= reach || at >= gun.range) who = -1;
+            if (who >= 0) reach = at;
+            // the player on foot: his body as a vertical cylinder of 0.3 m
+            float mine = -1;
+            if (OnFootNow() && !foot_.dead) {
+                const float o[3] = { foot_.pos[0] - shot.from[0], foot_.pos[1] + 0.9f - shot.from[1], foot_.pos[2] - shot.from[2] };
+                const float h = d[0] * d[0] + d[2] * d[2];
+                const float t = h > 1e-8f ? (o[0] * d[0] + o[2] * d[2]) / h : -1.0f;
+                const float x = shot.from[0] + d[0] * t - foot_.pos[0], z = shot.from[2] + d[2] * t - foot_.pos[2];
+                const float y = shot.from[1] + d[1] * t - (foot_.pos[1] + 0.9f);
+                if (t > 0 && t < reach && t < gun.range && x * x + z * z < 0.09f && std::fabs(y) < 0.9f) mine = t, reach = t;
+
+            }
+            bulletDriver_ = 0;
+            if (BulletCar(shot.from, d, reach, gun.range)) {
+                ++car;
+            } else if (mine >= 0) {
+                foot_.Hurt(GunDamage(shot.gun, mine) * 0.1f);
+                ++player;
+            } else if (who >= 0) {
+                peds_.Hurt(who, GunDamage(shot.gun, at), shot.from);
+                ++person;
+            } else if (any) {
+                ++world;
+                float mark[3];
+                for (int k = 0; k < 3; ++k) mark[k] = shot.from[k] + d[k] * hit.distance;
+                WorldMark(mark, hit.normal);
+            }
+        }
+        if (officerShotLog_ < 200) {
+            ++officerShotLog_;
+            Log("Police: an officer fires gun %d (%d gestures before): %d on the player (health %.2f), %d on cars, %d on people, %d on the world",
+                shot.gun, gestures_, player, foot_.health, car, person, world);
+            gestures_ = 0;
         }
     }
 
@@ -4853,6 +4935,8 @@ private:
     CarSounds carSounds_;          // door sounds (carsound.h)
     Police police_;                // felony and patrol cars (police.h)
     DisableClock playerDisable_;   // the player's car out of action (traffic.h, section 127)
+    bool busted_ = false;          // section 128: an officer arrested him (character +0x184f)
+    int gestures_ = 0, officerShotLog_ = 0;
     Hud hud_;                      // the bars at the top left (hud.h)
     int bulletDriver_ = 0;         // BulletCar: 1 a driver was hit, 2 a police car's
     float roofGround_ = 0;         // crawling out of a car on its roof: the ground's height
