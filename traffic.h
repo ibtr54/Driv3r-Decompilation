@@ -120,6 +120,7 @@ struct TrafficCar
     float patience = 0;     // seconds of standing before it
     bool abandoned = false; // no longer one of the driving cars
     bool police = false;    // a patrol car sent by the police (police.h)
+    bool roadBlock = false; // one of a road block: parked, no officers (section 126)
     // The pursuit (section 118): the driver's mode (slot +8 vtbl+0xc, +0x534:
     // 5 patrol, 3 chase, 4 released), the light bar (slot +0xac) and its
     // phase (+0x17e4, 0x4fca10). Which cars chase is the police allocator's
@@ -237,8 +238,16 @@ public:
     void Kill(TrafficCar& c, const char* how);
     // 0x435db0's patrol: a police car on a lane about 180 m away (+0x408),
     // coming towards the player; policeId: the city's police model.
-    TrafficCar* SendPolice(const float eye[3], const float front[3], const TrafficPlayer& player);
-    int PoliceCars() const;
+    // 0x435db0 (section 126), from the view eye (x, z used): ahead, the unit
+    // way to 100 m ahead of the felon; vel, the view's velocity; drift, its
+    // smoothed one (Police::ViewDrift). A car for the chase joins it at once,
+    // else a patrol car. RoadBlock: false when none is laid out.
+    TrafficCar* SendPolice(const float eye[3], const float ahead[2], const float vel[2], const float drift[2],
+                           const TrafficPlayer& player, bool chaser);
+    bool RoadBlock(const float eye[3], const float ahead[2], const TrafficPlayer& player);
+    void JoinChase(TrafficCar* c);
+    int PoliceCars() const;     // the police's moving cars (not a road block's)
+    int PoliceRecords() const;  // all of them (0x4395a0: at most 5)
     // The pursuit, every tick: the police allocator's orders (0x434dd0,
     // Police::Tick's units; order[i] for cars[i]: 1 into the chase, -1 out
     // of it, 0 nothing; section 125). Returns how many cars joined this tick.
@@ -268,6 +277,9 @@ private:
     void Crossings(const float eye[3], std::vector<Candidate>& out) const; // 0x40ed00: where roads cross it
     const Candidate* Choose(const std::vector<Candidate>& list, bool parking, bool first);
     bool Clear(const float pos[3], const float dir[3], float speed, float radius, float seconds, const TrafficPlayer& player);
+    // 0x5a22b0 (section 126): a flat disc of the radius 0.5 m above pos
+    // against the cars' boxes, the player's car and the player on foot
+    bool Space(const float pos[3], float radius, const TrafficPlayer& player) const;
     TrafficCar* Spawn(int model, const float pos[3], const float dir[3], float speed);
     void Remove(size_t k);
     RoadPoint RouteAt(const TrafficCar& c, float s) const;

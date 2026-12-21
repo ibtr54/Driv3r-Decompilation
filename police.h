@@ -61,13 +61,20 @@ public:
     // (0x4313e0: +0x2641).
     void Reset(bool cops);
     // One world tick (120 Hz). gunInHand: on foot with a gun drawn (vtbl
-    // +0x8c); inVehicle: the player sits in a car. Returns true when a patrol
-    // car is to be sent this tick (0x435db0); policeCars: those in the world.
-    // speed: the car's speed (m/s), forward: its forward axis (in a car).
+    // +0x8c); inVehicle: the player sits in a car. Returns what 0x435db0
+    // sends this tick (section 126): kSendNone, kSendPatrol, kSendChaser (a
+    // car for his chase) or kSendRoadBlock (a road block ahead of him, else
+    // a car for his chase); policeCars: the police patrol cars in the world.
+    // speed: the car's speed (m/s), forward: its forward axis (in a car);
+    // viewVel: the view's velocity (x, z; [0x8ac460] +0xf38, here the
+    // player's), smoothed every round (+0x2628, 0x433fd0).
     // The units' scores and orders are written in group 0's rounds (every
     // 26 ticks: 0x434230 and 0x434dd0).
-    bool Tick(const float player[3], bool inVehicle, bool gunInHand, std::vector<PoliceUnit>& units,
-              int policeCars, float speed = 0, const float* forward = nullptr);
+    enum { kSendNone = 0, kSendPatrol = 1, kSendChaser = 2, kSendRoadBlock = 3 };
+    int Tick(const float player[3], bool inVehicle, bool gunInHand, std::vector<PoliceUnit>& units,
+             int policeCars, float speed = 0, const float* forward = nullptr, const float* viewVel = nullptr);
+    // +0x2628: the view's velocity, smoothed (x, z)
+    const float* ViewDrift() const { return drift_; }
 
     // The events (main vtbl 0x7804a8). Each counts only while the player is
     // seen or heard (+0x31 / +0x32), as the handlers test.
@@ -127,6 +134,8 @@ private:
     int every13_ = 12;              // +0x1354
     int group_ = 1;                 // +0x1358: whose round it is (0 first)
     int dispatch_ = 2880;           // group 0 +0x3a4
+    float drift_[2] = {};           // +0x2628 / +0x262c
+    uint32_t seed_ = 0x1e22b;       // stand-in for the generator +0x25e0 (seeded 0x1e22b, 0x4384a9)
     int tick_ = 0;
     int crimeLog_ = 0;
     float logged_ = -1;

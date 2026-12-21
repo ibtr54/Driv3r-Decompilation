@@ -55,7 +55,10 @@ const float kHear2[2] = { 900.0f, 2500.0f };
 const float kNear2 = 625.0f;
 
 const int kDispatchEvery = 2880;  // 0x430860: 1440 (0x78e9d4) / density 0.5 (0x4384e0)
-const int kPoliceCars = 2;        // +0x2642 (4 in levels 0x38..0x3a)
+// The patrol's limit: at most 2 units (officers), so two cars of two; the
+// program's units are cars. (+0x2642 = 2, 4 in levels 0x38..0x3a, is the cap
+// of chased targets, section 126.)
+const int kPoliceCars = 2;
 
 }  // namespace
 
@@ -204,8 +207,8 @@ void Police::Allocate(std::vector<PoliceUnit>& units, float speed)
     }
 }
 
-bool Police::Tick(const float player[3], bool inVehicle, bool gunInHand, std::vector<PoliceUnit>& units,
-                  int policeCars, float speed, const float* forward)
+int Police::Tick(const float player[3], bool inVehicle, bool gunInHand, std::vector<PoliceUnit>& units,
+                 int policeCars, float speed, const float* forward, const float* viewVel)
 {
     ++tick_;
     // 0x431bb0, each entry first: A17's limit counts down to 0x140 (10 m/s)
@@ -260,30 +263,53 @@ bool Police::Tick(const float player[3], bool inVehicle, bool gunInHand, std::ve
     }
     Crimes(a_, 18, false);
     Crimes(b_, 12, true);
-    bool send = false;
+    int send = kSendNone;
     if (dispatch_ > 0) --dispatch_;
     if (every13_ != 0) {
         --every13_;
-        return false;
+        return kSendNone;
     }
     every13_ = 12;
+    // 0x433fd0, every round: the view's velocity smoothed, a tenth of the
+    // way at a time while either is faster than 1 m/s
+    if (viewVel) {
+        const float w2 = drift_[0] * drift_[0] + drift_[1] * drift_[1];
+        const float v2 = viewVel[0] * viewVel[0] + viewVel[1] * viewVel[1];
+        if (w2 > 1.0f || v2 > 1.0f) {
+            drift_[0] += (viewVel[0] - drift_[0]) * 0.1f;  // 0x78e9ac
+            drift_[1] += (viewVel[1] - drift_[1]) * 0.1f;
+        }
+    }
     // +0x1358 alternates: group 0 has every second round
     group_ ^= 1;
-    if (group_ != 0) return false;
+    if (group_ != 0) return kSendNone;
     felony_ = std::min(std::max(raiseA_, raiseB_) + raiseC_, 1.0f);
     Look(player, forward, units);
     wanted_ = felony_ > 0;
     Allocate(units, speed);
-    // 0x435db0: a patrol car, while there are at most 2 units and fewer
-    // than kPoliceCars police cars (the pursuit's own dispatch, when a felon
-    // is known, is not here)
+    // 0x435db0 (section 126), when its time is up (+0x3a4, set again at
+    // once): a felon whose chase still wants officers (+0x2170 and +0x217a,
+    // after the allocator) gets a car for it, or, in a car (+0x2178 clear,
+    // inferred) faster than 20 m/s (0x78ec50) and with a draw (0x409060,
+    // 0..1) under his felony (+0x2174), a road block first; with none, a
+    // patrol car while there are at most 2 units (the program's: fewer
+    // than kPoliceCars, its units being cars). The cap of chased targets
+    // (+0x2642 less chase vtbl+0x44 = +0x281) is never met by one.
     if (cops_ && dispatch_ == 0) {
         dispatch_ = kDispatchEvery;
-        send = units.size() <= 2 && policeCars < kPoliceCars;
+        if (open_ && want_ != 0) {
+            seed_ = seed_ * 1664525u + 1013904223u;
+            const float draw = float(seed_ >> 8) * (1.0f / 16777216.0f);
+            send = inVehicle && speed > 20.0f && draw < felony_ ? kSendRoadBlock : kSendChaser;
+        } else if (units.size() <= 2 && policeCars < kPoliceCars) {
+            send = kSendPatrol;
+        }
     }
     if (log && (felony_ != logged_ || send)) {
+        static const char* const kSends[4] = { "", ": a patrol car is sent", ": a car is sent for the chase",
+                                               ": a road block is tried" };
         log("Police: felony %.2f (A %.2f, after B %.2f, B %.2f), %s%s, %zu units%s", felony_, raiseA_, raiseB_, raiseC_,
-            seen_ ? "seen" : "not seen", heard_ ? ", heard" : "", units.size(), send ? ": a patrol car is sent" : "");
+            seen_ ? "seen" : "not seen", heard_ ? ", heard" : "", units.size(), kSends[send]);
         logged_ = felony_;
     }
     return send;

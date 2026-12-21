@@ -4051,7 +4051,7 @@ private:
         std::vector<size_t> unitCar;  // each unit's place in the traffic list
         for (size_t i = 0; i < traffic_.cars.size(); ++i) {
             const auto& c = traffic_.cars[i];
-            if (!c->police) continue;
+            if (!c->police || c->roadBlock) continue;  // a road block's car has no officers in it
             unitCar.push_back(i);
             PoliceUnit u;
             for (int k = 0; k < 3; ++k) u.pos[k] = c->world.body.pos[k], u.front[k] = c->world.body.matrix[2][k];
@@ -4072,8 +4072,20 @@ private:
             front[0] = std::sin(foot_.heading), front[1] = 0, front[2] = std::cos(foot_.heading);
         }
         const float speed = inCar ? std::sqrt(Dot3(carBody_.vel, carBody_.vel)) : 0.0f;
-        if (police_.Tick(at, inCar, p.armed, units, traffic_.PoliceCars(), speed, front))
-            traffic_.SendPolice(at, front, p);
+        // the view (the player here): its velocity, and the way to 100 m
+        // ahead of him from it (0x435db0 0x436142: his place less the view's
+        // plus his forward axis x 100), so his heading
+        const float vel[2] = { inCar ? carBody_.vel[0] : p.footVel[0], inCar ? carBody_.vel[2] : p.footVel[2] };
+        float ahead[2] = { front[0], front[2] };
+        const float al = std::sqrt(ahead[0] * ahead[0] + ahead[1] * ahead[1]);
+        if (al > 0) ahead[0] /= al, ahead[1] /= al;
+        const int send = police_.Tick(at, inCar, p.armed, units, traffic_.PoliceCars(), speed, front, vel);
+        if (send == Police::kSendPatrol) {
+            traffic_.SendPolice(at, ahead, vel, police_.ViewDrift(), p, false);
+        } else if (send == Police::kSendChaser || send == Police::kSendRoadBlock) {
+            if (send != Police::kSendRoadBlock || !traffic_.RoadBlock(at, ahead, p))
+                traffic_.SendPolice(at, ahead, vel, police_.ViewDrift(), p, true);
+        }
         // the target's heading and speed for the goal's sectors (0x42a2f0)
         const float targetHeading = std::atan2(front[0], front[2]);
         const float targetSpeed = inCar ? carBody_.vel[0] * carBody_.matrix[2][0] + carBody_.vel[2] * carBody_.matrix[2][2] : 0.0f;

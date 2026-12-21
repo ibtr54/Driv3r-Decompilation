@@ -441,6 +441,33 @@ bool Traffic::Clear(const float pos[3], const float dir[3], float speed, float r
     return !player.onFoot || free(player.foot, player.footVel, 1.0f);
 }
 
+bool Traffic::Space(const float pos[3], float radius, const TrafficPlayer& player) const
+{
+    const float y = pos[1] + 0.5f;
+    // a box (centre, the axes' rows, half sizes) against the disc
+    auto touches = [&](const float centre[3], const float side[3], const float front[3], const float half[3]) {
+        if (std::fabs(y - centre[1]) > half[1] + 0.025f) return false;  // 0.05 m thick
+        const float d[2] = { pos[0] - centre[0], pos[2] - centre[2] };
+        const float sl = std::sqrt(side[0] * side[0] + side[2] * side[2]), fl = std::sqrt(front[0] * front[0] + front[2] * front[2]);
+        const float a = sl > 0 ? (d[0] * side[0] + d[1] * side[2]) / sl : 0, b = fl > 0 ? (d[0] * front[0] + d[1] * front[2]) / fl : 0;
+        const float ea = std::max(std::fabs(a) - half[0], 0.0f), eb = std::max(std::fabs(b) - half[2], 0.0f);
+        return ea * ea + eb * eb < radius * radius;
+    };
+    for (const auto& c : cars) {
+        const auto& m = c->world.body.matrix;
+        if (touches(c->world.body.pos, m[0], m[2], c->model->half)) return false;
+    }
+    if (player.car && player.car->vehicle && !player.car->shapes.empty()) {
+        const auto& m = player.car->body.matrix;
+        if (touches(player.car->body.pos, m[0], m[2], player.car->shapes[0].size)) return false;
+    }
+    if (player.onFoot) {
+        const float x = player.foot[0] - pos[0], z = player.foot[2] - pos[2];
+        if (std::fabs(player.foot[1] + 0.9f - y) < 0.95f && x * x + z * z < (radius + 0.4f) * (radius + 0.4f)) return false;
+    }
+    return true;
+}
+
 TrafficCar* Traffic::Spawn(int index, const float pos[3], const float dir[3], float speed)
 {
     const TrafficModel& m = *models_[size_t(index)];
@@ -568,14 +595,34 @@ bool Traffic::PlaceMoving(const float eye[3], const TrafficPlayer& player, bool 
 
 int Traffic::PoliceCars() const
 {
+    return int(std::count_if(cars.begin(), cars.end(), [](const auto& x) { return x->police && !x->roadBlock; }));
+}
+
+int Traffic::PoliceRecords() const
+{
     return int(std::count_if(cars.begin(), cars.end(), [](const auto& x) { return x->police; }));
 }
 
-// 0x435db0 (no felon known): road entries where the circle of 180 m about
-// the player crosses them (0x443cc0, radius +0x408); a lane that comes
-// towards him. Stand-in for the game's choice among them (its scores of
-// direction and heading, 0x435db0 0x4361d0..): the one most ahead of him.
-TrafficCar* Traffic::SendPolice(const float eye[3], const float front[3], const TrafficPlayer& player)
+// 0x435db0's road choice (section 126). The roads crossing the circle of
+// 400 m about the view (block +0x3f0 / +0x3f4, 0x4384e0; 0x443cc0 ->
+// 0x443790: the road, t, u = the unit way from the centre). Each one whose u
+// . w (the smoothed view velocity, +0x2628) is above 0.0005 |w|^2 - 1
+// (0x78edc8) weighs 1 + u . a (a: the unit way to 100 m ahead of the
+// felon, 0x4195f0 with 100, from the view) for a car that comes towards
+// him, while the view is slower than 10 m/s (|v|^2 < 100, 0x78e8d8) or u . v
+// > 0.5; with no felon (a patrol) as much again for one that drives away
+// ahead of him, faster than 20 m/s (400, 0x78eb30) with u . v > 0.7071
+// (0x78ece8). Up to 5 draws (the weights counted, at most 5): a crossing by
+// weight; the way: towards him, the road's first forward lane when the road
+// at t runs towards the centre (0x4081c0 . u <= 0), else its first back
+// lane (away from him the other way round); a free place (0x52a790: the
+// program's Clear) makes the car there (0x4399d0, the officers 0x439790);
+// a car for the chase joins it at once (chase vtbl+0x60) with the light
+// bar on, a patrol car goes into the traffic (driver mode 5, 0x4127a0).
+// A crossing that was not free loses that weight. At most 5 police cars
+// (0x4395a0: +0x164).
+TrafficCar* Traffic::SendPolice(const float eye[3], const float ahead[2], const float vel[2], const float drift[2],
+                                const TrafficPlayer& player, bool chaser)
 {
     int model = -1;
     for (size_t m = 0; m < models_.size(); ++m)
@@ -584,59 +631,184 @@ TrafficCar* Traffic::SendPolice(const float eye[3], const float front[3], const 
         if (log) log("Traffic: a police car is due, but the police model is not known");
         return nullptr;
     }
+    if (PoliceRecords() >= 5) return nullptr;
+    std::vector<Candidate> list;
+    const float keep = density_.in;
+    density_.in = 400.0f;
+    Crossings(eye, list);
+    density_.in = keep;
+    const float v2 = vel[0] * vel[0] + vel[1] * vel[1];
+    const float limit = 0.0005f * (drift[0] * drift[0] + drift[1] * drift[1]) - 1.0f;
+    std::vector<float> front(list.size(), 0.0f), back(list.size(), 0.0f);
+    float sumFront = 0, sumBack = 0;
+    int draws = 0;
+    for (size_t i = 0; i < list.size(); ++i) {
+        const float* u = list[i].dir;
+        const float a = u[0] * vel[0] + u[1] * vel[1], b = u[0] * ahead[0] + u[1] * ahead[1];
+        if (u[0] * drift[0] + u[1] * drift[1] > limit) {
+            if (v2 < 100.0f || a > 0.5f) front[i] = b + 1.0f;
+            if (!chaser && v2 > 400.0f && a > 0.70710677f) {
+                back[i] = b + 1.0f;
+                if (back[i] != 0.0f) ++draws;
+            }
+            if (front[i] != 0.0f) ++draws;
+        }
+        sumFront += front[i], sumBack += back[i];
+    }
+    draws = std::min(draws, 5);
+    const TrafficModel& m = *models_[size_t(model)];
+    while (draws-- > 0) {
+        float r = random_.Float() * (sumFront + sumBack);
+        size_t pick = list.size();
+        bool toward = true;
+        for (size_t i = 0; i < list.size(); ++i) {
+            r -= front[i];
+            if (r < 0) { pick = i, toward = true; break; }
+            r -= back[i];
+            if (r < 0) { pick = i, toward = false; break; }
+        }
+        if (pick == list.size()) break;
+        const Candidate& c = list[pick];
+        const RoadNetwork::Entry& e = roads_.entries[size_t(c.road)];
+        const RoadPoint centre = roads_.RoadCentre(c.road, c.t);
+        const float s = centre.dir[0] * c.dir[0] + centre.dir[2] * c.dir[1];
+        const bool reversed = toward ? s > 0 : s <= 0;
+        const std::vector<int>& lanes = reversed ? e.back : e.forward;
+        if (!lanes.empty() && !reserved_[size_t(lanes[0])]) {
+            const int ref = lanes[0];
+            const RoadPoint p = roads_.RefPoint(ref, c.t);
+            const float sign = reversed ? -1.0f : 1.0f;
+            const float dir[3] = { centre.dir[0] * sign, 0, centre.dir[2] * sign };
+            const float speed = chaser ? 0.0f : 14.0f;  // the patrol's: a stand-in (0x4127a0 not read)
+            if (Clear(p.pos, dir, speed, m.radius * 1.5f, 3.0f, player)) {
+                TrafficCar* car = Spawn(model, p.pos, dir, speed);
+                car->police = true;
+                car->mode = 5;  // patrol (0x435db0: slot +8 vtbl+0xc(5))
+                // 0x439790: the officers, the driver (0x439090 with 0: seat id 10)
+                // and, if he was made, a second one (with 1: seat id 0xb); each
+                // character by 0x4385d0 (the bits 4 of 0x4c6800).
+                if (drivers && drivers->Ready() && m.data->hasSeat) {
+                    car->driver.character = drivers->PickOfficer(random_.Next());
+                    if (m.data->hasPassenger) car->passenger.character = drivers->PickOfficer(random_.Next());
+                }
+                car->mayLeave = false;
+                car->pace = 1.0f;
+                RouteStep st;
+                st.id = ref;
+                st.reversed = reversed;
+                st.length = roads_.Length(ref);
+                car->route.push_back(st);
+                car->s = (reversed ? 1.0f - c.t : c.t) * st.length;
+                Extend(*car);
+                Track(*car);
+                if (log)
+                    log("Traffic: police car (vehicle %d, officers %d and %d) sent %s to lane %d%s at (%.1f %.1f %.1f), %.0f m away",
+                        m.data->id, car->driver.character, car->passenger.character, chaser ? "for the chase" : "on patrol",
+                        ref, reversed ? " back" : "", p.pos[0], p.pos[1], p.pos[2],
+                        std::sqrt((p.pos[0] - eye[0]) * (p.pos[0] - eye[0]) + (p.pos[2] - eye[2]) * (p.pos[2] - eye[2])));
+                if (chaser) JoinChase(car);
+                return car;
+            }
+        }
+        if (toward) sumFront -= front[pick], front[pick] = 0;
+        else sumBack -= back[pick], back[pick] = 0;
+    }
+    if (log) log("Traffic: no lane for a police car (%zu crossings at 400 m)", list.size());
+    return nullptr;
+}
+
+// 0x435db0's road block (section 126). The roads crossing the circle of
+// 180 m about the view (block +0x408: 0x433fd0's distance less 30; r^2 at
+// +0x40c): the one whose u . a is greatest, if it is more than twice the one
+// before it in the scan and no later one comes within half of it (the flag
+// [ebp-0x15]). At its t (0.1 < t < 0.9, 0x78e9ac / 0x78e9c4): of the
+// road's footpaths (+0x1c), parking lanes (+0x24) and its last back and
+// forward lanes (+0x14, +0xc) the two furthest from the centre line
+// (0x420770; 0x4077f0 for each); between them ceil(width / 4) cars
+// (0x78e9a8, 0x5e3230), at most 5 (5 less the list +0x14c0: none here), at
+// (2i + 1) / 2n of the way, 1.5 m along the road back and forth (0x78ef70
+// / 0x78ea20), turned across it (0x406570(-dz, dx)) by -0.15..0.15 rad
+// (6.98e-11 x the draw less 0.15, 0x78f310 / 0x78ea48), every other draw
+// the other way round (+pi). Each where nothing is within 2.4 m (0x5a22b0,
+// 0x4019999a) is made (0x4399d0: no officers, the record's +0xc set) and
+// stands there; its officer (0x4396c0, 4 m further from the felon, facing
+// him) is not made here (no officers on foot). Returns false when no road
+// block is laid out (then a car for the chase is sent).
+bool Traffic::RoadBlock(const float eye[3], const float ahead[2], const TrafficPlayer& player)
+{
+    int model = -1;
+    for (size_t m = 0; m < models_.size(); ++m)
+        if (models_[m]->data->id == policeId) model = int(m);
+    if (model < 0) return false;
     std::vector<Candidate> list;
     const float keep = density_.in;
     density_.in = 180.0f;
     Crossings(eye, list);
     density_.in = keep;
-    std::sort(list.begin(), list.end(), [&](const Candidate& a, const Candidate& b) {
-        return a.dir[0] * front[0] + a.dir[1] * front[2] > b.dir[0] * front[0] + b.dir[1] * front[2];
-    });
-    const TrafficModel& m = *models_[size_t(model)];
-    for (const Candidate& c : list) {
-        const RoadNetwork::Entry& e = roads_.entries[size_t(c.road)];
-        for (int way = 0; way < 2; ++way) {
-            const bool reversed = way == 1;
-            const std::vector<int>& lanes = reversed ? e.back : e.forward;
-            if (lanes.empty()) continue;
-            const int ref = lanes[0];
-            if (reserved_[size_t(ref)]) continue;
-            const RoadPoint p = roads_.RefPoint(ref, c.t);
-            float dir[3];
-            for (int k = 0; k < 3; ++k) dir[k] = reversed ? -p.dir[k] : p.dir[k];
-            if (!((p.pos[0] - eye[0]) * dir[0] + (p.pos[2] - eye[2]) * dir[2] < 0)) continue;
-            const float speed = 14.0f;
-            if (!Clear(p.pos, dir, speed, m.radius * 1.5f, 3.0f, player)) continue;
-            TrafficCar* car = Spawn(model, p.pos, dir, speed);
-            car->police = true;
-    car->mode = 5;  // patrol (0x435db0: slot +8 vtbl+0xc(5))
-            // 0x439790: the officers, the driver (0x439090 with 0: seat id 10)
-            // and, if he was made, a second one (with 1: seat id 0xb); each
-            // character by 0x4385d0 (the bits 4 of 0x4c6800).
-            if (drivers && drivers->Ready() && m.data->hasSeat) {
-                car->driver.character = drivers->PickOfficer(random_.Next());
-                if (m.data->hasPassenger) car->passenger.character = drivers->PickOfficer(random_.Next());
-            }
-            car->mayLeave = false;
-            car->pace = 1.0f;
-            RouteStep s;
-            s.id = ref;
-            s.reversed = reversed;
-            s.length = roads_.Length(ref);
-            car->route.push_back(s);
-            car->s = (reversed ? 1.0f - c.t : c.t) * s.length;
-            Extend(*car);
-            Track(*car);
-            if (log)
-                log("Traffic: police car (vehicle %d, officers %d and %d) sent to lane %d%s at (%.1f %.1f %.1f), %.0f m away",
-                    m.data->id, car->driver.character, car->passenger.character, ref,
-                    reversed ? " back" : "", p.pos[0], p.pos[1], p.pos[2],
-                    std::sqrt((p.pos[0] - eye[0]) * (p.pos[0] - eye[0]) + (p.pos[2] - eye[2]) * (p.pos[2] - eye[2])));
-            return car;
+    // the scan runs from the last crossing to the first
+    float best = -999999.0f;  // 0xc97423f0
+    size_t at = 0;
+    bool clear = false;
+    for (size_t k = list.size(); k-- > 0;) {
+        const float b = list[k].dir[0] * ahead[0] + list[k].dir[1] * ahead[1];
+        if (best < b) {
+            if (best / b < 0.5f) clear = true;
+            best = b, at = k;
+        } else if (b / best > 0.5f) {
+            clear = false;
         }
     }
-    if (log) log("Traffic: no lane for a police car (%zu crossings at 180 m)", list.size());
-    return nullptr;
+    if (!clear) return false;
+    const Candidate& c = list[at];
+    const RoadNetwork::Entry& e = roads_.entries[size_t(c.road)];
+    const RoadPoint centre = roads_.RoadCentre(c.road, c.t);
+    float first[3] = {}, second[3] = {}, d1 = 0, d2 = 0;
+    auto take = [&](int ref) {
+        const RoadPoint p = roads_.RefPoint(ref, c.t);
+        const float x = p.pos[0] - centre.pos[0], y = p.pos[1] - centre.pos[1], z = p.pos[2] - centre.pos[2];
+        const float d = x * x + y * y + z * z;
+        if (d <= d1) {
+            if (d2 < d) memcpy(second, p.pos, sizeof(second)), d2 = d;
+        } else {
+            memcpy(second, first, sizeof(second)), d2 = d1;
+            memcpy(first, p.pos, sizeof(first)), d1 = d;
+        }
+    };
+    for (int ref : e.walk) take(ref);
+    for (int ref : e.parking) take(ref);
+    if (!e.back.empty()) take(e.back.back());
+    if (!e.forward.empty()) take(e.forward.back());
+    const float span[3] = { first[0] - second[0], first[1] - second[1], first[2] - second[2] };
+    const int n = int(std::ceil(std::sqrt(span[0] * span[0] + span[1] * span[1] + span[2] * span[2]) * 0.25f));
+    if (n > 5 || !(0.1f < c.t) || !(c.t < 0.9f)) return false;
+    const float* dir = centre.dir;
+    const float across = std::atan2(-dir[2], dir[0]);
+    int placed = 0;
+    for (int i = 0; i < n; ++i) {
+        const float f = float(2 * i + 1) / float(2 * n);
+        const float p[3] = { second[0] + span[0] * f, second[1] + span[1] * f, second[2] + span[2] * f };
+        const float along = (i & 1) ? 1.5f : -1.5f;
+        float h = random_.Float() * 0.3f - 0.15f + across;
+        if (h > 3.14159274f) h -= 6.28318548f;
+        else if (h < -3.14159274f) h += 6.28318548f;
+        if (int32_t(random_.Next()) < 0) h += 3.14159274f;
+        if (h > 3.14159274f) h -= 6.28318548f;
+        else if (h < -3.14159274f) h += 6.28318548f;
+        const float facing[3] = { std::sin(h), 0, std::cos(h) };
+        const float at3[3] = { p[0] + dir[0] * along, p[1] + dir[1] * along, p[2] + dir[2] * along };
+        if (PoliceRecords() >= 5 || !Space(at3, 2.4f, player)) continue;
+        TrafficCar* car = Spawn(model, at3, facing, 0);
+        car->police = true;
+        car->parked = true;
+        car->handbrake = true;
+        car->roadBlock = true;
+        ++placed;
+    }
+    if (log)
+        log("Police: a road block of %d of %d cars across road %d at t %.2f (%.1f %.1f), %.0f m wide, %.0f m away", placed, n,
+            c.road, c.t, centre.pos[0], centre.pos[2], std::sqrt(span[0] * span[0] + span[1] * span[1] + span[2] * span[2]),
+            std::sqrt((centre.pos[0] - eye[0]) * (centre.pos[0] - eye[0]) + (centre.pos[2] - eye[2]) * (centre.pos[2] - eye[2])));
+    return true;
 }
 
 // Kind 1: along the kerb, 0.1..1.0 m from the parking lane's line on the
@@ -1163,6 +1335,57 @@ void Traffic::Drive(TrafficCar& c, const TrafficPlayer& player)
 // a unit sees the player, its time back to 1800 while he is seen, one less
 // a tick otherwise (the original's allocator 0x434dd0 and the chase's own
 // count are not followed yet).
+// 0x424f10 for a car not yet in the chase: into it (section 118); its
+// driver's chase state from the start (sections 121..124).
+void Traffic::JoinChase(TrafficCar* c)
+{
+    const float* p = c->world.body.pos;
+    const float* target = target_;
+    c->mode = 3;
+    c->lights = true;
+    c->chaseSteer = c->controls[1];
+    c->stuckCount = 0, c->stuckDrive = 0, c->stuckSpeed = 0;
+    c->backOut = c->pushOut = c->startsOn = c->startsBack = false;
+    c->startsOnLeft = c->startsBackLeft = 0;
+    c->chaseSlip = 0, c->rabbitVel[0] = c->rabbitVel[1] = 0;
+    c->cornerCount = 0, c->cornerMode = false;
+    // 0x424bb0: the car simulation's +0xcc(1) (the mass and inertia
+    // of the default car block 0x7a3570) and +0xd0(1, {1, 1, 1, 200},
+    // no value flags)
+    c->world.car.SetChaseMass(true);
+    c->world.car.SetChaseDrive(true);
+    // 0x425aa0: a chaser's index (+0x31d, at most 5: here the
+    // first free one, shared past 5)
+    {
+        bool used[5] = {};
+        int n = 0;
+        for (const auto& other : cars)
+            if (other.get() != c && other->mode == 3) used[other->chaseIndex] = true, ++n;
+        c->chaseIndex = n % 5;
+        for (int k = 0; k < 5; ++k)
+            if (!used[k]) { c->chaseIndex = k; break; }
+    }
+    // 0x421eb0: the rabbit 0.3125 s ahead of the car (0x78ee4c) at
+    // its speed and heading; its list, the waypoints and the trail
+    // empty
+    c->rabbit[0] = p[0] + c->world.body.vel[0] * 0.3125f;
+    c->rabbit[1] = p[2] + c->world.body.vel[2] * 0.3125f;
+    c->rabbitSpeed = c->Speed();
+    c->rabbitHeading = std::atan2(c->world.body.matrix[2][0], c->world.body.matrix[2][2]);
+    c->path.clear(), c->pathSector.clear(), c->pathAt = 0;
+    c->ways.clear(), c->waySector.clear(), c->waysAt = 0;
+    c->trail.clear(), c->trailAt = 0, c->trailSearch = false;
+    c->replanWait = 12;
+    // 0x420cf0 (after the chase's mass): +4 = 1 / mass; 0x421eb0:
+    // no controls until the follower's first way (+0x7744)
+    c->invMass = 1.0f / c->world.body.mass;
+    c->waitPath = true;
+    if (c->blocked >= 0) Block(*c, -1);
+    if (log)
+        log("Police: car (vehicle %d) at (%.1f %.1f) joins the chase, the player %.0f m away", c->model->data->id, p[0], p[2],
+            std::sqrt((target[0] - p[0]) * (target[0] - p[0]) + (target[2] - p[2]) * (target[2] - p[2])));
+}
+
 int Traffic::Pursuit(const float target[3], float heading, float speed, const std::vector<int>& order)
 {
     memcpy(target_, target, sizeof(target_));
@@ -1176,50 +1399,8 @@ int Traffic::Pursuit(const float target[3], float heading, float speed, const st
         // the allocator's order (0x434dd0 -> chase vtbl+0x60 = 0x424f10):
         // into the chase, or out of it (no target: 0x425b10, then +0x2c)
         if (c->mode != 3 && o == 1) {
-            c->mode = 3;
+            JoinChase(c);
             ++joined;
-            c->lights = true;
-            c->chaseSteer = c->controls[1];
-            c->stuckCount = 0, c->stuckDrive = 0, c->stuckSpeed = 0;
-            c->backOut = c->pushOut = c->startsOn = c->startsBack = false;
-            c->startsOnLeft = c->startsBackLeft = 0;
-            c->chaseSlip = 0, c->rabbitVel[0] = c->rabbitVel[1] = 0;
-            c->cornerCount = 0, c->cornerMode = false;
-            // 0x424bb0: the car simulation's +0xcc(1) (the mass and inertia
-            // of the default car block 0x7a3570) and +0xd0(1, {1, 1, 1, 200},
-            // no value flags)
-            c->world.car.SetChaseMass(true);
-            c->world.car.SetChaseDrive(true);
-            // 0x425aa0: a chaser's index (+0x31d, at most 5: here the
-            // first free one, shared past 5)
-            {
-                bool used[5] = {};
-                int n = 0;
-                for (const auto& other : cars)
-                    if (other.get() != c && other->mode == 3) used[other->chaseIndex] = true, ++n;
-                c->chaseIndex = n % 5;
-                for (int k = 0; k < 5; ++k)
-                    if (!used[k]) { c->chaseIndex = k; break; }
-            }
-            // 0x421eb0: the rabbit 0.3125 s ahead of the car (0x78ee4c) at
-            // its speed and heading; its list, the waypoints and the trail
-            // empty
-            c->rabbit[0] = p[0] + c->world.body.vel[0] * 0.3125f;
-            c->rabbit[1] = p[2] + c->world.body.vel[2] * 0.3125f;
-            c->rabbitSpeed = c->Speed();
-            c->rabbitHeading = std::atan2(c->world.body.matrix[2][0], c->world.body.matrix[2][2]);
-            c->path.clear(), c->pathSector.clear(), c->pathAt = 0;
-            c->ways.clear(), c->waySector.clear(), c->waysAt = 0;
-            c->trail.clear(), c->trailAt = 0, c->trailSearch = false;
-            c->replanWait = 12;
-            // 0x420cf0 (after the chase's mass): +4 = 1 / mass; 0x421eb0:
-            // no controls until the follower's first way (+0x7744)
-            c->invMass = 1.0f / c->world.body.mass;
-            c->waitPath = true;
-            if (c->blocked >= 0) Block(*c, -1);
-            if (log)
-                log("Police: car (vehicle %d) at (%.1f %.1f) joins the chase, the player %.0f m away", c->model->data->id, p[0], p[2],
-                    std::sqrt((target[0] - p[0]) * (target[0] - p[0]) + (target[2] - p[2]) * (target[2] - p[2])));
         } else if (c->mode == 3 && o == -1) {
             c->mode = 4;
             c->lights = false;
@@ -2433,9 +2614,12 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
     if (tick_ % 480 == 0) roads_.TickLights(4.0f);
     for (size_t k = cars.size(); k-- > 0;) {
         const TrafficCar& c = *cars[k];
-        // police cars: 200 m (+0x414, 0x4384e0; inferred as their limit)
+        // police cars: 430 m (+0x3fc, 0x4384e0; 0x43a0e0). A crewed one is
+        // taken out of the world beyond 200 m (+0x414) and made again within
+        // 180 m (+0x408) at its officers' place (0x43a3c0 / 0x43a2b0): not
+        // here, it stays a car (section 126)
         const float x = c.world.body.pos[0] - eye[0], z = c.world.body.pos[2] - eye[2],
-                    r = (c.police ? 200.0f : density_.out) + c.model->radius;
+                    r = (c.police ? 430.0f : density_.out) + c.model->radius;
         if (x * x + z * z > r * r || c.world.body.pos[1] < -60.0f) Remove(k);
     }
     if (tick_ % 30 == 0) Place(eye, player, false);
