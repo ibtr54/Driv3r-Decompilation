@@ -117,6 +117,19 @@ public:
     // sleeping car.
     void SetControls(const float c[5], bool handbrake);
 
+    // The chase's handling (BOOT_TO_MENU.md section 123). vtbl+0xd8 / +0xdc
+    // (0x4b05c0 / 0x4b05d0): obj+0x670 = S+0x660, the drive's factor, and
+    // obj+0x674 = S+0x664, the tyre force's limit (1 at creation, 0x4b45a0).
+    void SetDriveScale(float v) { F(0x660) = v; }
+    void SetGripScale(float v) { F(0x664) = v; }
+    // vtbl+0xcc (0x4b0510): obj+0xbd4 = on, then 0x4b06e0 sets the body's
+    // mass and inertia from the default car block 0x7a3570 when on, from the
+    // handling table when off. vtbl+0xd0 (0x4b0530) with no value flags:
+    // obj+0x680 (S+0x670, no fall of the drive near the top speed) and
+    // obj+0x584 = on.
+    void SetChaseMass(bool on);
+    void SetChaseDrive(bool on) { obj[0x680] = obj[0x584] = on ? 1 : 0; }
+
     // vtbl+0xf8 (0x4b0360): the automatic gearbox (S+0x65c; 1 in the traces).
     void SetAutomatic(bool on) { B(0x65c) = on ? 1 : 0; }
 

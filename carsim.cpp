@@ -529,6 +529,25 @@ void BlendBodyMatrix(const float prev[16], const float cur[16], float f, float o
     memcpy(out, m, sizeof(m));
 }
 
+// 0x4b0510 -> 0x4b06e0 (the game vehicle's test at obj+0xb0c is taken as
+// passed): block[0] the mass (body +0x1c0), block[0xf..0x11] x block[0x1a]
+// the inertia (+0x170), then the quaternion normalised (0x4b5170) and the
+// derived values (0x5aeb20 / 0x5aee00). 0x7a3570's values: 1260, (4804.38,
+// 4804.38, 960.88) x 1.
+void CarSim::SetChaseMass(bool on)
+{
+    obj[0xbd4] = on ? 1 : 0;
+    if (!body || !table) return;
+    static const float kDefault[4] = { 1260.0f, 4804.384765625f, 4804.384765625f, 960.876953125f };  // 0x7a3570 +0, +0x3c..
+    const float mass = on ? kDefault[0] : table[0];
+    const float f = on ? 1.0f : table[0x1a];  // 0x7a3570 +0x68: 1
+    const float* I = on ? kDefault + 1 : table + 0xf;
+    RigidBody& b = *body;
+    b.mass = mass;
+    b.inertia[0] = I[0] * f, b.inertia[1] = I[1] * f, b.inertia[2] = I[2] * f, b.inertia[3] = 0;
+    b.UpdateDerived();
+}
+
 void CarSim::Create(RigidBody* carBody, const float pos[3], float heading)
 {
     const float* T = table;

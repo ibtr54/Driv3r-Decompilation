@@ -1179,6 +1179,13 @@ int Traffic::Pursuit(const float target[3], float heading, float speed, bool wan
             c->lights = true;
             c->chaseSteer = c->controls[1];
             c->slow = c->backing = 0;
+            c->chaseSlip = 0, c->rabbitVel[0] = c->rabbitVel[1] = 0;
+            c->cornerCount = 0, c->cornerMode = false;
+            // 0x424bb0: the car simulation's +0xcc(1) (the mass and inertia
+            // of the default car block 0x7a3570) and +0xd0(1, {1, 1, 1, 200},
+            // no value flags)
+            c->world.car.SetChaseMass(true);
+            c->world.car.SetChaseDrive(true);
             // 0x425aa0: a chaser's index (+0x31d, at most 5: here the
             // first free one, shared past 5)
             {
@@ -1210,6 +1217,12 @@ int Traffic::Pursuit(const float target[3], float heading, float speed, bool wan
         } else if (--c->chaseLeft <= 0) {
             c->mode = 4;
             c->lights = false;
+            // the release (0x424d50): the slot's +0xb4(1) / +0xb8(1) (the
+            // drive's and the tyres' factors), the simulation's +0xcc(0)
+            // and +0xd0(0, ...), the driver's mode 4
+            c->world.car.SetDriveScale(1.0f), c->world.car.SetGripScale(1.0f);
+            c->world.car.SetChaseMass(false);
+            c->world.car.SetChaseDrive(false);
             if (log) log("Police: car (vehicle %d) at (%.1f %.1f) leaves the chase", c->model->data->id, p[0], p[2]);
         }
     }
@@ -1588,12 +1601,17 @@ bool Traffic::Follow(TrafficCar& c, const ChaseObstacles& movers, float rabbitHe
 // 0x78ec04); the wheel moves by at most 0.25 an update (0x78e9a8) and
 // stays within +-1.1 (0x78e9c8 / 0x78ef74); slow for 7 updates (+0x42) ->
 // backing up for 0xf0 / 5 = 48 updates (+0x58) with the wheel the other way.
-float Traffic::RabbitCap(const TrafficCar& c) const
+float Traffic::Gap2(const TrafficCar& c) const
 {
     const float* pos = c.world.body.pos;
     const float px = target_[0] - pos[0] + targetSpeed_ * std::sin(targetHeading_);
     const float pz = target_[2] - pos[2] + targetSpeed_ * std::cos(targetHeading_);
-    const float a = std::max((px * px + pz * pz) * 0.0152f, 37.5f);
+    return px * px + pz * pz;
+}
+
+float Traffic::RabbitCap(float p) const
+{
+    const float a = std::max(p * 0.0152f, 37.5f);
     const float b = std::max(55.0f - 30.0f * 0.0f, 25.0f);
     return std::min(std::min(100.0f, a), std::min(b, 50.0f));
 }
@@ -1655,14 +1673,10 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool
     }
     if (!control) return;
     c.handbrake = false;
-    // the slip (+0x1dd2, 0x423180): the way it moves less the way it
-    // points; none above 100 degrees (0x78ef48)
-    float slip = 0.0f;
-    if (body.vel[0] * body.vel[0] + body.vel[2] * body.vel[2] > 1.0f)
-        slip = Wrap(std::atan2(body.vel[0], body.vel[2]) - heading);
-    if (std::fabs(slip) > 1.74532926f) slip = 0.0f;
+    CarSim& sim = c.world.car;
+    // p (0x420eb0 at 0x421103): param_7 of both 0x422000 and 0x422810
+    const float p = Gap2(c);
     bool close = false;
-    float next[2] = { target_[0], target_[2] };
     // 0x422000, the point the car drives at (+0x7720, the "rabbit"). Close
     // behind the player (nearer than 3 v^2 + 15 squared and 700, 0x78e964 /
     // 0x78ea84 / 0x78ee48, pointing within 90 degrees of his heading, and
@@ -1681,47 +1695,70 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool
         }
     }
     if (!close && c.pathAt * 2 < c.path.size()) {
-        // otherwise along the path: it waits while it is further than
-        // (2 |slip| + 1) (0.390625 v^2 + 4) squared (0x7a1470 / 0x78e8a4;
-        // backing 0.25, 0x7a1474); it takes the next node within 2 m; it
-        // runs for 1/24 s (0x78ee34) at the least of 100 (0x78e8d8),
-        // p x 0.0152 (0x78ee40; p the squared distance (x, z) from the car
-        // to where the target will be in a second, at its speed along its
-        // heading (0x420eb0)), at least 37.5 (0x78ee3c) while the target
-        // record's flags (+0x20, 0 in a ride: only the script's 0x430e30
-        // sets them) have bit 0 clear or bit 1 set; 55 - 30 x [+0x770c]
-        // (0x78ee38 / 0x78e90c, at least 25; +0x770c is never written: 55)
-        // and the target record's +0x1c (50, 0x425fb0)
+        // otherwise along the rabbit list. The way from the point to the
+        // cursor node (+0x7734, 0x4206d0), then the corner tests (section
+        // 123, 0x422371..0x42243c): the point runs on, however far ahead,
+        // when the way to it is more than 0.2 pi (0x7a1488) off that way
+        // and the car is faster than 15 (0x78ea84) or slips more than 0.1
+        // (0x78e9ac); when it is more than 90 degrees off (0x78e9ec); or
+        // when the car points within 0.7 (0x78e968) of that way and the
+        // point is more than 0.8 (0x78e8ec) aside. Else it waits while
+        // further than (2 |slip| + 1) (0.390625 v^2 + 4) squared (0x7a1470
+        // / 0x78e8a4; backing 0.25, 0x7a1474), the slip being the last
+        // control update's (+0x7748)
         const float rx = c.rabbit[0] - pos[0], rz = c.rabbit[1] - pos[2];
+        const float toRabbit = std::atan2(rx, rz);
+        c.rabbitHeading = std::atan2(c.path[c.pathAt * 2] - c.rabbit[0], c.path[c.pathAt * 2 + 1] - c.rabbit[1]);
+        const float wayOff = std::fabs(Wrap(c.rabbitHeading - heading));
+        const float aside = std::fabs(Wrap(toRabbit - c.rabbitHeading));
+        const float slip = std::fabs(c.chaseSlip);
         const float k = speed >= 0 ? 0.390625f : 0.25f;
-        const float hold = (2.0f * std::fabs(slip) + 1.0f) * (k * speed * speed + 4.0f);
-        if (rx * rx + rz * rz < hold) {
-            float nx = c.path[c.pathAt * 2] - c.rabbit[0], nz = c.path[c.pathAt * 2 + 1] - c.rabbit[1];
-            if (nx * nx + nz * nz < 4.0f && (c.pathAt + 1) * 2 < c.path.size()) {
-                ++c.pathAt;
-                nx = c.path[c.pathAt * 2] - c.rabbit[0], nz = c.path[c.pathAt * 2 + 1] - c.rabbit[1];
-            } else if (nx * nx + nz * nz < 4.0f) {
-                // the last cell (0x423db0): the player when he is within
-                // 14 |v| + 9 squared of it (0x78ee44 / 0x78e9fc), at his
-                // speed; else it stops there; then plan again
-                const float tx = target_[0] - c.path[c.pathAt * 2], tz = target_[2] - c.path[c.pathAt * 2 + 1];
-                if (tx * tx + tz * tz < std::fabs(targetSpeed_) * 14.0f + 9.0f) {
-                    c.rabbit[0] = target_[0], c.rabbit[1] = target_[2];
-                    c.rabbitSpeed = std::fabs(targetSpeed_);
+        const float hold = (slip + slip + 1.0f) * (k * speed * speed + 4.0f);
+        bool run = false;
+        if (aside > 0.200000003f * kPi && (speed > 15.0f || slip > 0.100000001f)) run = true;
+        if (aside > 1.57079637f) run = true;
+        if (wayOff < 0.699999988f && std::fabs(Wrap(toRabbit - heading)) > 0.800000012f) run = true;
+        if (rx * rx + rz * rz < hold || run) {
+            // the cursor node within 2 m (4, 0x78e8a4): the next one
+            // (0x423db0); at the last, the player when he is within 14 |v|
+            // + 9 squared of it (0x78ee44 / 0x78e9fc), at his speed, and
+            // the list cleared (0x423e90); else it stops on that node
+            bool runs = true;
+            const float nx = c.path[c.pathAt * 2] - c.rabbit[0], nz = c.path[c.pathAt * 2 + 1] - c.rabbit[1];
+            if (nx * nx + nz * nz < 4.0f) {
+                if ((c.pathAt + 1) * 2 < c.path.size()) {
+                    ++c.pathAt;
                 } else {
-                    c.rabbitSpeed = 0.0f;
+                    runs = false;
+                    const float cx = c.path[c.pathAt * 2], cz = c.path[c.pathAt * 2 + 1];
+                    const float tx = cx - target_[0], tz = cz - target_[2], vt = std::fabs(targetSpeed_);
+                    if (vt * 14.0f + 9.0f <= tx * tx + tz * tz) {
+                        c.rabbitVel[0] = c.rabbitVel[1] = 0.0f;
+                        c.rabbitSpeed = 0.0f;
+                        c.rabbit[0] = cx, c.rabbit[1] = cz;
+                    } else {
+                        c.rabbit[0] = target_[0], c.rabbit[1] = target_[2];
+                        c.rabbitSpeed = vt;
+                        c.path.clear(), c.pathSector.clear(), c.pathAt = 0;
+                    }
                 }
-                c.pathAt = c.path.size() / 2;
             }
-            if (c.pathAt * 2 < c.path.size()) c.rabbitSpeed = RabbitCap(c);
-            const float n = std::sqrt(nx * nx + nz * nz);
-            if (n > 0.0f && c.pathAt * 2 < c.path.size()) {
-                const float step = std::min(n, c.rabbitSpeed * 0.0416666679f);
-                c.rabbit[0] += nx / n * step, c.rabbit[1] += nz / n * step;
-                c.rabbitHeading = std::atan2(nx, nz);
+            if (runs) {
+                // its speed (RabbitCap), towards the cursor node for 1/24 s
+                // (0x78ee34), not held at the node (+0x7728 the velocity)
+                c.rabbitSpeed = RabbitCap(p);
+                const float mx = c.path[c.pathAt * 2] - c.rabbit[0], mz = c.path[c.pathAt * 2 + 1] - c.rabbit[1];
+                const float n = std::sqrt(mx * mx + mz * mz);
+                float ux = 0.0f, uz = 0.0f;
+                if (n != 0.0f) {
+                    const float s = 1.0f / n;
+                    ux = s * mx, uz = mz * s;
+                }
+                c.rabbitVel[0] = ux * c.rabbitSpeed, c.rabbitVel[1] = uz * c.rabbitSpeed;
+                c.rabbit[0] = c.rabbitVel[0] * 0.0416666679f + c.rabbit[0];
+                c.rabbit[1] = c.rabbitVel[1] * 0.0416666679f + c.rabbit[1];
             }
         }
-        if (c.pathAt * 2 < c.path.size()) next[0] = c.path[c.pathAt * 2], next[1] = c.path[c.pathAt * 2 + 1];
     }  // an empty rabbit list: the point stays where it is (0x422000 returns)
     float aim[2] = { c.rabbit[0], c.rabbit[1] };
     if (grid && grid->Tiles()) {
@@ -1767,36 +1804,44 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool
     const float toAim = std::atan2(dx, dz);
     float e = Wrap(toAim - heading), absE = std::fabs(e);
     float d2 = dx * dx + dz * dz;
-    // the way the path runs at the point (+0x7734, 0x4206d0; with no path
-    // the player's heading) and the point's motion (+0x7728)
-    float pathDir = targetHeading_, rabbitVel[2] = { 0.0f, 0.0f };
-    {
-        const float nx = next[0] - c.rabbit[0], nz = next[1] - c.rabbit[1], n = std::sqrt(nx * nx + nz * nz);
-        if (!close && n > 0.0f) {
-            pathDir = std::atan2(nx, nz);
-            rabbitVel[0] = nx / n * c.rabbitSpeed, rabbitVel[1] = nz / n * c.rabbitSpeed;
-        }
-    }
-    const float alongPath = Wrap(pathDir - heading);
+    // the rabbit list's front (+0x76fc: the node pushed last, the hex
+    // path's end; the point itself when the list is empty), section 123:
+    // the way to it from the point (from the car when it is within sqrt 6
+    // of the point, 0x78ef04), its angle off the car's nose (+0x60 / +0x3c
+    // of the stack) and the path's way at the point (+0x7734)
+    float front[2] = { aim[0], aim[1] };
+    if (!c.path.empty()) front[0] = c.path[c.path.size() - 2], front[1] = c.path.back();
+    const float toFront = std::atan2(front[0] - pos[0], front[1] - pos[2]);
+    const float fx = front[0] - c.rabbit[0], fz = front[1] - c.rabbit[1];
+    const float pathWay = fx * fx + fz * fz < 6.0f ? toFront : std::atan2(fx, fz);
+    const float frontOff = Wrap(toFront - heading), absFront = std::fabs(frontOff);
+    const float alongPath = Wrap(c.rabbitHeading - heading);
     // the corner (+0xc of the stack, 0x422dda): the angle between the way
-    // to the point and the way to the cell after it; k = angle x 8 / pi - 1
-    const float nx = next[0] - pos[0], nz = next[1] - pos[2];
-    const float corner = nx * nx + nz * nz > 0.0f ? std::fabs(Wrap(std::atan2(nx, nz) - toAim)) : 0.0f;
+    // to the point and that way; k = angle x 8 / pi - 1 (0x78ef44)
+    const float corner = std::fabs(Wrap(pathWay - toAim));
     const float k = std::max(0.0f, corner * 2.54647899f - 1.0f);
+    // 0x422eba: the slot's +0xb4 (the drive's factor, sim +0x670) 1 (1.25
+    // with the chaser's flag +8, not set here) and +0xb8 (the tyres' force
+    // limit, sim +0x674) 1.25 (section 123)
+    sim.SetDriveScale(1.0f);
+    sim.SetGripScale(1.25f);
     // 0x422ef6: which way to drive. f = |e| x 4 / pi - 1; slower than
-    // 1.667 f (0x78ef58) and not backing faster than 3.33 f (0x78ef54), with
-    // the point going away from the car or slower than 2.5 (0x78e928): turn
-    // round, backing with the wheels straight (-1.5, or -1 with them over
-    // 0.5 (0x78e864)); backing (v < 0) otherwise: further than 60 degrees
-    // (0x78e9dc) full lock against e and -1 (0 past -7, 0x78ef50), else
-    // forward at 1.5 with e x 4 / pi (0x423040)
+    // 1.667 f (0x78ef58) and not backing faster than 3.33 f (0x78ef54), not
+    // in the corner mode (+0x41), with the point going away from the car or
+    // slower than 2.5 (0x78e928): turn round, backing with the wheels
+    // straight (-1.5, or -1 with them over 0.5 (0x78e864)), the drive's
+    // factor 1.5; backing (v < 0) otherwise, both factors 1.5: further than
+    // 60 degrees (0x78e9dc) full lock against e and -1 (0 past -7,
+    // 0x78ef50), else forward at 1.5 with e x 4 / pi (0x423040)
     const float f = absE * 1.27323954f - 1.0f;
-    const bool away = dx * rabbitVel[0] + dz * rabbitVel[1] > 0.0f || c.rabbitSpeed < 2.5f;
-    float drive = 0.0f, want = 0.0f, vt = 0.0f;
-    if (!(1.66666663f * f <= speed) && !(speed <= -3.33333325f * f) && away) {
+    const bool away = dx * c.rabbitVel[0] + dz * c.rabbitVel[1] > 0.0f || c.rabbitSpeed < 2.5f;
+    float drive = 0.0f, want = 0.0f, vt = 0.0f, brake = 0.0f;
+    if (!(1.66666663f * f <= speed) && !(speed <= -3.33333325f * f) && !c.cornerMode && away) {
+        sim.SetDriveScale(1.5f);
         drive = std::fabs(c.chaseSteer) <= 0.5f ? -1.5f : -1.0f;
         want = 0.0f;
     } else if (speed < 0.0f && away) {
+        sim.SetDriveScale(1.5f), sim.SetGripScale(1.5f);
         if (absE > 1.04719755f) {
             drive = speed <= -7.0f ? 0.0f : -1.0f;
             want = e >= 0.0f ? 1.1f : -1.1f;
@@ -1812,24 +1857,33 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool
             d2 = -d2;
             e = alongPath, absE = std::fabs(alongPath);
         }
+        // the slip (+0x7748, 0x423180): the way it moves less the way it
+        // points; none above 100 degrees (0x78ef48)
+        float slip = 0.0f;
+        if (body.vel[0] * body.vel[0] + body.vel[2] * body.vel[2] > 1.0f)
+            slip = Wrap(std::atan2(body.vel[0], body.vel[2]) - heading);
+        if (std::fabs(slip) > 1.74532926f) slip = 0.0f;
+        c.chaseSlip = slip;
+        const float absSlip = std::fabs(slip);
         // 0x4231fd: steering -(0.7 slip + e) x 4 / pi x (1 + max(0, 0.04 v
         // - 1) k) (0x7a1460, 0x78ec04, 0x78e870)
         want = -(0.7f * slip + e) * 1.27323954f * (std::max(0.0f, speed * 0.04f - 1.0f) * k + 1.0f);
-        // 0x42329a: the speed it wants: the least of 50 / (1 + max(k, k2))
-        // (0x71c01c; k2 = 1 - param_7 x 0.0004 is not known: 0) and the
-        // point's speed + 10 (d^2 - 0.25 v^2) / (0.25 v^2) (0x7a149c: more
-        // when the point is further than half a second); within 0..100.
-        // The drive: (6 x that - 5 v) / 38.5 (0x78ef04, 0x78e954,
-        // 0x78ef34); within 1.1 when it slips little or is slower than 20
-        // (0x78ef30 / 0x78ec50), a brake of -1 in f x 10 of each 10
-        // updates for -1.1 < f < 0
+        // 0x42324a: the speed it wants: the least of 50 / (1 + max(k, k2))
+        // (0x71c01c; k2 = 1 - p x 0.0004, at least 0 (0x78ef40): slower
+        // while the player is near, under 50 m) and the point's speed + 10
+        // (d^2 - 0.25 v^2) / (0.25 v^2) (0x7a149c: more when the point is
+        // further than half a second); within 0..100. The drive: (6 x that
+        // - 5 v) / 38.5 (0x78ef04, 0x78e954, 0x78ef34); within 1.1 when it
+        // slips little or is slower than 20 (0x78ef30 / 0x78ec50), a brake
+        // of -1 in f x 10 of each 10 updates for -1.1 < f < 0
+        const float k2 = std::max(0.0f, 1.0f - p * 0.000399999990f);
         const float demand = 0.25f * speed * speed;
-        vt = 50.0f / (1.0f + k);
+        vt = 1.0f / (std::max(k, k2) + 1.0f) * 50.0f;
         if (demand > 0.0f) vt = std::min(vt, (d2 - demand) / demand * 10.0f + c.rabbitSpeed);
         else if (d2 < 0.0f) vt = 0.0f;
         vt = Clamp(vt, 0.0f, 100.0f);
         drive = (vt * 6.0f - speed * 5.0f) * 0.025974026f;
-        if (std::fabs(slip) <= 0.174532935f || speed <= 20.0f) {
+        if (absSlip <= 0.174532935f || speed <= 20.0f) {
             if (drive > 1.1f) {
                 drive = 1.1f, c.brakeCount = 0;
             } else if (drive < 0.0f) {
@@ -1843,10 +1897,43 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool
             drive = Clamp(drive, 0.0f, 1.1f);
             c.brakeCount = 0;
         }
+        // 0x4234b3: pointing within 45 degrees, the tyres' factor 1.75
+        // (0x3fe00000); 0x4234d8: slower than 10 (1 - |e| x 4 / pi)
+        // (0x78e9b8), the drive 1.25
+        if (absE < 0.785398185f) sim.SetGripScale(1.75f);
+        if ((1.0f - absE * 1.27323954f) * 10.0f > speed) drive = 1.25f;
+        // 0x423500, the sharp corner (section 123; the chaser's flag +8
+        // clear, a rabbit list): the front more than 90 degrees off the nose
+        // (0x78e9ec), or more than 0.232 pi (0x7a148c) with the point more
+        // than 0.1167 pi (0x7a1490) off on the same side, for more than 1
+        // (0x7a145c) updates running (+0x40): the mode +0x41. In it the
+        // wheel is at full lock against e (+-1, no 0.25 a step), the drive
+        // -1 above 25 (0x78e90c), 0 above 7.5 (0x78e924), else 1 with the
+        // brake 1; it ends when the car slips more than 0.002 v (0x7a1494)
+        // above 7.5, or when the front is within 0.4 (0.1273 pi, 0x7a1498)
+        // of the nose
+        if (!c.path.empty()) {
+            if (absFront > 1.57079637f ||
+                (absFront > 0.231999993f * kPi && absE > 0.116666667f * kPi && frontOff * e > 0.0f)) {
+                if (c.cornerCount > 1) c.cornerMode = true;
+                else ++c.cornerCount;
+            } else {
+                c.cornerCount = 0;
+            }
+        }
+        if (c.cornerMode) {
+            want = e >= 0.0f ? -1.0f : 1.0f;
+            c.chaseSteer = want;
+            drive = speed > 25.0f ? -1.0f : speed > 7.5f ? 0.0f : 1.0f;
+            if (!(speed > 7.5f)) brake = 1.0f;
+            if (0.00200000009f * speed < absSlip && speed > 7.5f) c.cornerMode = false, c.cornerCount = 0;
+            if (0.127323955f * kPi > absFront) c.cornerMode = false, c.cornerCount = 0;
+        }
     }
     // 0x423643: the wheel moves 0.25 an update at most, within 1.1
     c.chaseSteer = Clamp(Clamp(want, c.chaseSteer - 0.25f, c.chaseSteer + 0.25f), -1.1f, 1.1f);
     float steer = c.chaseSteer;
+    // the stuck test (stand-in for 0x423927..0x423b5b, section 118)
     if (c.backing > 0) {
         c.backing -= 1;
         drive = -1.0f;
@@ -1856,9 +1943,13 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool
     } else {
         c.slow = 0;
     }
-    c.controls[0] = Clamp(drive, -1.0f, 1.0f);
-    c.controls[1] = Clamp(steer, -1.0f, 1.0f);
-    c.controls[2] = c.controls[3] = c.controls[4] = 0;
+    // the controls (0x423924, the driver's +4 vtbl+4, then the slot
+    // 0x4fbaa0, neither limits them): drive x +0x88 and the wheel x +0x8c
+    // of the target's record (taken as 1), the brake
+    c.controls[0] = drive;
+    c.controls[1] = steer;
+    c.controls[2] = brake;
+    c.controls[3] = c.controls[4] = 0;
 }
 
 // --------------------------------------------------------------- tick --
@@ -2287,7 +2378,11 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
     if (tick_ % 40 == 0) {
         for (const auto& c : cars) {
             if (c->parked) continue;
-            if (c->world.hardest > kKills) Kill(*c, "the crash");
+            // 0x410e10 finds the record through the 9 traffic lists
+            // (0x412240, +0x724 stride 0x644); the police cars are in the
+            // special list (+0x3fac, 0x4127a0), so their drivers are never
+            // killed by a crash here (section 123)
+            if (c->world.hardest > kKills && !c->police) Kill(*c, "the crash");
             c->dead = c->driver.dead;
             if (c->abandoned || !drivers || c->mode == 3) continue;
             if (const int reason = WantsOut(*c)) Leave(*c, reason, player);

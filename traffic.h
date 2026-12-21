@@ -146,6 +146,13 @@ struct TrafficCar
     float rabbitSpeed = 0;     // its speed (+0x7730)
     float rabbitHeading = 0;   // the way it runs (+0x7734)
     unsigned brakeCount = 0;   // the brake's pulse (+0x38)
+    // 0x422810's state (section 123): the slip it last measured (+0x7748,
+    // which 0x422000 reads on the next update), the point's velocity
+    // (+0x7728), and the sharp corner: its count (+0x40) and mode (+0x41)
+    float chaseSlip = 0;
+    float rabbitVel[2] = {};
+    int cornerCount = 0;
+    bool cornerMode = false;
     int replanWait = 12;       // 0x42b6e0's counter (+0x1088)
     float exitShift = 0;    // what brings the clips' end onto the ground
     bool groundStart = false; // on the roof: the way starts on the ground
@@ -265,7 +272,8 @@ private:
     void Waypoints(TrafficCar& c, float rabbitHeading);       // 0x429140
     bool WaySearch(TrafficCar& c, float fx, float fz, float heading, float speed, float gx, float gz, int gs);  // 0x42a920 -> 0x42a6c0
     bool Follow(TrafficCar& c, const struct ChaseObstacles& movers, float rabbitHeading);  // 0x42b6e0 + 0x42bb70
-    float RabbitCap(const TrafficCar& c) const;               // 0x422000's speed
+    float Gap2(const TrafficCar& c) const;                    // 0x420eb0's p (param_7 of 0x422000 / 0x422810)
+    float RabbitCap(float p) const;                           // 0x422000's speed
     int chaseTick_ = 0, chaseTurn_ = 0;  // 0x4255c0: +0x289 (0..10) and +0x28a (0..4)
     float target_[3] = {};
     int planLog_ = 0;
