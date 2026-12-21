@@ -4055,7 +4055,7 @@ private:
             const auto& c = traffic_.cars[i];
             // a road block's car has no officers in it; one whose driver is
             // out (or getting out) is no unit: he is (section 127)
-            if (!c->police || c->roadBlock || c->crewOut || c->driver.character < 0 || c->driver.exit >= 0) continue;
+            if (!c->police || c->roadBlock || c->crewOut || c->driver.character < 0 || c->driver.exit >= 0 || c->driver.enter >= 0) continue;
             unitCar.push_back(i), unitPed.push_back(none);
             PoliceUnit u;
             for (int k = 0; k < 3; ++k) u.pos[k] = c->world.body.pos[k], u.front[k] = c->world.body.matrix[2][k];
@@ -4068,7 +4068,7 @@ private:
             u.carDisabled = c->disable.Disabled();
             u.carSlow = std::sqrt(Dot3(c->world.body.vel, c->world.body.vel)) < 0.1f;  // 0x78e9ac
             u.arrived = c->arrived;
-            u.passenger = u.twoOfficers;
+            u.passenger = u.twoOfficers && c->passenger.exit < 0;  // (section 129: not while getting out)
             units.push_back(u);
         }
         // the officers on foot (0x439430: +4 = 2)
@@ -4284,7 +4284,7 @@ private:
         }
         // officers at their door sit in again (section 127)
         for (const auto& e : peds_.entered)
-            if (!traffic_.CrewIn(e.first, e.second)) Log("Police: an officer finds his car (%d) gone", e.first);
+            if (!traffic_.CrewIn(e.car, e.character, e.pos, e.heading)) Log("Police: an officer finds his car (%d) gone", e.car);
         peds_.entered.clear();
         if (who.onFoot) foot_.pos[0] += push[0], foot_.pos[2] += push[1];
         if (trafficTicks_ % 1200 == 0 && trafficTicks_ <= 72000) {
@@ -4315,7 +4315,12 @@ private:
             // male_sedan_passenger_pose) at the passenger's seat point
             if (c->passenger.character >= 0 && c->model->data->hasPassenger) {
                 CityRenderer::PersonItem q;
-                if (drivers_.DrawPassenger(c->passenger, c->drawn, c->model->data->passenger, q.world, q.skin)) {
+                // getting out by his own door (section 129): his seat's clips
+                float out[16];
+                const bool leaving = c->passenger.exit >= 0;
+                if (leaving) traffic_.ExitFrame(*c, c->drawn, out, true);
+                if (leaving ? drivers_.DrawExit(c->passenger, kDriveSedan, out, q.world, q.skin)
+                            : drivers_.DrawPassenger(c->passenger, c->drawn, c->model->data->passenger, q.world, q.skin)) {
                     q.model = drivers_.Character(c->passenger.character).model;
                     q.shadowModel = drivers_.Character(c->passenger.character).shadowModel;
                     people.push_back(std::move(q));
@@ -4323,9 +4328,11 @@ private:
             }
             CityRenderer::PersonItem p;
             float frame[16];
-            const bool leaves = c->driver.exit >= 0;
+            const bool leaves = c->driver.exit >= 0, enters = c->driver.enter >= 0;
             if (leaves) traffic_.ExitFrame(*c, c->drawn, frame);
-            if (leaves ? !drivers_.DrawExit(c->driver, c->model->drive, frame, p.world, p.skin)
+            if (enters) traffic_.SeatFrame(*c, c->drawn, frame);  // section 129: an officer getting in
+            if (enters ? !drivers_.DrawEnter(c->driver, c->model->drive, frame, p.world, p.skin)
+                : leaves ? !drivers_.DrawExit(c->driver, c->model->drive, frame, p.world, p.skin)
                        : !drivers_.Draw(c->driver, c->model->drive, c->drawn, c->model->data->seat, p.world, p.skin)) continue;
             p.model = drivers_.Character(c->driver.character).model;
             p.shadowModel = drivers_.Character(c->driver.character).shadowModel;

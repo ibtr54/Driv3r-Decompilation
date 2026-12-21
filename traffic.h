@@ -192,6 +192,7 @@ struct TrafficCar
     bool groundStart = false; // on the roof: the way starts on the ground
     float startGround = 0;    // (0x4d2b00 -> 0x4d2ba0 with param 4 set), there
     CarDoor door;
+    CarDoor door2;          // the second officer's (0x20, the right; section 129)
 
     // Drawing: the parts in the world after Traffic::Draw.
     std::vector<float> local, worlds, dent, panel, glow;  // glow: alpha (1 but the light bar's)
@@ -274,15 +275,22 @@ public:
     void JoinChase(TrafficCar* c);
     // Section 127, the allocator's orders (0x434dd0's tail): the driver gets
     // out (brain vtbl+4: 0x4d6ae0, state 2) by a door as a civilian does, the
-    // car out of the chase and standing; the second officer gets out (in
-    // left at once: no clips of his seat). CrewIn: an officer at the driver's
-    // door sits in again (no clips): the car patrols again. False: no car.
+    // car out of the chase and standing; the second officer gets out by his
+    // own door with the clips of his seat (0x4d1370 / 0x4d2180 for seat 1:
+    // eAct_ExitVehicle_Rhs_*, no shuffle; section 129). CrewIn: an officer
+    // at the driver's door gets in (0x4cf720's clips 0x39..0x3d, as the
+    // player; open: the door hangs open, from 0x3c); seated, the car patrols
+    // again. False: no car.
     bool CrewOut(TrafficCar& c, bool driver, const TrafficPlayer& player);
-    bool CrewIn(int serial, int character);
+    bool CrewIn(int serial, int character, const float pos[3], float heading);
     TrafficCar* BySerial(int serial) const;
     // The driver's door (feet on the ground, facing the car): where an
-    // officer goes to sit in again (0x41ec70's place and heading).
+    // officer goes to sit in again (0x41ec70's place and heading): where
+    // the getting-in clips start.
     bool DoorPoint(int serial, float at[3], float& heading) const;
+    // The seat's frame for those clips (the car's axes, the seat point less
+    // OnFoot::kSeatRoot).
+    void SeatFrame(const TrafficCar& c, const float car[16], float seat[16]) const;
     int PoliceCars() const;     // the police's moving cars (not a road block's)
     int PoliceRecords() const;  // all of them (0x4395a0: at most 5)
     // The pursuit, every tick: the police allocator's orders (0x434dd0,
@@ -295,7 +303,8 @@ public:
 
     // The frame of a driver who is getting out of a car with this matrix: the
     // axes, and the place of the hips.
-    void ExitFrame(const TrafficCar& c, const float car[16], float frame[16]) const;
+    // second: the second officer's (section 129).
+    void ExitFrame(const TrafficCar& c, const float car[16], float frame[16], bool second = false) const;
 
     std::vector<std::unique_ptr<TrafficCar>> cars;
     std::vector<TrafficLeaver> left;   // since the caller last emptied it
@@ -348,9 +357,10 @@ private:
     int WantsOut(TrafficCar& c) const;  // 0x410e10: the reason, 0: none
     void Leave(TrafficCar& c, int reason, const TrafficPlayer& player);
     const char* ExitWay(TrafficCar& c, const TrafficPlayer& player);
-    bool Room(TrafficCar& c, const TrafficPlayer& player) const;  // 0x4d25b0 for driver.right
-    void StepExit(TrafficCar& c);
-    void FinishExit(TrafficCar& c);
+    bool Room(TrafficCar& c, const TrafficPlayer& player, bool second = false) const;  // 0x4d25b0
+    void StepExit(TrafficCar& c, bool second = false);
+    void FinishExit(TrafficCar& c, bool second = false);
+    void StepEnter(TrafficCar& c);
 
     RoadNetwork roads_;
     struct Bound { float centre[2], radius; };

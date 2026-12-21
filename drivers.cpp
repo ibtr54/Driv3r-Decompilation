@@ -144,7 +144,96 @@ bool Drivers::Init(const CharacterFile& file, const AnimBank& bank, const AnimLo
                     exit_[kind][right][k][s].reverse = (e->flags & kAnimReverse) != 0;
                 }
             }
+    // getting in (0x4cf720): eAct_Enter_Vehicle_ReachForDoor (0x39) ..
+    // EndGettingIn (0x3d), the male's
+    static const char* const kIn[5] = { "Enter_Vehicle_ReachForDoor", "Enter_Vehicle_OpenDoor", "Enter_Vehicle_ReadyToEnter",
+                                        "Enter_Vehicle_StartGettingIn", "Enter_Vehicle_EndGettingIn" };
+    for (int kind = 1; kind <= 4; ++kind)
+        for (int k = 0; k < 5; ++k) {
+            enter_[kind][k].assign(file.skeletons.size(), ClipBinding());
+            const AnimLookup::Entry* e = lookup.Find("male", "Default", kNames[kind], "Default", kIn[k]);
+            for (size_t s = 0; e && s < file.skeletons.size(); ++s) enter_[kind][k][s].Bind(bank.Find(e->clip), file.skeletons[s]);
+        }
     file_ = &file;
+    return true;
+}
+
+int Drivers::EnterClip(const Driver& d, int kind, int at) const
+{
+    if (!file_ || kind < 1 || kind > 4 || d.character < 0) return -1;
+    const size_t s = SkeletonOf(d);
+    for (int k = d.open ? 3 : 0; k < 5; ++k)
+        if (enter_[kind][k][s].clip && at-- == 0) return k;
+    return -1;
+}
+
+float Drivers::EnterLength(const Driver& d, int kind, int at) const
+{
+    const int k = EnterClip(d, kind, at);
+    return k < 0 ? -1.0f : enter_[kind][k][SkeletonOf(d)].clip->duration;
+}
+
+bool Drivers::EnterStart(int kind, bool open, float local[2], float* yaw) const
+{
+    if (!file_ || kind < 1 || kind > 4 || file_->skeletons.empty()) return false;
+    const Skeleton& s = file_->skeletons[0];
+    auto facing = [&](const Pose& q) {
+        float m[16];
+        ClipQuatMatrix(q.rot[0], q.pos[0], m);
+        return std::atan2(m[8], m[10]);
+    };
+    for (int k = open ? 3 : 0; k < 5; ++k) {
+        const ClipBinding& b = enter_[kind][k][0];
+        if (!b.clip) continue;
+        Pose q;
+        RestPose(s, q);
+        SamplePose(b, 0, q);
+        local[0] = q.rootPos[0], local[1] = q.rootPos[2];
+        if (yaw) {
+            *yaw = 0;
+            const ClipBinding& e = enter_[kind][4][0];
+            if (e.clip) {
+                Pose r;
+                RestPose(s, r);
+                SamplePose(e, e.clip->duration, r);
+                float a = facing(q) - facing(r);
+                while (a > 3.14159265f) a -= 6.28318531f;
+                while (a < -3.14159265f) a += 6.28318531f;
+                *yaw = a;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool Drivers::DrawEnter(const Driver& d, int kind, const float seat[16], float world[16], std::vector<float>& skin) const
+{
+    const int clip = EnterClip(d, kind, d.enter);
+    if (clip < 0) return false;
+    const size_t s = SkeletonOf(d);
+    const Skeleton& k = file_->skeletons[s];
+    if (k.bones.size() > size_t(kMaxBones)) return false;
+    const ClipBinding& b = enter_[kind][clip][s];
+    Pose p;
+    RestPose(k, p);
+    SamplePose(b, std::min(d.enterTime, b.clip->duration), p);
+    float bones[kMaxBones * 16];
+    PoseMatrices(k, p, bones);
+    // as OnFoot::Commit: the seat's frame, the root's x and z along it; at
+    // first the way from where he stood blended in
+    memcpy(world, seat, 16 * sizeof(float));
+    for (int j = 0; j < 3; ++j) world[12 + j] += p.rootPos[0] * seat[j] + p.rootPos[2] * seat[8 + j];
+    if (d.enterLeft > 0) {
+        const float a = d.enterFrom[3] * d.enterLeft, sn = std::sin(a), cs = std::cos(a);
+        for (int r = 0; r < 3; ++r) {  // the rows times HeadingMatrix(a), as onfoot.cpp's
+            const float x = world[r * 4], z = world[r * 4 + 2];
+            world[r * 4] = x * cs + z * sn, world[r * 4 + 2] = z * cs - x * sn;
+        }
+        for (int j = 0; j < 3; ++j) world[12 + j] += d.enterFrom[j] * d.enterLeft;
+    }
+    skin.resize(k.bones.size() * 16);
+    for (size_t i = 0; i < k.bones.size(); ++i) Mul(&k.bindInverse[i * 16], bones + i * 16, &skin[i * 16]);
     return true;
 }
 
@@ -158,7 +247,7 @@ int Drivers::ExitClip(const Driver& d, int at)
     // 0x4d22e9 (not in water, 0x526290): the car's up axis y < 0.5 -> 0x61,
     // 0x62, 0x63, by no side, the door left as it is
     if (d.roof) return at >= 0 && at < 3 ? 5 + at : -1;
-    if (d.right && at-- == 0) return 0;
+    if (d.right && !d.own && at-- == 0) return 0;
     if (at == 0) return 1;
     if (!d.door) return at == 1 ? 4 : -1;
     return at == 1 ? 2 : at == 2 ? 3 : -1;
@@ -225,7 +314,7 @@ bool Drivers::DrawExit(const Driver& d, int kind, const float frame[16], float w
     RestPose(k, p);
     SamplePose(part->clip, part->reverse ? length - t : t, p);
     const float fade = 0.15f;  // stand-in, as onfoot.cpp
-    const ClipBinding& seated = clips_[kind][0][SkeletonOf(d)].pose;
+    const ClipBinding& seated = d.own && SkeletonOf(d) < passenger_.size() ? passenger_[SkeletonOf(d)] : clips_[kind][0][SkeletonOf(d)].pose;
     if (d.exit == 0 && seated.clip && t < fade) {
         Pose q;
         RestPose(k, q);

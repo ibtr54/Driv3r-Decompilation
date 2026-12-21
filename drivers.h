@@ -30,7 +30,18 @@ struct Driver
     int exit = -1;         // getting out: which clip of the sequence; -1: not
     bool right = false, door = true;  // by the right side; there is a door to shut
     bool roof = false;     // crawls out of a car on its roof (0x61, 0x62, 0x63)
+    // already in the seat of its side (0x4d2180's param_4: the seat is the
+    // one sat in, +0x10 == +0x12c): no shuffle. A police car's second
+    // officer (section 129), whose clips are eADrive_Passenger_Sedan's.
+    bool own = false;
     float exitTime = 0;    // in that clip, seconds
+    // Getting in (0x4cf720, section 129): which clip of 0x39..0x3d (0
+    // Enter_Vehicle_ReachForDoor .. 4 EndGettingIn; an open door starts at
+    // 3, 0x3c); -1: not. enterFrom: where he stood and his heading less the
+    // seat's, blended away in the first 0.3 s (as onfoot.cpp's).
+    int enter = -1;
+    bool open = false;
+    float enterTime = 0, enterFrom[4] = {}, enterLeft = 0;
     // 0x4c8fe0, every 4th tick. angle: the car's steering in radians (right
     // +); speed along its nose; drive: the control (negative: reverse).
     void Tick(float angle, float speed, float drive, bool grounded);
@@ -71,12 +82,26 @@ public:
     // frame: the axes, and the place of the hips.
     bool DrawExit(const Driver& d, int kind, const float frame[16], float world[16], std::vector<float>& skin) const;
 
+    // Getting in (0x4cf720; the player's too, onfoot.cpp BeginEnter): the
+    // clip at a place of the sequence (0x39 + it), -1: the end. Clips the
+    // seat kind lacks (BLOCK) are passed over.
+    int EnterClip(const Driver& d, int kind, int at) const;
+    float EnterLength(const Driver& d, int kind, int at) const;  // seconds; < 0: none
+    // Where the first clip starts, in the seat's frame (x, z), as
+    // OnFoot::DoorPoint, and the way the root faces then less the way it
+    // faces seated at the end (radians, about up). False: no clip.
+    bool EnterStart(int kind, bool open, float local[2], float* yaw = nullptr) const;
+    // seat: the seat's frame (the car's axes, at the seat point less
+    // OnFoot::kSeatRoot); the clips' root moves the person in it.
+    bool DrawEnter(const Driver& d, int kind, const float seat[16], float world[16], std::vector<float>& skin) const;
+
 private:
     int PickFlags(uint32_t mask, uint32_t random) const;  // 0x4c6f30 / 0x4c7050
     struct ExitPart { ClipBinding clip; bool reverse = false; };
     const ExitPart* PartOf(const Driver& d, int kind, int at) const;
     size_t SkeletonOf(const Driver& d) const;
     std::vector<ExitPart> exit_[5][2][8];  // [kind][right][clip], per skeleton
+    std::vector<ClipBinding> enter_[5][5];  // [kind][0x39 + clip], per skeleton
     struct Clips { ClipBinding pose, steer; };
     const CharacterFile* file_ = nullptr;
     std::vector<Clips> clips_[5][2];  // [kind][reverse], per skeleton

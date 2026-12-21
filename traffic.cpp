@@ -133,7 +133,8 @@ int TrafficCar::DrawPartOfRecord(int record) const
 void TrafficCar::Place(float f)
 {
     const VehicleData& v = *model->data;
-    for (size_t i = 0; i < v.bodyParts.size(); ++i) door.Local(v, v.bodyParts[i], &local[i * 16]);
+    for (size_t i = 0; i < v.bodyParts.size(); ++i)
+        if (!door.Local(v, v.bodyParts[i], &local[i * 16])) door2.Local(v, v.bodyParts[i], &local[i * 16]);
     const size_t wheel0 = v.body.size(), rim0 = v.rim >= 0 ? wheel0 + v.wheels.size() : 0;
     float body[16];
     BlendBodyMatrix(&world.car.OF(0xac0), &world.body.matrix[0][0], f, body);
@@ -2417,6 +2418,9 @@ TrafficCar* Traffic::BySerial(int serial) const
 bool Traffic::CrewOut(TrafficCar& c, bool driver, const TrafficPlayer& player)
 {
     const char* what = nullptr;
+    // the exit's tick 0x4d1370 refuses above 0.8 m/s, for every seat (the
+    // order comes again: section 129)
+    if (std::sqrt(Dot3(c.world.body.vel, c.world.body.vel)) > 0.8f) return false;
     if (driver) {
         Driver& d = c.driver;
         if (c.crewOut || d.character < 0 || d.dead || d.exit >= 0 || !drivers) return false;
@@ -2441,25 +2445,29 @@ bool Traffic::CrewOut(TrafficCar& c, bool driver, const TrafficPlayer& player)
             what = how;
         }
     } else {
+        // section 129: the second officer (seat 1) by his own door, the
+        // right (0x4d2180: door 0x20 for seat 1; seat == the seat sat in, so
+        // no shuffle: eAct_ExitVehicle_Rhs_Start, _Reach_Door, _Close_Door,
+        // or _No_Door, of eADrive_Passenger_Sedan); the room as the driver's
+        // (0x4d25b0). On its roof: none (a stand-in: the crawl from his seat)
         Driver& s = c.passenger;
-        if (s.character < 0 || s.dead) return false;
-        // his seat's side (the driver's other side), on the ground beside the
-        // car, facing away from it (stand-in: no clips of his own)
-        const float* b = &c.world.body.matrix[0][0];
-        const float side = c.model->data->seat[0] < 0 ? 1.0f : -1.0f;
-        const float out = c.model->half[0] + 0.6f;
-        TrafficLeaver l;
-        l.character = s.character;
-        for (int k = 0; k < 3; ++k) l.pos[k] = b[12 + k] + b[k] * side * out;
-        const float start[3] = { l.pos[0], l.pos[1] + 2.0f, l.pos[2] }, down[3] = { 0, -1, 0 };
-        CollisionWorld::Hit hit;
-        if (collision && collision->Cast(ground, start, down, 5.0f, hit)) l.pos[1] = start[1] - hit.distance;
-        l.heading = std::atan2(b[0] * side, b[2] * side);
-        l.officer = 4;
-        l.car = c.serial;
-        left.push_back(l);
-        c.passenger = Driver();
-        what = "the second officer gets out";
+        if (s.character < 0 || s.dead || s.exit >= 0 || !drivers || !c.model->data->hasPassenger) return false;
+        const VehicleData& v = *c.model->data;
+        s.right = s.own = true;
+        s.roof = false;
+        c.door2 = CarDoor::Find(v, CarDoor::kRight);
+        s.door = c.door2.Open(v, c.world.damage.records) <= kDoorGone;
+        if (!s.door) c.door2 = CarDoor();
+        bool whole = c.world.body.matrix[1][1] >= 0.5f;
+        for (int k = 0; whole && Drivers::ExitClip(s, k) >= 0; ++k) whole = drivers->ExitLength(s, kDriveSedan, k) > 0;
+        if (!whole || !Room(c, player, true)) {
+            c.door2 = CarDoor();
+            what = "the second officer finds no way out";
+        } else {
+            s.exit = 0;
+            s.exitTime = 0;
+            what = s.door ? "the second officer gets out by the right side" : "the second officer gets out by the right side, without a door";
+        }
     }
     if (log)
         log("Police: car (vehicle %d) at (%.1f %.1f): %s%s", c.model->data->id, c.world.body.pos[0], c.world.body.pos[2],
@@ -2467,17 +2475,35 @@ bool Traffic::CrewOut(TrafficCar& c, bool driver, const TrafficPlayer& player)
     return c.crewOut || !driver;
 }
 
-bool Traffic::CrewIn(int serial, int character)
+bool Traffic::CrewIn(int serial, int character, const float pos[3], float heading)
 {
     TrafficCar* c = BySerial(serial);
     if (!c || !c->crewOut || c->driver.character >= 0 || c->driver.exit >= 0) return false;
+    const VehicleData& v = *c->model->data;
     c->driver = Driver();
-    c->driver.character = character;
-    c->crewOut = false;
-    c->handbrake = false;
-    c->mode = 5;
-    if (log) log("Police: an officer sits in his car (vehicle %d) at (%.1f %.1f) again", c->model->data->id, c->world.body.pos[0],
-                 c->world.body.pos[2]);
+    Driver& d = c->driver;
+    d.character = character;
+    // 0x4cf720: the door hung open (beyond 0.3, 0x78ea00) or gone: from 0x3c
+    c->door = CarDoor::Find(v, CarDoor::kLeft);
+    d.open = c->door.Open(v, c->world.damage.records) > kDoorGone;
+    if (d.open) c->door = CarDoor();
+    d.enter = 0;
+    d.enterTime = 0;
+    // where he stood and his heading, less the clips' start (blended away)
+    float seat[16], local[2] = { 0.77f, -0.66f }, yaw = 0;
+    SeatFrame(*c, &c->world.body.matrix[0][0], seat);
+    if (drivers) drivers->EnterStart(c->model->drive, d.open, local, &yaw);
+    for (int k = 0; k < 3; ++k) d.enterFrom[k] = pos[k] - (seat[12 + k] + local[0] * seat[k] + local[1] * seat[8 + k]);
+    d.enterFrom[1] = 0;  // the clips keep their own height
+    float turn = heading - std::atan2(seat[8], seat[10]) - yaw;
+    while (turn > kPi) turn -= 2 * kPi;
+    while (turn < -kPi) turn += 2 * kPi;
+    d.enterFrom[3] = turn;
+    d.enterLeft = 1;
+    if (!drivers || drivers->EnterClip(d, c->model->drive, 0) < 0) d.enter = 99;  // no clips: in at once
+    if (log)
+        log("Police: an officer gets into his car (vehicle %d)%s, %.2f m and %.2f rad off the clips' start", v.id,
+            d.open ? " by the open door" : "", std::sqrt(Dot3(d.enterFrom, d.enterFrom)), turn);
     return true;
 }
 
@@ -2485,15 +2511,19 @@ bool Traffic::DoorPoint(int serial, float at[3], float& heading) const
 {
     const TrafficCar* c = BySerial(serial);
     if (!c) return false;
+    // section 129: the getting-in clips' start in the seat's frame (as
+    // OnFoot::DoorPoint), facing along the car as they begin
     const float* b = &c->world.body.matrix[0][0];
-    const float* seat = c->model->data->seat;
-    const float side = seat[0] < 0 ? -1.0f : 1.0f;
-    const float out = c->model->half[0] + 0.6f;
-    for (int k = 0; k < 3; ++k) at[k] = b[12 + k] + b[k] * side * out + b[8 + k] * seat[2];
+    float seat[16], local[2] = { 0.77f, -0.66f }, yaw = 0;
+    SeatFrame(*c, b, seat);
+    const VehicleData& v = *c->model->data;
+    const CarDoor door = CarDoor::Find(v, CarDoor::kLeft);
+    if (drivers) drivers->EnterStart(c->model->drive, door.Open(v, c->world.damage.records) > kDoorGone, local, &yaw);
+    for (int k = 0; k < 3; ++k) at[k] = seat[12 + k] + local[0] * seat[k] + local[1] * seat[8 + k];
     const float start[3] = { at[0], at[1] + 2.0f, at[2] }, down[3] = { 0, -1, 0 };
     CollisionWorld::Hit hit;
     if (collision && collision->Cast(ground, start, down, 5.0f, hit)) at[1] = start[1] - hit.distance;
-    heading = std::atan2(-b[0] * side, -b[2] * side);
+    heading = std::atan2(seat[8], seat[10]) + yaw;
     return true;
 }
 
@@ -2501,12 +2531,14 @@ bool Traffic::DoorPoint(int serial, float at[3], float& heading) const
 // how much of the car's lean is lost and of exitShift added. On the roof
 // the way starts on the ground below the seat and the axes are level from
 // the start (0x4d2ba0 with param 4: no lean to lose).
-static void ExitPlace(const TrafficCar& c, const float car[16], const float path[3], float k, float frame[16])
+static void ExitPlace(const TrafficCar& c, const float car[16], const float path[3], float k, float frame[16],
+                      bool second = false)
 {
-    const float* s = c.model->data->seat;
+    // the second officer from his own seat (section 129)
+    const float* s = second ? c.model->data->passenger : c.model->data->seat;
     const float heading = std::atan2(car[8], car[10]), sn = std::sin(heading), cs = std::cos(heading);
     for (int j = 0; j < 3; ++j) frame[12 + j] = car[12 + j] + s[0] * car[j] + s[1] * car[4 + j] + s[2] * car[8 + j];
-    if (c.driver.roof) {
+    if (!second && c.driver.roof) {
         if (c.groundStart) frame[13] = c.startGround;
         k = 1.0f;
     }
@@ -2598,24 +2630,26 @@ bool Traffic::RoofRoom(const float car[16], const float seat[3], float groundY, 
 // the door. (Rays and boxes in place of the game's shapes.) The place
 // (0x50d4f0) is a fixed one beside the seat and only looked at: nobody is led
 // to it.
-bool Traffic::Room(TrafficCar& c, const TrafficPlayer& player) const
+bool Traffic::Room(TrafficCar& c, const TrafficPlayer& player, bool second) const
 {
     if (!collision) return false;
+    const Driver& who = second ? c.passenger : c.driver;
+    const int kind = second ? int(kDriveSedan) : c.model->drive;  // eADrive_Passenger_Sedan's clips
     int last = 0;
-    while (Drivers::ExitClip(c.driver, last + 1) >= 0) ++last;
+    while (Drivers::ExitClip(who, last + 1) >= 0) ++last;
     const VehicleData& v = *c.model->data;
-    const bool right = c.driver.right;
+    const bool right = who.right;
     float across[3], path[3], frame[16];
     Across(v, across);
     c.exitShift = 0;
     const float* b = &c.world.body.matrix[0][0];
-    drivers->ExitPath(c.driver, c.model->drive, across, last, 1e9f, path);
+    drivers->ExitPath(who, kind, across, last, 1e9f, path);
     // where the clips end: their height comes from the ground there
-    const float height = drivers->ExitHeight(c.driver, c.model->drive);
+    const float height = drivers->ExitHeight(who, kind);
     const float down[3] = { 0, -1, 0 };
     CollisionWorld::Hit h;
     c.groundStart = false;
-    if (c.driver.roof) {
+    if (!second && c.driver.roof) {
         // 0x4d25b0 / 0x4d2b00: the ground below the person in the seat, a
         // ray of 100 m (mask 0x17f); none: no way out
         float at[3];
@@ -2624,8 +2658,8 @@ bool Traffic::Room(TrafficCar& c, const TrafficPlayer& player) const
         c.groundStart = true;
         c.startGround = at[1] - h.distance;
     }
-    ExitPlace(c, b, path, 1.0f, frame);
-    if (c.driver.roof) {
+    ExitPlace(c, b, path, 1.0f, frame, second);
+    if (!second && c.driver.roof) {
         // the clips' end onto the ground where it is found (else as they are)
         if (collision->Cast(ground, frame + 12, down, height + 1.5f, h)) c.exitShift = height - h.distance;
         float seatAt[3], place[3];
@@ -2688,52 +2722,98 @@ bool Traffic::Room(TrafficCar& c, const TrafficPlayer& player) const
 // 0x4d2ba0: all the clips but the first keep their own heights above the
 // ground at the end; what the seat is off is made up for during the first.
 // (Evenly, and the lean with it: stand-ins.)
-void Traffic::ExitFrame(const TrafficCar& c, const float car[16], float frame[16]) const
+void Traffic::ExitFrame(const TrafficCar& c, const float car[16], float frame[16], bool second) const
 {
-    const Driver& d = c.driver;
-    const float length = drivers->ExitLength(d, c.model->drive, 0);
+    const Driver& d = second ? c.passenger : c.driver;
+    const int kind = second ? int(kDriveSedan) : c.model->drive;
+    const float length = drivers->ExitLength(d, kind, 0);
     float across[3], path[3];
     Across(*c.model->data, across);
-    drivers->ExitPath(d, c.model->drive, across, d.exit, d.exitTime, path);
-    ExitPlace(c, car, path, d.exit > 0 || length <= 0 ? 1.0f : Clamp(d.exitTime / length, 0.0f, 1.0f), frame);
+    drivers->ExitPath(d, kind, across, d.exit, d.exitTime, path);
+    ExitPlace(c, car, path, d.exit > 0 || length <= 0 ? 1.0f : Clamp(d.exitTime / length, 0.0f, 1.0f), frame, second);
 }
 
-void Traffic::StepExit(TrafficCar& c)
+void Traffic::StepExit(TrafficCar& c, bool second)
 {
-    Driver& d = c.driver;
+    Driver& d = second ? c.passenger : c.driver;
+    CarDoor& door = second ? c.door2 : c.door;
+    const int kind = second ? int(kDriveSedan) : c.model->drive;
     if (d.exitTime == 0) {  // a clip begins
         const int clip = Drivers::ExitClip(d, d.exit);
-        if (clip == 1) c.door.Clip(d.right ? 0x55 : 0x43);
-        if (clip == 3) c.door.Clip(d.right ? 0x57 : 0x45);
+        if (clip == 1) door.Clip(d.right ? 0x55 : 0x43);
+        if (clip == 3) door.Clip(d.right ? 0x57 : 0x45);
         // 0x4d1e3e: the opening sound with the door, unless it is missing or
-        // open (then c.door has no part)
-        if (clip == 1 && c.door.part >= 0 && doorSound) doorSound(c, false);
+        // open (then the door has no part)
+        if (clip == 1 && door.part >= 0 && doorSound) doorSound(c, false);
     }
     d.exitTime += 1.0f / 120.0f;
-    if (d.exitTime < drivers->ExitLength(d, c.model->drive, d.exit)) return;
+    if (d.exitTime < drivers->ExitLength(d, kind, d.exit)) return;
     // 0x4d1f7d: the slam when 0x45 / 0x57 ends
     if (Drivers::ExitClip(d, d.exit) == 3 && doorSound) doorSound(c, true);
     if (Drivers::ExitClip(d, d.exit + 1) < 0) {
-        FinishExit(c);
+        FinishExit(c, second);
         return;
     }
     ++d.exit;
     d.exitTime = 0;
 }
 
-void Traffic::FinishExit(TrafficCar& c)
+void Traffic::FinishExit(TrafficCar& c, bool second)
 {
+    Driver& d = second ? c.passenger : c.driver;
     float frame[16];
-    ExitFrame(c, &c.world.body.matrix[0][0], frame);
+    ExitFrame(c, &c.world.body.matrix[0][0], frame, second);
     TrafficLeaver l;
-    l.character = c.driver.character;
-    l.dead = c.driver.dead;
+    l.character = d.character;
+    l.dead = d.dead;
     for (int k = 0; k < 3; ++k) l.pos[k] = frame[12 + k];
-    l.pos[1] -= drivers->ExitHeight(c.driver, c.model->drive);
+    l.pos[1] -= drivers->ExitHeight(d, second ? int(kDriveSedan) : c.model->drive);
     l.heading = std::atan2(frame[8], frame[10]);
-    if (c.police) l.officer = 3, l.car = c.serial;  // section 127: the driver, personality 3
+    // section 127: the driver, personality 3; the second officer 4
+    if (c.police) l.officer = second ? 4 : 3, l.car = c.serial;
     left.push_back(l);
-    c.driver = Driver();
+    if (log && second)
+        log("Police: car (vehicle %d): the second officer is out at (%.1f %.2f %.1f)", c.model->data->id, l.pos[0], l.pos[1],
+            l.pos[2]);
+    d = Driver();
+}
+
+// 0x4cf720's sequence for an officer at his door (section 129): each clip
+// to its end; the door opens with 0x3a and shuts with 0x3d (0x4cfa70), the
+// opening sound with 0x3a, the slam when 0x3d ends (0x4cfa13). Seated, the
+// car patrols again.
+void Traffic::StepEnter(TrafficCar& c)
+{
+    Driver& d = c.driver;
+    const int kind = c.model->drive;
+    const int clip = drivers->EnterClip(d, kind, d.enter);
+    if (d.enterTime == 0) {
+        if (clip == 1 || clip == 4) c.door.Clip(0x39 + clip);
+        if (clip == 1 && c.door.part >= 0 && doorSound) doorSound(c, false);
+    }
+    d.enterTime += 1.0f / 120.0f;
+    d.enterLeft = std::max(0.0f, d.enterLeft - 1.0f / 120.0f / 0.3f);
+    if (clip >= 0 && d.enterTime < drivers->EnterLength(d, kind, d.enter)) return;
+    if (clip == 4 && doorSound) doorSound(c, true);
+    if (clip >= 0 && drivers->EnterClip(d, kind, d.enter + 1) >= 0) {
+        ++d.enter;
+        d.enterTime = 0;
+        return;
+    }
+    d.enter = -1;
+    c.crewOut = false;
+    c.handbrake = false;
+    c.mode = 5;
+    if (log) log("Police: an officer sits in his car (vehicle %d) at (%.1f %.1f) again", c.model->data->id, c.world.body.pos[0],
+                 c.world.body.pos[2]);
+}
+
+void Traffic::SeatFrame(const TrafficCar& c, const float car[16], float seat[16]) const
+{
+    memcpy(seat, car, 16 * sizeof(float));
+    const float* s = c.model->data->seat;
+    const float y = s[1] - 0.57f;  // OnFoot::kSeatRoot
+    for (int k = 0; k < 3; ++k) seat[12 + k] = car[12 + k] + s[0] * car[k] + y * car[4 + k] + s[2] * car[8 + k];
 }
 
 void Traffic::Step(const float eye[3], const TrafficPlayer& player)
@@ -2840,8 +2920,12 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
         c.world.Step(c.controls, c.handbrake);
         c.world.onPairs = nullptr;
         c.door.Tick();
+        c.door2.Tick();
+        if (c.passenger.exit >= 0) StepExit(c, true);
         if (c.driver.exit >= 0) {
             StepExit(c);
+        } else if (c.driver.enter >= 0) {
+            StepEnter(c);
         } else if (c.driver.character >= 0) {
             bool grounded = false;
             for (float x : c.world.wheelVis.compression) grounded = grounded || x > 0;

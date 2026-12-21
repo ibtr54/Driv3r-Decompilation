@@ -901,7 +901,7 @@ bool Pedestrians::ToDoor(Pedestrian& p, float out[2])
         return true;
     }
     p.entering = false;
-    entered.emplace_back(p.car, p.character);
+    entered.push_back({ p.car, p.character, { p.pos[0], p.pos[1], p.pos[2] }, p.heading });
     p.car = -2;  // gone (Step removes him)
     return true;
 }

@@ -173,9 +173,10 @@ public:
     void AddOfficer(const TrafficLeaver& l, int gun);
     // The allocator's order back into the car (0x434dd0's tail): to the door.
     void Enter(size_t i, const float door[3], float heading);
-    // Officers who reached their door this tick (car serial, character): the
-    // caller seats them (Traffic::CrewIn); they are gone from people.
-    std::vector<std::pair<int, int>> entered;
+    // Officers who reached their door this tick: the caller starts their
+    // getting in (Traffic::CrewIn); they are gone from people.
+    struct Entered { int car, character; float pos[3], heading; };
+    std::vector<Entered> entered;
     // Somebody (not dead) within this distance.
     bool Near(const float at[3], float distance) const;
     // 0x41a820: a shot from here: all within 32 m look around.
