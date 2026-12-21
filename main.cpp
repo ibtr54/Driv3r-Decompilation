@@ -4048,18 +4048,42 @@ private:
     {
         if (!traffic_.Active()) return;
         std::vector<PoliceUnit> units;
-        std::vector<size_t> unitCar;  // each unit's place in the traffic list
+        const size_t none = size_t(-1);
+        std::vector<size_t> unitCar, unitPed;  // each unit's place in the traffic list or among the people
         for (size_t i = 0; i < traffic_.cars.size(); ++i) {
             const auto& c = traffic_.cars[i];
-            if (!c->police || c->roadBlock) continue;  // a road block's car has no officers in it
-            unitCar.push_back(i);
+            // a road block's car has no officers in it; one whose driver is
+            // out (or getting out) is no unit: he is (section 127)
+            if (!c->police || c->roadBlock || c->crewOut || c->driver.character < 0 || c->driver.exit >= 0) continue;
+            unitCar.push_back(i), unitPed.push_back(none);
             PoliceUnit u;
             for (int k = 0; k < 3; ++k) u.pos[k] = c->world.body.pos[k], u.front[k] = c->world.body.matrix[2][k];
             // state 3 (0x434292): a dead or gone driver; the chase's own
             // lookup (0x424ea0); the car record's second officer
             u.available = !c->dead && !c->parked && !c->abandoned;
             u.chasing = c->mode == 3;
-            u.twoOfficers = c->passenger.character >= 0;
+            u.twoOfficers = c->passenger.character >= 0 && !c->passenger.dead;
+            u.mayDrive = u.hasCar = true;
+            u.carDisabled = c->disable.Disabled();
+            u.carSlow = std::sqrt(Dot3(c->world.body.vel, c->world.body.vel)) < 0.1f;  // 0x78e9ac
+            u.arrived = c->arrived;
+            u.passenger = u.twoOfficers;
+            units.push_back(u);
+        }
+        // the officers on foot (0x439430: +4 = 2)
+        for (size_t i = 0; i < peds_.people.size(); ++i) {
+            const Pedestrian& o = peds_.people[i];
+            if (!o.officer || o.state == Pedestrian::State::Dead || o.car == -2) continue;
+            unitCar.push_back(none), unitPed.push_back(i);
+            PoliceUnit u;
+            memcpy(u.pos, o.pos, sizeof(u.pos));
+            u.front[0] = std::sin(o.heading), u.front[1] = 0, u.front[2] = std::cos(o.heading);
+            u.onFoot = true;
+            u.mayDrive = o.officer == 3;  // +8 clear: a car's driver
+            const TrafficCar* car = o.car >= 0 ? traffic_.BySerial(o.car) : nullptr;
+            u.hasCar = car != nullptr;
+            u.carDisabled = car && car->disable.Disabled();
+            u.gettingIn = o.entering;
             units.push_back(u);
         }
         const TrafficPlayer p = TrafficSees();
@@ -4079,12 +4103,36 @@ private:
         float ahead[2] = { front[0], front[2] };
         const float al = std::sqrt(ahead[0] * ahead[0] + ahead[1] * ahead[1]);
         if (al > 0) ahead[0] /= al, ahead[1] /= al;
+        // the player's car out of action (0x4f6500's clocks, section 127)
+        if (carOn_) {
+            bool down = false;
+            for (float x : world_.wheelVis.compression) down = down || x > 0;
+            playerDisable_.Tick(carBody_.matrix[1][1], down, std::sqrt(Dot3(carBody_.vel, carBody_.vel)));
+        }
+        police_.TargetState(!inCar, inCar && !playerDisable_.Disabled());
         const int send = police_.Tick(at, inCar, p.armed, units, traffic_.PoliceCars(), speed, front, vel);
         if (send == Police::kSendPatrol) {
             traffic_.SendPolice(at, ahead, vel, police_.ViewDrift(), p, false);
         } else if (send == Police::kSendChaser || send == Police::kSendRoadBlock) {
-            if (send != Police::kSendRoadBlock || !traffic_.RoadBlock(at, ahead, p))
-                traffic_.SendPolice(at, ahead, vel, police_.ViewDrift(), p, true);
+            int officers = 0;
+            const bool block = send == Police::kSendRoadBlock && traffic_.RoadBlock(at, ahead, p, officers);
+            for (int k = 0; k < officers; ++k) police_.OfficerPlaced();
+            if (!block) traffic_.SendPolice(at, ahead, vel, police_.ViewDrift(), p, true);
+        }
+        // the allocator's tail (0x434dd0, section 127): out of the car, or
+        // back into it
+        for (size_t u = 0; u < units.size(); ++u) {
+            const int a = units[u].action;
+            if (a == PoliceUnit::kOut || a == PoliceUnit::kSecondOut) {
+                if (unitCar[u] != none) traffic_.CrewOut(*traffic_.cars[unitCar[u]], a == PoliceUnit::kOut, p);
+            } else if (a == PoliceUnit::kGetIn && unitPed[u] != none) {
+                float door[3], heading;
+                if (traffic_.DoorPoint(peds_.people[unitPed[u]].car, door, heading)) {
+                    peds_.Enter(unitPed[u], door, heading);
+                    Log("Police: an officer goes back to his car, the player %.0f m away",
+                        std::sqrt((at[0] - door[0]) * (at[0] - door[0]) + (at[2] - door[2]) * (at[2] - door[2])));
+                }
+            }
         }
         // the target's heading and speed for the goal's sectors (0x42a2f0)
         const float targetHeading = std::atan2(front[0], front[2]);
@@ -4092,7 +4140,8 @@ private:
         // the allocator's orders, by the cars' places in the traffic list (a
         // patrol car sent this tick is not a unit yet)
         std::vector<int> order(traffic_.cars.size(), 0);
-        for (size_t u = 0; u < units.size(); ++u) order[unitCar[u]] = units[u].order;
+        for (size_t u = 0; u < units.size(); ++u)
+            if (unitCar[u] != none && unitCar[u] < order.size()) order[unitCar[u]] = units[u].order;
         traffic_.Pursuit(at, targetHeading, targetSpeed, order);
     }
     TrafficPlayer TrafficSees()
@@ -4191,7 +4240,10 @@ private:
     }
     void StepPeople(const float* eye)
     {
-        for (const TrafficLeaver& l : traffic_.left) peds_.Add(l.character, l.pos, l.heading, l.dead);
+        for (const TrafficLeaver& l : traffic_.left) {
+            if (l.officer) peds_.AddOfficer(l);
+            else peds_.Add(l.character, l.pos, l.heading, l.dead);
+        }
         traffic_.left.clear();
         if (!peds_.Active()) return;
         std::vector<PedVehicle> cars;
@@ -4208,8 +4260,13 @@ private:
         who.armed = who.onFoot && foot_.gun >= 0;
         who.dead = foot_.dead;
         for (int k = 0; k < 3; ++k) who.pos[k] = footOn_ ? foot_.pos[k] : startEye_[k];
+        who.felony = police_.Felony();
         float push[2];
         peds_.Step(eye, cars, who, push);
+        // officers at their door sit in again (section 127)
+        for (const auto& e : peds_.entered)
+            if (!traffic_.CrewIn(e.first, e.second)) Log("Police: an officer finds his car (%d) gone", e.first);
+        peds_.entered.clear();
         if (who.onFoot) foot_.pos[0] += push[0], foot_.pos[2] += push[1];
         if (trafficTicks_ % 1200 == 0 && trafficTicks_ <= 72000) {
             int walk = 0, run = 0, dead = 0;
@@ -4795,6 +4852,7 @@ private:
     CarDoor carDoor_;              // the driver's (doors.h)
     CarSounds carSounds_;          // door sounds (carsound.h)
     Police police_;                // felony and patrol cars (police.h)
+    DisableClock playerDisable_;   // the player's car out of action (traffic.h, section 127)
     Hud hud_;                      // the bars at the top left (hud.h)
     int bulletDriver_ = 0;         // BulletCar: 1 a driver was hit, 2 a police car's
     float roofGround_ = 0;         // crawling out of a car on its roof: the ground's height

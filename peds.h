@@ -44,6 +44,7 @@ struct PedPlayer
 {
     bool onFoot = false, armed = false, dead = false;
     float pos[3] = {};  // the feet
+    float felony = 0;   // the police's (0x8ac320 vtbl+0x54), section 127
 };
 
 struct Pedestrian
@@ -91,6 +92,17 @@ struct Pedestrian
     bool flees = false;
     float fleeDir[2] = {};
 
+    // A police officer (section 127): his personality (3 a car's driver, 4
+    // the second officer or one at a road block), his car (Traffic serial,
+    // -1 none); the target the choice gave him (0x41a510: the player, +0x3e8
+    // / +0x3ec); type 5's errand back to the driver's door (0x41ec70).
+    int officer = 0, car = -1;
+    bool hasTarget = false;
+    bool entering = false;
+    float door[3] = {}, doorHeading = 0;
+    float face = 0;
+    bool facing = false;        // type 0 / 5 turn him this tick (0x41c890 param_2)
+
     float velocity[3] = {};     // thrown or falling
     Play body, from, hit;       // from: the clip it fades out of
     float fade = 1;
@@ -119,6 +131,14 @@ public:
     // 0x41a240, 0x4ca9f0: a driver who has got out runs along the nearest
     // footpath.
     void Add(int character, const float feet[3], float heading, bool dead);
+    // 0x439790 / 0x4396c0 (section 127): a police officer on foot, from his
+    // car or at a road block.
+    void AddOfficer(const TrafficLeaver& l);
+    // The allocator's order back into the car (0x434dd0's tail): to the door.
+    void Enter(size_t i, const float door[3], float heading);
+    // Officers who reached their door this tick (car serial, character): the
+    // caller seats them (Traffic::CrewIn); they are gone from people.
+    std::vector<std::pair<int, int>> entered;
     // Somebody (not dead) within this distance.
     bool Near(const float at[3], float distance) const;
     // 0x41a820: a shot from here: all within 32 m look around.
@@ -150,6 +170,11 @@ private:
     bool Flee(Pedestrian& p, const PedPlayer& player, float out[2]);
     bool Apart(const Pedestrian& p, const PedPlayer& player, float out[2]) const;
     void Follow(Pedestrian& p, float out[2]);
+    bool NearestPath(Pedestrian& p, float& distance);
+    void OfficerWish(Pedestrian& p, const std::vector<PedVehicle>& cars, const PedPlayer& player, float out[2]);
+    bool Seek(Pedestrian& p, const float at[3], float stop, float slow, bool face, float out[2]);
+    bool ToDoor(Pedestrian& p, float out[2]);
+    void Choose(const PedPlayer& player);
     void Move(Pedestrian& p, const float wish[2]);
     void Collide(Pedestrian& p, const std::vector<PedVehicle>& cars);
     bool Ground(const Pedestrian& p, float& height) const;

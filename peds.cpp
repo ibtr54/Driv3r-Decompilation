@@ -226,9 +226,24 @@ void Pedestrians::Add(int character, const float feet[3], float heading, bool de
     // 0x41a2b0 looks round for the seated drivers as well, so one who gets
     // out knows of a gun from the first tick.
     p.alert = p.look = true;
-    // 0x4121a0 with kind 1
-    const float here[2] = { feet[0], feet[2] };
     float least = 0;
+    if (!NearestPath(p, least)) return;
+    Play(p, kActIdleP, "Idle");
+    p.fade = 1;
+    if (dead) Die(p, kActDie);
+    people.push_back(p);
+    if (log)
+        log("People: a driver (character %d) stands at (%.1f %.2f %.1f)%s, path %d is %.1f m away", character, p.pos[0], p.pos[1],
+            p.pos[2], dead ? ", dead" : "", p.ref, std::sqrt(least));
+}
+
+// 0x4121a0 with kind 1: the nearest footpath; the end it is taken from by
+// chance (0x41f1e0). distance: squared.
+bool Pedestrians::NearestPath(Pedestrian& p, float& least)
+{
+    const float here[2] = { p.pos[0], p.pos[2] };
+    p.ref = -1;
+    least = 0;
     for (size_t r = 0; r < bounds_.size(); ++r) {
         if (bounds_[r].radius < 0) continue;
         const float off = std::sqrt(Length2(bounds_[r].centre[0] - here[0], bounds_[r].centre[1] - here[1])) - bounds_[r].radius;
@@ -240,15 +255,44 @@ void Pedestrians::Add(int character, const float feet[3], float heading, bool de
             if (p.ref < 0 || d2 < least) least = d2, p.ref = ref;
         }
     }
-    if (p.ref < 0) return;
-    p.entered = int(random_.Next() & 1);  // 0x41f1e0
+    if (p.ref < 0) return false;
+    p.entered = int(random_.Next() & 1);
+    p.correcting = true, p.count = 0;
+    return true;
+}
+
+void Pedestrians::AddOfficer(const TrafficLeaver& l)
+{
+    if (!active_ || l.character < 0 || size_t(l.character) >= file_->characters.size()) return;
+    Pedestrian p;
+    p.character = l.character;
+    p.driver = true;  // not one of the 8
+    p.officer = l.officer;
+    p.car = l.car;
+    for (int k = 0; k < 3; ++k) p.pos[k] = p.before[k] = l.pos[k];
+    p.heading = p.before[3] = l.heading;
+    // 0x439790 / 0x439430: alert (the behaviour entry's +0xc = -1): he sees
+    // all around; the mover's numbers are the character's (here the
+    // civilians' 2 and 2; 0x4bc910's run speed +0x1790 taken as 5)
+    p.alert = p.look = true;
+    float height;
+    if (Ground(p, height)) p.pos[1] = p.before[1] = height;
     Play(p, kActIdleP, "Idle");
     p.fade = 1;
-    if (dead) Die(p, kActDie);
+    if (l.dead) Die(p, kActDie);
     people.push_back(p);
     if (log)
-        log("People: a driver (character %d) stands at (%.1f %.2f %.1f)%s, path %d is %.1f m away", character, p.pos[0], p.pos[1],
-            p.pos[2], dead ? ", dead" : "", p.ref, std::sqrt(least));
+        log("People: a police officer (character %d, personality %d%s) stands at (%.1f %.2f %.1f)", l.character, l.officer,
+            l.car >= 0 ? ", from his car" : ", at a road block", p.pos[0], p.pos[1], p.pos[2]);
+}
+
+void Pedestrians::Enter(size_t i, const float door[3], float heading)
+{
+    if (i >= people.size()) return;
+    Pedestrian& p = people[i];
+    p.entering = true;
+    memcpy(p.door, door, sizeof(p.door));
+    p.doorHeading = heading;
 }
 
 bool Pedestrians::Near(const float at[3], float distance) const
@@ -536,6 +580,123 @@ void Pedestrians::Follow(Pedestrian& p, float out[2])
     out[0] += q[0] - here[0], out[1] += q[2] - here[1];
 }
 
+// ------------------------------------------------------------ officers --
+
+// 0x41a510 (the behaviour manager, every 22 ticks, 0x419d28), for the
+// officers: the police (category 1, 0x590c10) take the player (category 0)
+// among those they see (0x41a300's list; alert: all around within 32 m) while
+// his felony is at least 1e-5 (0x78e9b0, [0x8ac320] vtbl+0x54), the nearest
+// one; as one to attack (+0x3ec) once he has hurt an officer (0x7e989c[1],
+// 0x41a8f0: type 6, not here), else to follow (+0x3e8). None: +0x3e8 = the
+// person's +0x1c (none here), type 0 stopped (vtbl+0x1c).
+void Pedestrians::Choose(const PedPlayer& player)
+{
+    for (Pedestrian& p : people) {
+        if (!p.officer || p.state == Pedestrian::State::Dead) continue;
+        bool sees = false;
+        for (int who : p.seen) sees = sees || who == -1;
+        p.hasTarget = sees && player.felony >= 1e-5f && !player.dead;
+    }
+}
+
+// Type 0 (class 0x68, 0x41c890; set up 0x41c7d0 with the record's p1 = stop
+// (+0x28), p2 = slow (+0x24), p3 = face (+0x31)): further than stop, towards
+// the point at min(d / slow, 1) x the top speed (vtbl+0x100, +0x1798); with
+// face, turned to it when 0.01 rad (0x78e8dc) or more off (x 120 a second:
+// at once here).
+bool Pedestrians::Seek(Pedestrian& p, const float at[3], float stop, float slow, bool face, float out[2])
+{
+    const float d[3] = { at[0] - p.pos[0], at[1] - p.pos[1], at[2] - p.pos[2] };
+    const float dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    bool answer = false;
+    if (stop < dist) {
+        const float top = p.maxSpeed, speed = std::min(dist / slow * top, top);
+        out[0] += d[0] * speed / dist, out[1] += d[2] * speed / dist;
+        answer = true;
+        if (!face) return true;
+    }
+    if (face && Length2(d[0], d[2]) > 1e-8f) {
+        float diff = std::atan2(d[0], d[2]) - p.heading;
+        while (diff < -3.14159265f) diff += 6.28318531f;
+        while (diff > 3.14159265f) diff -= 6.28318531f;
+        if (std::fabs(diff) >= 0.01f) {
+            p.face = std::atan2(d[0], d[2]), p.facing = true;
+            return true;
+        }
+    }
+    return answer;
+}
+
+// Type 5 (class 0x6b, 0x41ec70; attached by 0x418c50), sent by the order to
+// get in: to the place (its go-to, +8 vtbl+0x10) until within 0.1 m
+// (0x78e9ac; 0.3 here, the mover's steps being coarser), then turned to the
+// door's heading until within 0.03 rad (0x78ed74); then done (+0x2c clear).
+bool Pedestrians::ToDoor(Pedestrian& p, float out[2])
+{
+    if (!p.entering) return false;
+    const float d[2] = { p.door[0] - p.pos[0], p.door[2] - p.pos[2] };
+    const float dist = std::sqrt(Length2(d[0], d[1]));
+    if (dist >= 0.3f) {
+        const float speed = std::min(dist, 1.0f) * p.maxSpeed;
+        out[0] += d[0] * speed / dist, out[1] += d[1] * speed / dist;
+        return true;
+    }
+    float diff = p.doorHeading - p.heading;
+    while (diff < -3.14159265f) diff += 6.28318531f;
+    while (diff > 3.14159265f) diff -= 6.28318531f;
+    if (std::fabs(diff) > 0.03f) {
+        p.face = p.doorHeading, p.facing = true;
+        return true;
+    }
+    p.entering = false;
+    entered.emplace_back(p.car, p.character);
+    p.car = -2;  // gone (Step removes him)
+    return true;
+}
+
+// 0x418c80 with personality 4 (the second officer, one at a road block):
+// {6, 2}, {0 (6, 10, face)}, {4 (1.2, the last flag set: no path while he
+// has a target; without one the nearest path at 2 m/s, 0x41f640 / vtbl+0x104)};
+// personality 3 (a car's driver): {5}, {6, 2, 9}, {0 (1024, 1, no face):
+// stands}. Type 6 (class 0x6d, 0x41bd40: the gun fight once he has been
+// hurt) is not here.
+void Pedestrians::OfficerWish(Pedestrian& p, const std::vector<PedVehicle>& cars, const PedPlayer& player, float out[2])
+{
+    out[0] = out[1] = 0;
+    Pedestrian::Clock& walls = p.clock[0];
+    auto wallsAnswer = [&] {
+        bool any = false;
+        if (walls.timer >= walls.interval) {
+            const int code = Walls(p, out);
+            Answer(walls, code);
+            any = code != 0;
+        }
+        if (++walls.timer >= walls.interval) Probe(p, cars);
+        return any;
+    };
+    if (p.hasTarget || p.entering) p.askSpeed = 5.0f;  // 0x41c830 -> vtbl+0x114 (stand-in for +0x1790)
+    if (p.officer == 3) {
+        if (ToDoor(p, out)) return;
+        bool any = wallsAnswer();
+        any = Dodge(p, cars, out) || any;
+        if (any) return;
+        if (p.hasTarget) Seek(p, player.pos, 1024.0f, 1.0f, false, out);
+        return;
+    }
+    if (wallsAnswer()) return;
+    if (p.hasTarget) {
+        if (Seek(p, player.pos, 6.0f, 10.0f, true, out)) return;
+        p.ref = -1;  // type 4 with its flag: the path dropped
+        return;
+    }
+    if (p.ref < 0) {
+        float d;
+        if (!NearestPath(p, d)) return;
+    }
+    p.askSpeed = 2.0f;
+    Follow(p, out);
+}
+
 // 0x418c80: the groups in turn.
 void Pedestrians::Wish(Pedestrian& p, const std::vector<PedVehicle>& cars, const PedPlayer& player, float out[2])
 {
@@ -684,7 +845,10 @@ void Pedestrians::Step(const float eye[3], const std::vector<PedVehicle>& cars, 
     bool gone = false;
     for (size_t k = people.size(); k-- > 0;) {
         const Pedestrian& p = people[k];
-        const bool away = Length2(p.pos[0] - eye[0], p.pos[2] - eye[2]) > (kOut - 1.0f) * (kOut - 1.0f);
+        // officers: beyond 200 m (+0x414; 0x439d10 for those on foot, the
+        // crew's swap 0x43a3c0 for a car's: a stand-in), or back in the car
+        const float out = p.officer ? 200.0f : kOut - 1.0f;
+        const bool away = Length2(p.pos[0] - eye[0], p.pos[2] - eye[2]) > out * out || p.car == -2;
         if (!away && p.pos[1] > -60.0f && (p.state != Pedestrian::State::Dead || p.ticks <= kDeadTicks)) continue;
         people.erase(people.begin() + std::ptrdiff_t(k));
         ++removed;
@@ -692,19 +856,25 @@ void Pedestrians::Step(const float eye[3], const std::vector<PedVehicle>& cars, 
     }
     Place(eye, cars, player);
     Neighbours(player, !gone && tick_ % 21 != 0);  // (gone: the indices moved)
+    if (tick_ % 22 == 0) Choose(player);
 
     std::vector<float> wishes(people.size() * 2);
     for (size_t i = 0; i < people.size(); ++i) {
         Pedestrian& p = people[i];
         p.before[0] = p.pos[0], p.before[1] = p.pos[1], p.before[2] = p.pos[2], p.before[3] = p.heading;
-        if (p.state == Pedestrian::State::Walk) Wish(p, cars, player, &wishes[2 * i]);
+        if (p.state != Pedestrian::State::Walk) continue;
+        if (p.officer) OfficerWish(p, cars, player, &wishes[2 * i]);
+        else Wish(p, cars, player, &wishes[2 * i]);
     }
     for (size_t i = 0; i < people.size(); ++i) {
         Pedestrian& p = people[i];
         ++p.ticks;
         auto done = [&p] { return !p.body.clip.clip || p.body.t >= p.body.clip.clip->duration; };
         switch (p.state) {
-        case Pedestrian::State::Walk: Move(p, &wishes[2 * i]); break;
+        case Pedestrian::State::Walk:
+            Move(p, &wishes[2 * i]);
+            if (p.facing) p.heading = p.face, p.facing = false;
+            break;
         case Pedestrian::State::Thrown:
             for (int k = 0; k < 3; k += 2) p.pos[k] += p.velocity[k] * kTick;
             break;

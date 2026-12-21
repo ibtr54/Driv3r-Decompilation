@@ -84,6 +84,19 @@ struct RouteStep
     bool go = false;        // it may enter a give-way curve
 };
 
+// 0x4b2698 / 0x4b2724 (section 127): the car simulation's clocks (1/120 s)
+// behind 0x4b4cf0, "the car is out of action" (slot vtbl+0x9c = 0x4f6500):
+// on its side (the up axis' y below 0.17365, 0x78f2a8; +0xb90) longer than
+// 7.5 s, or without a wheel on the ground at 1 m/s or less (+0xb88) longer
+// than 5 s (a wheel on the ground for 3 s, +0xb8c, clears it). Not here: the
+// slot's own flags (+0x17f0, +0x1f61) and the water (+0x664).
+struct DisableClock
+{
+    float side = 0, strand = 0, ground = 0;
+    void Tick(float upY, bool wheelDown, float speed);
+    bool Disabled() const { return strand > 5.0f || side > 7.5f; }
+};
+
 struct TrafficCar
 {
     const TrafficModel* model = nullptr;
@@ -120,7 +133,15 @@ struct TrafficCar
     float patience = 0;     // seconds of standing before it
     bool abandoned = false; // no longer one of the driving cars
     bool police = false;    // a patrol car sent by the police (police.h)
-    bool roadBlock = false; // one of a road block: parked, no officers (section 126)
+    bool roadBlock = false; // one of a road block: parked, no officers in it (section 126)
+    // Section 127: a number of its own (the police units' link to their car),
+    // the stop on the target (0x4236b0 -> the chaser's +0x19 under 0.05 m/s;
+    // cleared by 0x422810), the car's out-of-action clock, and its driver
+    // out on foot (the car stands, no longer chasing).
+    int serial = 0;
+    bool arrived = false;
+    DisableClock disable;
+    bool crewOut = false;
     // The pursuit (section 118): the driver's mode (slot +8 vtbl+0xc, +0x534:
     // 5 patrol, 3 chase, 4 released), the light bar (slot +0xac) and its
     // phase (+0x17e4, 0x4fca10). Which cars chase is the police allocator's
@@ -187,6 +208,10 @@ struct TrafficLeaver
     int character = -1;
     float pos[3] = {}, heading = 0;  // the feet
     bool dead = false;               // shot on the way
+    // A police officer (section 127): his personality in DEFAULT.ACP (3 a
+    // car's driver, 4 its second officer or one at a road block; 0x439430 /
+    // 0x439790) and his car (TrafficCar::serial; -1 none).
+    int officer = 0, car = -1;
 };
 
 // What the traffic sees of the player.
@@ -244,8 +269,20 @@ public:
     // else a patrol car. RoadBlock: false when none is laid out.
     TrafficCar* SendPolice(const float eye[3], const float ahead[2], const float vel[2], const float drift[2],
                            const TrafficPlayer& player, bool chaser);
-    bool RoadBlock(const float eye[3], const float ahead[2], const TrafficPlayer& player);
+    // officers: those put beside the cars (0x4396c0), each in left.
+    bool RoadBlock(const float eye[3], const float ahead[2], const TrafficPlayer& player, int& officers);
     void JoinChase(TrafficCar* c);
+    // Section 127, the allocator's orders (0x434dd0's tail): the driver gets
+    // out (brain vtbl+4: 0x4d6ae0, state 2) by a door as a civilian does, the
+    // car out of the chase and standing; the second officer gets out (in
+    // left at once: no clips of his seat). CrewIn: an officer at the driver's
+    // door sits in again (no clips): the car patrols again. False: no car.
+    bool CrewOut(TrafficCar& c, bool driver, const TrafficPlayer& player);
+    bool CrewIn(int serial, int character);
+    TrafficCar* BySerial(int serial) const;
+    // The driver's door (feet on the ground, facing the car): where an
+    // officer goes to sit in again (0x41ec70's place and heading).
+    bool DoorPoint(int serial, float at[3], float& heading) const;
     int PoliceCars() const;     // the police's moving cars (not a road block's)
     int PoliceRecords() const;  // all of them (0x4395a0: at most 5)
     // The pursuit, every tick: the police allocator's orders (0x434dd0,
@@ -310,6 +347,7 @@ private:
     void Block(TrafficCar& c, int ref);
     int WantsOut(TrafficCar& c) const;  // 0x410e10: the reason, 0: none
     void Leave(TrafficCar& c, int reason, const TrafficPlayer& player);
+    const char* ExitWay(TrafficCar& c, const TrafficPlayer& player);
     bool Room(TrafficCar& c, const TrafficPlayer& player) const;  // 0x4d25b0 for driver.right
     void StepExit(TrafficCar& c);
     void FinishExit(TrafficCar& c);
@@ -323,7 +361,7 @@ private:
     TrafficDensity density_;
     TrafficRandom random_;
     bool active_ = false;
-    int tick_ = 0, cursor_ = 0;
+    int tick_ = 0, cursor_ = 0, serial_ = 0;
     float lastEye_[2] = {}, motion_[2] = {}, eyeSpeed_ = 0;
     bool haveEye_ = false;
     int logged_ = 0, moodLog_ = 0;

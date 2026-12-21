@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace {
 
@@ -145,6 +146,9 @@ void Police::Look(const float player[3], const float* forward, std::vector<Polic
         }
         seen_ = seen_ || see, heard_ = heard_ || hear;
         if (!u.available || !(see || (hear && (raised_ || chased_)))) continue;
+        // a unit on foot does not score a target faster than 5 m/s (0x78e954;
+        // the entry's +0x1cc taken as clear)
+        if (u.onFoot && targetSpeed_ > 5.0f) continue;
         lost_ = 2400;
         float f = 2.5f - 1.5f * (u.front[0] * ahead[0] + u.front[1] * ahead[1] + u.front[2] * ahead[2]);
         if (u.twoOfficers) f *= 0.5f;  // 0x78e864
@@ -201,9 +205,35 @@ void Police::Allocate(std::vector<PoliceUnit>& units, float speed)
         } else {
             u.order = -1;
         }
+        if (u.order == 1) Tail(u);
         if (u.twoOfficers) --want_;
         if (want_ != 0) --want_;
         if (want_ == 0) open_ = false;
+    }
+}
+
+// 0x434dd0's tail (0x435796..0x435ac9) for a unit given to the open entry
+// (section 127). d: the target less the unit (4D, w 1 - 1). A driver in his
+// car (+4 == 0, not yet sent out): its car out of action and slower than
+// 0.1 m/s, or stopped on the target (+0x19) within 50 m (2500, 0x78ede4):
+// with the target on foot, without a car or with one out of action, or the
+// car out of action and slow, the driver gets out (brain +4 vtbl+4(0, 0),
+// +0x14 = 1, 0x52a730); else the second officer, if there is one alive
+// (record +8, 0x4c1140). One on foot (+4 == 2, not getting in, +8 clear: a
+// driver) with a car not out of action (record +0xd clear): when the target
+// drives a car not out of action, or is more than 50 m away, into it as its
+// driver (brain +8 vtbl+4(car, 0, 0), record +4 = unit, +0x13 = 1).
+void Police::Tail(PoliceUnit& u)
+{
+    const float d[3] = { target_[0] - u.pos[0], target_[1] - u.pos[1], target_[2] - u.pos[2] };
+    const float d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    if (!u.onFoot) {
+        const bool slow = u.carDisabled && u.carSlow;
+        if (!((u.arrived && d2 < 2500.0f) || slow)) return;
+        if (targetOnFoot_ || !targetCar_ || slow) u.action = PoliceUnit::kOut;
+        else if (u.passenger) u.action = PoliceUnit::kSecondOut;
+    } else if (!u.gettingIn && u.mayDrive && u.hasCar && !u.carDisabled) {
+        if ((!targetOnFoot_ && targetCar_) || d2 > 2500.0f) u.action = PoliceUnit::kGetIn;
     }
 }
 
@@ -219,7 +249,9 @@ int Police::Tick(const float player[3], bool inVehicle, bool gunInHand, std::vec
     else if (limit_ > 0x140 && limit_ < 0xc80) --limit_;
     if (wait_ > 0) --wait_;
     if (lost_ > 0) --lost_;  // 0x431c4b
-    for (PoliceUnit& u : units) u.score = 0, u.order = 0;
+    for (PoliceUnit& u : units) u.score = 0, u.order = 0, u.action = PoliceUnit::kNone;
+    memcpy(target_, player, sizeof(target_));
+    targetSpeed_ = std::fabs(speed);
     // the sources, before the records
     const float v = std::fabs(speed);
     if (inVehicle && float(limit_ >> 5) < v) a_[17].now = true;

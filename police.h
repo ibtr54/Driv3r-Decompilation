@@ -26,11 +26,22 @@ struct PoliceUnit
     // 0x434292); in the chase of the player (chase vtbl+0x5c, 0x424ea0);
     // a second officer in the car (the car record's +8).
     bool available = true, chasing = false, twoOfficers = false;
+    // Section 127, the unit (0x439430: +4 its seat, 0 driver, 1 second
+    // officer, 2 on foot; +0xc its car record; +8 set for all but a driver;
+    // +0x13 getting in; +0x14 sent out): onFoot (+4 == 2), mayDrive (+8
+    // clear: a car's driver), hasCar; of the car: out of action (0x4f6500),
+    // slower than 0.1 m/s, stopped on the target (+0x19, 0x4236b0), a
+    // second officer in it, alive (+8 and 0x4c1140); gettingIn.
+    bool onFoot = false, mayDrive = false, hasCar = false;
+    bool carDisabled = false, carSlow = false, arrived = false, passenger = false;
+    bool gettingIn = false;
     // Out (section 125): its score for the player this round (+0x2180, 0
     // none) and the allocator's order (0x434dd0: 1 into the chase or on in
-    // it, -1 out of it, 0 nothing).
+    // it, -1 out of it, 0 nothing). Section 127, the tail's: kOut (the
+    // driver gets out), kSecondOut, kGetIn (into the car as its driver).
+    enum { kNone = 0, kOut = 1, kSecondOut = 2, kGetIn = 3 };
     float score = 0;
-    int order = 0;
+    int order = 0, action = kNone;
 };
 
 // What the road lookup 0x4172e0 (0x4121a0 -> 0x403010: the nearest lane of
@@ -75,6 +86,13 @@ public:
              int policeCars, float speed = 0, const float* forward = nullptr, const float* viewVel = nullptr);
     // +0x2628: the view's velocity, smoothed (x, z)
     const float* ViewDrift() const { return drift_; }
+    // Section 127, before Tick: the target's state for the allocator's tail
+    // (the entry's target +0x18: 2 on foot; his vehicle, out of action by
+    // 0x4f6500).
+    void TargetState(bool onFoot, bool carWorks) { targetOnFoot_ = onFoot, targetCar_ = carWorks; }
+    // 0x435db0: an officer put at a road block (+0x15 = 1) takes one off his
+    // want (+0x217a, a byte, unchecked).
+    void OfficerPlaced() { --want_; }
 
     // The events (main vtbl 0x7804a8). Each counts only while the player is
     // seen or heard (+0x31 / +0x32), as the handlers test.
@@ -135,6 +153,9 @@ private:
     int group_ = 1;                 // +0x1358: whose round it is (0 first)
     int dispatch_ = 2880;           // group 0 +0x3a4
     float drift_[2] = {};           // +0x2628 / +0x262c
+    bool targetOnFoot_ = false, targetCar_ = false;
+    float target_[3] = {}, targetSpeed_ = 0;
+    void Tail(PoliceUnit& u);
     uint32_t seed_ = 0x1e22b;       // stand-in for the generator +0x25e0 (seeded 0x1e22b, 0x4384a9)
     int tick_ = 0;
     int crimeLog_ = 0;
