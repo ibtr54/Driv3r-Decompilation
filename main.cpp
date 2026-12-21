@@ -4048,10 +4048,18 @@ private:
     {
         if (!traffic_.Active()) return;
         std::vector<PoliceUnit> units;
-        for (const auto& c : traffic_.cars) {
+        std::vector<size_t> unitCar;  // each unit's place in the traffic list
+        for (size_t i = 0; i < traffic_.cars.size(); ++i) {
+            const auto& c = traffic_.cars[i];
             if (!c->police) continue;
+            unitCar.push_back(i);
             PoliceUnit u;
             for (int k = 0; k < 3; ++k) u.pos[k] = c->world.body.pos[k], u.front[k] = c->world.body.matrix[2][k];
+            // state 3 (0x434292): a dead or gone driver; the chase's own
+            // lookup (0x424ea0); the car record's second officer
+            u.available = !c->dead && !c->parked && !c->abandoned;
+            u.chasing = c->mode == 3;
+            u.twoOfficers = c->passenger.character >= 0;
             units.push_back(u);
         }
         const TrafficPlayer p = TrafficSees();
@@ -4069,8 +4077,11 @@ private:
         // the target's heading and speed for the goal's sectors (0x42a2f0)
         const float targetHeading = std::atan2(front[0], front[2]);
         const float targetSpeed = inCar ? carBody_.vel[0] * carBody_.matrix[2][0] + carBody_.vel[2] * carBody_.matrix[2][2] : 0.0f;
-        if (traffic_.Pursuit(at, targetHeading, targetSpeed, police_.Felony() > 0, police_.Seen()) > 0)
-            police_.ChaseJoined(targetSpeed);
+        // the allocator's orders, by the cars' places in the traffic list (a
+        // patrol car sent this tick is not a unit yet)
+        std::vector<int> order(traffic_.cars.size(), 0);
+        for (size_t u = 0; u < units.size(); ++u) order[unitCar[u]] = units[u].order;
+        traffic_.Pursuit(at, targetHeading, targetSpeed, order);
     }
     TrafficPlayer TrafficSees()
     {

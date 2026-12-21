@@ -1163,22 +1163,26 @@ void Traffic::Drive(TrafficCar& c, const TrafficPlayer& player)
 // a unit sees the player, its time back to 1800 while he is seen, one less
 // a tick otherwise (the original's allocator 0x434dd0 and the chase's own
 // count are not followed yet).
-int Traffic::Pursuit(const float target[3], float heading, float speed, bool wanted, bool seen)
+int Traffic::Pursuit(const float target[3], float heading, float speed, const std::vector<int>& order)
 {
     memcpy(target_, target, sizeof(target_));
     targetHeading_ = heading, targetSpeed_ = speed;
     int joined = 0;
-    for (const auto& c : cars) {
+    for (size_t i = 0; i < cars.size(); ++i) {
+        TrafficCar* c = cars[i].get();
         if (!c->police || c->parked || c->abandoned || c->dead) continue;
+        const int o = i < order.size() ? order[i] : 0;
         const float* p = c->world.body.pos;
-        if (c->mode != 3) {
-            if (!wanted || !seen || c->mode == 4) continue;
+        // the allocator's order (0x434dd0 -> chase vtbl+0x60 = 0x424f10):
+        // into the chase, or out of it (no target: 0x425b10, then +0x2c)
+        if (c->mode != 3 && o == 1) {
             c->mode = 3;
             ++joined;
-            c->chaseLeft = 1800;
             c->lights = true;
             c->chaseSteer = c->controls[1];
-            c->slow = c->backing = 0;
+            c->stuckCount = 0, c->stuckDrive = 0, c->stuckSpeed = 0;
+            c->backOut = c->pushOut = c->startsOn = c->startsBack = false;
+            c->startsOnLeft = c->startsBackLeft = 0;
             c->chaseSlip = 0, c->rabbitVel[0] = c->rabbitVel[1] = 0;
             c->cornerCount = 0, c->cornerMode = false;
             // 0x424bb0: the car simulation's +0xcc(1) (the mass and inertia
@@ -1191,8 +1195,8 @@ int Traffic::Pursuit(const float target[3], float heading, float speed, bool wan
             {
                 bool used[5] = {};
                 int n = 0;
-                for (const auto& o : cars)
-                    if (o.get() != c.get() && o->mode == 3) used[o->chaseIndex] = true, ++n;
+                for (const auto& other : cars)
+                    if (other.get() != c && other->mode == 3) used[other->chaseIndex] = true, ++n;
                 c->chaseIndex = n % 5;
                 for (int k = 0; k < 5; ++k)
                     if (!used[k]) { c->chaseIndex = k; break; }
@@ -1208,13 +1212,15 @@ int Traffic::Pursuit(const float target[3], float heading, float speed, bool wan
             c->ways.clear(), c->waySector.clear(), c->waysAt = 0;
             c->trail.clear(), c->trailAt = 0, c->trailSearch = false;
             c->replanWait = 12;
+            // 0x420cf0 (after the chase's mass): +4 = 1 / mass; 0x421eb0:
+            // no controls until the follower's first way (+0x7744)
+            c->invMass = 1.0f / c->world.body.mass;
+            c->waitPath = true;
             if (c->blocked >= 0) Block(*c, -1);
             if (log)
                 log("Police: car (vehicle %d) at (%.1f %.1f) joins the chase, the player %.0f m away", c->model->data->id, p[0], p[2],
                     std::sqrt((target[0] - p[0]) * (target[0] - p[0]) + (target[2] - p[2]) * (target[2] - p[2])));
-        } else if (seen) {
-            c->chaseLeft = 1800;
-        } else if (--c->chaseLeft <= 0) {
+        } else if (c->mode == 3 && o == -1) {
             c->mode = 4;
             c->lights = false;
             // the release (0x424d50): the slot's +0xb4(1) / +0xb8(1) (the
@@ -1530,6 +1536,12 @@ bool Traffic::Follow(TrafficCar& c, const ChaseObstacles& movers, float rabbitHe
     const RigidBody& body = c.world.body;
     float sx = c.rabbit[0], sz = c.rabbit[1], sh = rabbitHeading;
     float sv = std::fabs(c.rabbitSpeed) > 10.0f ? 10.5f : 0.0f;
+    // 0x42be40's stuck cases (section 124), when not faster than 10: after
+    // a stuck while reversing (+0x108a) only the rabbit's own sector, after
+    // one while driving on (+0x1089) only the opposite one, twice
+    if (sv == 0.0f && c.startsOn) sv = 10.5f;
+    else if (sv == 0.0f && c.startsBack)
+        sh = ChaseGrid::SectorHeading((ChaseGrid::Sector(sh) + 3) % 6), sv = 10.5f;
     if (!c.path.empty()) {
         DropBehind(c.path, c.pathSector, c.pathAt);
         if (!c.pathSector.empty()) {
@@ -1574,6 +1586,7 @@ bool Traffic::Follow(TrafficCar& c, const ChaseObstacles& movers, float rabbitHe
             c.pathSector.insert(c.pathSector.end(), sectors.begin(), sectors.end());
             if (c.path.size() > 400) c.path.resize(400), c.pathSector.resize(200);
             c.pathAt = 0;
+            c.waitPath = false;  // 0x42bb70 returns 1: +0x7744 cleared (0x421343)
         }
         if (log && planLog_ < 60) {
             ++planLog_;
@@ -1671,6 +1684,8 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool
         if (d2 > 2.88f && d2 < 18.72f)
             PushNode(c.path, c.pathSector, c.pathAt, target_[0], target_[2], ChaseGrid::Sector(targetHeading_));
     }
+    // 0x42134a: still waiting for a way, the rabbit list is cleared
+    if (c.waitPath) c.path.clear(), c.pathSector.clear(), c.pathAt = 0;
     if (!control) return;
     c.handbrake = false;
     CarSim& sim = c.world.car;
@@ -1760,6 +1775,15 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool
             }
         }
     }  // an empty rabbit list: the point stays where it is (0x422000 returns)
+    // 0x422810 begins: waiting for a way (+0x7744), no controls at all
+    // (0x42284a; +0x14 = 0)
+    if (c.waitPath) {
+        c.controls[0] = c.controls[1] = c.controls[2] = c.controls[3] = c.controls[4] = 0;
+        return;
+    }
+    // param_5 of 0x422810: the squared distance to the target (0x422000's
+    // param_6)
+    const float d2t = (target_[0] - pos[0]) * (target_[0] - pos[0]) + (target_[2] - pos[2]) * (target_[2] - pos[2]);
     float aim[2] = { c.rabbit[0], c.rabbit[1] };
     if (grid && grid->Tiles()) {
         // 0x422810's probes (when the point is further than 6 m, 0x78ef68):
@@ -1933,23 +1957,89 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool
     // 0x423643: the wheel moves 0.25 an update at most, within 1.1
     c.chaseSteer = Clamp(Clamp(want, c.chaseSteer - 0.25f, c.chaseSteer + 0.25f), -1.1f, 1.1f);
     float steer = c.chaseSteer;
-    // the stuck test (stand-in for 0x423927..0x423b5b, section 118)
-    if (c.backing > 0) {
-        c.backing -= 1;
-        drive = -1.0f;
-        steer = -steer;
-    } else if (std::fabs(speed) < 1.0f) {
-        if (++c.slow >= 7) c.backing = 48, c.slow = 0;
-    } else {
-        c.slow = 0;
+    bool handbrake = false;
+    // 0x4236b0, on the target (within 1 m): no brake; slower than 2 (|v x
+    // -0.025| < 0.05, 0x78edd4 / 0x78ef28): no drive, the wheels straight,
+    // the handbrake; slower than 0.5 (0x78e864): those controls and
+    // nothing more this update (the arrival flag +0x19 under 0.05)
+    if (d2t < 1.0f) {
+        brake = 0.0f;
+        if (std::fabs(speed * -0.025f) < 0.05f) {
+            drive = 0.0f, steer = 0.0f, handbrake = true;
+            if (std::fabs(speed) < 0.5f) {
+                c.controls[0] = c.controls[1] = c.controls[2] = c.controls[3] = c.controls[4] = 0;
+                c.handbrake = true;
+                return;
+            }
+        }
+    }
+    // 0x423873: the escapes near the target (section 124): straight back
+    // (+0x5f) or straight on (+0x5e), no handbrake, until it is further
+    // than 60 squared (0x71be0c)
+    if (c.backOut) {
+        handbrake = false, drive = -1.0f, steer = 0.0f;
+        if (d2t > 60.0f) c.backOut = false;
+    }
+    if (c.pushOut) {
+        handbrake = false, drive = 1.0f, steer = 0.0f;
+        if (d2t > 60.0f) c.pushOut = false;
     }
     // the controls (0x423924, the driver's +4 vtbl+4, then the slot
     // 0x4fbaa0, neither limits them): drive x +0x88 and the wheel x +0x8c
-    // of the target's record (taken as 1), the brake
+    // of the target's record (taken as 1), the brake, the handbrake
     c.controls[0] = drive;
     c.controls[1] = steer;
     c.controls[2] = brake;
     c.controls[3] = c.controls[4] = 0;
+    c.handbrake = handbrake;
+    // 0x423927, the stuck test (section 124), unless an escape is on:
+    // slower than 2.5 (0x78e928), or than 7.5 (0x78e924) within 5 m of the
+    // target (25, 0x78e90c), for 7 updates (+0x42) with the drive summed
+    // (+0x44); then a speed changed by less than 1260 / mass (0x78ef18 x
+    // +4; 63 with the flag +8) since the first is stuck: summed drive under
+    // -0.5 (0x78eabc), near the target straight on, else the follower
+    // starts on for 48 updates; over 0.5, near straight back, else it
+    // starts back; either way 0x421eb0: the rabbit 0.3125 s ahead
+    // (0x78ee4c) with the car's velocity, |speed| and heading, its list
+    // cleared, no controls until a new way. Anything else starts the count
+    // again from this speed (+0x48)
+    if (!c.startsOn && !c.startsBack && !c.pushOut && !c.backOut) {
+        const float av = std::fabs(speed);
+        bool restart = true;
+        if (av < 2.5f || (av < 7.5f && d2t < 25.0f)) {
+            if (c.stuckCount <= 6) {
+                ++c.stuckCount;
+                c.stuckDrive = drive + c.stuckDrive;
+                restart = false;
+            } else if (std::fabs(speed - c.stuckSpeed) < c.invMass * 1260.0f) {
+                if (c.stuckDrive < -0.5f) {
+                    if (d2t < 25.0f) c.pushOut = true, c.backOut = false;
+                    else c.startsOn = true, c.startsOnLeft = 0xf0;
+                } else if (c.stuckDrive > 0.5f) {
+                    if (d2t < 25.0f) c.backOut = true, c.pushOut = false;
+                    else c.startsBack = true, c.startsBackLeft = 0xf0;
+                }
+                c.rabbit[0] = body.vel[0] * 0.3125f + pos[0];
+                c.rabbit[1] = body.vel[2] * 0.3125f + pos[2];
+                c.rabbitVel[0] = body.vel[0], c.rabbitVel[1] = body.vel[2];
+                c.rabbitSpeed = av;
+                c.rabbitHeading = heading;
+                c.path.clear(), c.pathSector.clear(), c.pathAt = 0;
+                c.waitPath = true;
+                if (log && stuckLog_ < 60) {
+                    ++stuckLog_;
+                    log("Police: car (vehicle %d) at (%.1f %.1f) is stuck (drive %.1f over 7 updates, %.1f m/s): %s",
+                        c.model->data->id, pos[0], pos[2], c.stuckDrive, speed,
+                        c.pushOut ? "straight on" : c.backOut ? "straight back" : c.startsOn ? "a way on" :
+                        c.startsBack ? "a way back" : "a new way");
+                }
+            }
+        }
+        if (restart) c.stuckCount = 0, c.stuckDrive = 0, c.stuckSpeed = speed;
+    }
+    // 0x423ae3: the start timers, 5 less an update
+    if (c.startsOnLeft && (c.startsOnLeft -= 5) == 0) c.startsOn = false;
+    if (c.startsBackLeft && (c.startsBackLeft -= 5) == 0) c.startsBack = false;
 }
 
 // --------------------------------------------------------------- tick --

@@ -121,14 +121,26 @@ struct TrafficCar
     bool abandoned = false; // no longer one of the driving cars
     bool police = false;    // a patrol car sent by the police (police.h)
     // The pursuit (section 118): the driver's mode (slot +8 vtbl+0xc, +0x534:
-    // 5 patrol, 3 chase, 4 released), the chase's time left (+0x320, 1800 at
-    // 0x424f10), the light bar (slot +0xac) and its phase (+0x17e4, 0x4fca10).
+    // 5 patrol, 3 chase, 4 released), the light bar (slot +0xac) and its
+    // phase (+0x17e4, 0x4fca10). Which cars chase is the police allocator's
+    // (police.h, section 125).
     int mode = 0;
-    int chaseLeft = 0;
     bool lights = false;
     float flash = 0;
     float chaseSteer = 0;   // +0x3c: moves 0.25 an update, within +-1.1 (0x422810)
-    int slow = 0, backing = 0;  // +0x42 (7 updates), +0x58 (0xf0, -5 an update)
+    // The stuck test (0x423927, section 124): updates counted (+0x42, 7),
+    // the drive summed (+0x44), the speed at the start (+0x48), 1 / mass at
+    // the join (+4, 0x420cf0); near the target: straight back (+0x5f) or on
+    // (+0x5e) until 7.7 m away; far: the follower's starts the way it was
+    // not pushing, on (+0x2ece = follower +0x108a, timer +0x58) or back
+    // (+0x2ecd = +0x1089, timer +0x50), 0xf0 less 5 an update; waiting for a
+    // new path with no controls (+0x7744, 0x421eb0)
+    int stuckCount = 0;
+    float stuckDrive = 0, stuckSpeed = 0, invMass = 0;
+    bool backOut = false, pushOut = false;
+    bool startsOn = false, startsBack = false;
+    int startsOnLeft = 0, startsBackLeft = 0;
+    bool waitPath = false;
     // The chase's route (section 122), the chaser's lists (count +0x1908,
     // cursor +0x1914): oldest first, the cursor an index into them.
     std::vector<float> path;    // the rabbit list (x, z; +0x76f8): the hex search to the next waypoint
@@ -227,11 +239,10 @@ public:
     // coming towards the player; policeId: the city's police model.
     TrafficCar* SendPolice(const float eye[3], const float front[3], const TrafficPlayer& player);
     int PoliceCars() const;
-    // The pursuit, every tick: police cars join a chase of the player while
-    // the felony is above 0 and he is seen, and leave it when the chase's
-    // time runs out (stage 1, BOOT_TO_MENU.md section 118).
-    // Returns how many cars joined the chase this tick.
-    int Pursuit(const float target[3], float heading, float speed, bool wanted, bool seen);
+    // The pursuit, every tick: the police allocator's orders (0x434dd0,
+    // Police::Tick's units; order[i] for cars[i]: 1 into the chase, -1 out
+    // of it, 0 nothing; section 125). Returns how many cars joined this tick.
+    int Pursuit(const float target[3], float heading, float speed, const std::vector<int>& order);
     const class ChaseGrid* grid = nullptr;  // the city's GEBR grid (chase.h), for the chase's paths
     float targetHeading_ = 0, targetSpeed_ = 0;
     int policeId = -1;
@@ -277,6 +288,7 @@ private:
     int chaseTick_ = 0, chaseTurn_ = 0;  // 0x4255c0: +0x289 (0..10) and +0x28a (0..4)
     float target_[3] = {};
     int planLog_ = 0;
+    int stuckLog_ = 0;
     bool ChangeLane(TrafficCar& c, float speed);
     float StopDistance(TrafficCar& c, float speed, float front);
     float TargetSpeed(const TrafficCar& c) const;

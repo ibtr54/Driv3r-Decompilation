@@ -22,6 +22,15 @@ struct PoliceCrime
 struct PoliceUnit
 {
     float pos[3] = {}, front[3] = { 0, 0, 1 };
+    // In: one that may be scored (state not 1 or 3: a dead driver is 3,
+    // 0x434292); in the chase of the player (chase vtbl+0x5c, 0x424ea0);
+    // a second officer in the car (the car record's +8).
+    bool available = true, chasing = false, twoOfficers = false;
+    // Out (section 125): its score for the player this round (+0x2180, 0
+    // none) and the allocator's order (0x434dd0: 1 into the chase or on in
+    // it, -1 out of it, 0 nothing).
+    float score = 0;
+    int order = 0;
 };
 
 // What the road lookup 0x4172e0 (0x4121a0 -> 0x403010: the nearest lane of
@@ -55,7 +64,9 @@ public:
     // +0x8c); inVehicle: the player sits in a car. Returns true when a patrol
     // car is to be sent this tick (0x435db0); policeCars: those in the world.
     // speed: the car's speed (m/s), forward: its forward axis (in a car).
-    bool Tick(const float player[3], bool inVehicle, bool gunInHand, const std::vector<PoliceUnit>& units,
+    // The units' scores and orders are written in group 0's rounds (every
+    // 26 ticks: 0x434230 and 0x434dd0).
+    bool Tick(const float player[3], bool inVehicle, bool gunInHand, std::vector<PoliceUnit>& units,
               int policeCars, float speed = 0, const float* forward = nullptr);
 
     // The events (main vtbl 0x7804a8). Each counts only while the player is
@@ -91,7 +102,8 @@ public:
 
 private:
     void Crimes(PoliceCrime* list, int count, bool tableB);
-    void Look(const float player[3], const std::vector<PoliceUnit>& units);
+    void Look(const float player[3], const float* forward, std::vector<PoliceUnit>& units);
+    void Allocate(std::vector<PoliceUnit>& units, float speed);
 
     PoliceCrime a_[18], b_[12];
     float felony_ = 0;              // +0x18
@@ -103,6 +115,11 @@ private:
     int limit_ = 0xc80;             // +0x2a: A17's speed limit x 32
     int wantedTicks_ = 0;           // +0x28: ticks with a felony above 0
     int wait_ = 0;                  // +0x1d2: no contact crimes while above 0
+    int lost_ = 0;                  // +0x2e: ticks left since a unit last scored him (2400)
+    bool chased_ = false;           // +0x33: a car was given to his chase or kept in it
+    bool raised_ = false;           // +0x34: a crime raised the felony this round
+    uint8_t want_ = 0;              // +0x217a: the officers still wanted (a byte)
+    bool open_ = false;             // +0x2170 != 0: his chase takes more cars
     bool onRoad_ = false;           // +0x1ce: on a road (the last lookup)
     bool fastRoad_ = false;         // +0x1c8: that road's +0x1b bit 0
     bool wrongWay_ = false;         // +0x1d0

@@ -97,7 +97,7 @@ void Police::Crimes(PoliceCrime* list, int count, bool tableB)
             else --c.repeat;
         }
         if (raise) {
-            // +0x34 is set too (read by 0x434230; not used here)
+            raised_ = true;  // +0x34 (read by 0x434230)
             if (tableB) afterB_ = true;
             float& f = tableB ? raiseC_ : afterB_ ? raiseB_ : raiseA_;
             const long level = std::lround(f * 100.0f);
@@ -111,27 +111,100 @@ void Police::Crimes(PoliceCrime* list, int count, bool tableB)
     }
 }
 
-// 0x434230: whether a police unit sees or hears the player (every second
-// round of 13 ticks). The steepness test reads the direction's height part
-// (inferred from the decompile).
-void Police::Look(const float player[3], const std::vector<PoliceUnit>& units)
+// 0x434230 (every second round of 13 ticks): whether each police unit sees
+// or hears the player, and its score for his chase. The steepness test reads
+// the direction's height part (inferred from the decompile). A unit scores
+// when it sees him, or hears him while a crime was just raised (+0x34) or a
+// car was in his chase last round (+0x33): 1 / (f x d^2), d the distance
+// (4D, the w parts 1), f = 2.5 - 1.5 x its forward . his (0x78e928 /
+// 0x78ea20: 1 the same way, 4 head on), halved for a car with a second
+// officer; then +0x2e = 2400 (0x960). The scores are shared out as the
+// officers wanted, n = int(felony x 3) + 1 (+0x16f4 = 3, 0x431747), times
+// each one's part of their sum (11, 0x41300000, for the only one); no
+// felony: his entry takes no cars. (A unit on foot while he moves faster
+// than 5 m/s, 0x78e954, would score nothing: none here.)
+void Police::Look(const float player[3], const float* forward, std::vector<PoliceUnit>& units)
 {
     seen_ = heard_ = false;
     const int w = wanted_ ? 1 : 0;
-    for (const PoliceUnit& u : units) {
+    const float ahead[3] = { forward ? forward[0] : 0.0f, forward ? forward[1] : 0.0f, forward ? forward[2] : 1.0f };
+    float sum = 0;
+    for (PoliceUnit& u : units) {
         const float d[3] = { player[0] - u.pos[0], player[1] - u.pos[1], player[2] - u.pos[2] };
         const float d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        bool see = false, hear = false;
         if (d2 < kSee2[w]) {
             const float inv = d2 > 1e-6f ? 1.0f / std::sqrt(d2) : 0.0f;
             const float facing = (u.front[0] * d[0] + u.front[1] * d[1] + u.front[2] * d[2]) * inv;
-            if (facing >= kCone[w] && std::fabs(d[1] * inv) < kSteep[w]) seen_ = true;
-            if (d2 < kHear2[w]) heard_ = true;
-            if (d2 < kNear2) seen_ = heard_ = true;
+            if (facing >= kCone[w] && std::fabs(d[1] * inv) < kSteep[w]) see = true;
+            if (d2 < kHear2[w]) hear = true;
+            if (d2 < kNear2) see = hear = true;
         }
+        seen_ = seen_ || see, heard_ = heard_ || hear;
+        if (!u.available || !(see || (hear && (raised_ || chased_)))) continue;
+        lost_ = 2400;
+        float f = 2.5f - 1.5f * (u.front[0] * ahead[0] + u.front[1] * ahead[1] + u.front[2] * ahead[2]);
+        if (u.twoOfficers) f *= 0.5f;  // 0x78e864
+        u.score = 1.0f / (f * std::max(d2, 1e-6f));
+        sum += u.score;
+    }
+    raised_ = false;
+    const int n = felony_ == 0.0f ? 0 : int(felony_ * 3.0f) + 1;
+    open_ = n != 0;
+    want_ = uint8_t(n);
+    if (!open_) return;
+    for (PoliceUnit& u : units) {
+        if (u.score == 0.0f) continue;
+        if (u.score == sum) { u.score = 11.0f; break; }
+        u.score = float(n) * u.score * (1.0f / sum);
     }
 }
 
-bool Police::Tick(const float player[3], bool inVehicle, bool gunInHand, const std::vector<PoliceUnit>& units,
+// 0x434dd0, after the scores (section 125). A unit in his chase that scores
+// nothing stays in it while he is wanted and some unit scored him within
+// 2400 ticks (+0x2e), taking one officer off the wanted count; else it leaves
+// (chase vtbl+0x60 with no target: 0x424f10 -> vtbl+0x2c). Then the units
+// that scored, the best first: while his entry is open each goes into the
+// chase (or stays: the group's time 1800 again), its officers off the count
+// (the second without a check, then one more while not 0: a byte), the entry
+// closed when it reaches 0; once closed, the others leave. A17's limit is
+// set at each order while he has been wanted under 60 ticks.
+void Police::Allocate(std::vector<PoliceUnit>& units, float speed)
+{
+    chased_ = false;
+    std::vector<PoliceUnit*> left;
+    for (PoliceUnit& u : units) {
+        if (u.score != 0.0f) {
+            left.push_back(&u);
+        } else if (u.available && u.chasing) {
+            if (felony_ == 0.0f || lost_ == 0) {
+                u.order = -1;
+            } else {
+                chased_ = true;
+                --want_;
+            }
+        }
+    }
+    while (!left.empty()) {
+        size_t best = 0;
+        for (size_t i = 1; i < left.size(); ++i)
+            if (left[best]->score < left[i]->score) best = i;
+        PoliceUnit& u = *left[best];
+        left.erase(left.begin() + ptrdiff_t(best));
+        if (open_) {
+            u.order = 1;
+            chased_ = true;
+            if (wantedTicks_ < 60) ChaseJoined(speed);
+        } else {
+            u.order = -1;
+        }
+        if (u.twoOfficers) --want_;
+        if (want_ != 0) --want_;
+        if (want_ == 0) open_ = false;
+    }
+}
+
+bool Police::Tick(const float player[3], bool inVehicle, bool gunInHand, std::vector<PoliceUnit>& units,
                   int policeCars, float speed, const float* forward)
 {
     ++tick_;
@@ -142,6 +215,8 @@ bool Police::Tick(const float player[3], bool inVehicle, bool gunInHand, const s
     if (felony_ <= 0) limit_ = 0xc80;
     else if (limit_ > 0x140 && limit_ < 0xc80) --limit_;
     if (wait_ > 0) --wait_;
+    if (lost_ > 0) --lost_;  // 0x431c4b
+    for (PoliceUnit& u : units) u.score = 0, u.order = 0;
     // the sources, before the records
     const float v = std::fabs(speed);
     if (inVehicle && float(limit_ >> 5) < v) a_[17].now = true;
@@ -196,8 +271,9 @@ bool Police::Tick(const float player[3], bool inVehicle, bool gunInHand, const s
     group_ ^= 1;
     if (group_ != 0) return false;
     felony_ = std::min(std::max(raiseA_, raiseB_) + raiseC_, 1.0f);
-    Look(player, units);
+    Look(player, forward, units);
     wanted_ = felony_ > 0;
+    Allocate(units, speed);
     // 0x435db0: a patrol car, while there are at most 2 units and fewer
     // than kPoliceCars police cars (the pursuit's own dispatch, when a felon
     // is known, is not here)
