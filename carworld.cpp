@@ -334,10 +334,10 @@ void CarWorld::Impact(const BodyContact& c, const float J[3], int hitRecord, flo
     }
 }
 
-bool CarWorld::PairWith(CarWorld& other)
+bool CarWorld::PairWith(CarWorld& other, float* Jout)
 {
     // the car with a group as A: only A's group answers the impulse
-    if (!group.Active() && other.group.Active()) return other.PairWith(*this);
+    if (!group.Active() && other.group.Active()) return other.PairWith(*this, Jout);
     BodyContact hit;
     float J[3] = {};
     const auto own = contacts.onImpulse;
@@ -357,6 +357,7 @@ bool CarWorld::PairWith(CarWorld& other)
     for (int k = 0; k < 3; ++k) back.normal[k] = -hit.normal[k], K[k] = -J[k];
     Impact(hit, J);
     other.Impact(back, K);
+    if (Jout) memcpy(Jout, J, sizeof(J));
     return true;
 }
 

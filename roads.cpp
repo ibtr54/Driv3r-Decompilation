@@ -355,3 +355,51 @@ void RoadNetwork::TickLights(float seconds)
         }
     }
 }
+
+RoadNetwork::NearLane RoadNetwork::Nearest(const float p[3]) const
+{
+    NearLane best;
+    auto d2 = [&](const RoadPoint& q) {
+        const float x = q.pos[0] - p[0], y = q.pos[1] - p[1], z = q.pos[2] - p[2];
+        return x * x + y * y + z * z;
+    };
+    for (size_t e = 0; e < entries.size() && e < roads.size(); ++e) {
+        const Road& r = roads[e];
+        // near enough: a segment's start within its length (+ 10 m) of p
+        bool near = false;
+        for (int k = 0; k < r.count && !near; ++k) {
+            const Segment& s = segments[size_t(r.first + k)];
+            const float x = s.pos[0] - p[0], z = s.pos[2] - p[2], reach = s.length + 10.0f;
+            near = x * x + z * z < reach * reach;
+        }
+        if (!near) continue;
+        for (int side = 0; side < 2; ++side) {
+            for (int ref : side == 0 ? entries[e].forward : entries[e].back) {
+                const int n = std::max(4, int(r.length / 3.0f));
+                auto far2 = [&](float t) { return d2(RefPoint(ref, t)); };
+                int at = 0;
+                float least = far2(0);
+                for (int i = 1; i <= n; ++i) {
+                    const float d = far2(float(i) / float(n));
+                    if (d < least) least = d, at = i;
+                }
+                float lo = std::max(0.0f, float(at - 1) / float(n)), hi = std::min(1.0f, float(at + 1) / float(n));
+                for (int k = 0; k < 14; ++k) {
+                    const float a = lo + (hi - lo) / 3.0f, b = hi - (hi - lo) / 3.0f;
+                    if (far2(a) <= far2(b)) hi = b;
+                    else lo = a;
+                }
+                float t = 0.5f * (lo + hi);
+                if (far2(0) <= far2(t)) t = 0;
+                if (far2(1) <= far2(t)) t = 1;
+                const float d = far2(t);
+                if (d < best.distance * best.distance) {
+                    best.ref = ref, best.road = int(e), best.t = t, best.reversed = side == 1;
+                    best.distance = std::sqrt(d);
+                    best.point = RefPoint(ref, t);
+                }
+            }
+        }
+    }
+    return best;
+}

@@ -656,6 +656,7 @@ void Pedestrians::Collide(Pedestrian& p, const std::vector<PedVehicle>& cars)
             p.ticks = 0;
             p.health -= speed2 < 319.7516f ? 0.1f : speed2 < 719.4412f ? 0.3f : 0.5f;  // 0x4c0c10
             Play(p, kActCar, "Hit_By_Car");
+            if (onStruck) onStruck(c);
             if (log)
                 log("People: a vehicle at %.1f m/s throws one at (%.1f %.1f), health %.2f", std::sqrt(speed2), p.pos[0], p.pos[2],
                     p.health);

@@ -104,6 +104,8 @@ class OverlayGfx
 public:
     bool Load(const std::string& path);
     const Texture* Item(uint32_t id) const;
+    // The MDPC materials in file order (the HUD's sprite numbers, hud.h).
+    const std::vector<Texture>& Materials() const { return materials_; }
 
 private:
     std::vector<Texture> materials_;

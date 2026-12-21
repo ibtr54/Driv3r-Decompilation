@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "anim.h"
@@ -35,6 +36,7 @@ struct PedVehicle
     float pos[3] = {}, dir[3] = {};  // dir: its nose
     float speed = 0;                 // along the nose
     bool driven = false;             // somebody sits in it
+    bool player = false;             // the player's car (the police's crimes)
     std::vector<FootObstacle> boxes;
 };
 
@@ -102,6 +104,8 @@ public:
     const CityGround* ground = nullptr;
     const Props* props = nullptr;
     void (*log)(const char* fmt, ...) = nullptr;
+    // 0x4c5d50 -> 0x4c5f44: a vehicle threw somebody (police vtbl+0xe4).
+    std::function<void(const PedVehicle& by)> onStruck;
 
     // The files must outlive this. False: no footpaths or nobody to walk.
     bool Init(const RoadNetwork& roads, const CharacterFile& file, const AnimBank& bank, const AnimLookup& lookup,

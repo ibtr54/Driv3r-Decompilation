@@ -116,7 +116,9 @@ public:
     // This car's body against another car's: one contact, heard by the
     // damage listeners of both. Stand-in: a car with hinged parts takes the
     // hit as its body alone when the other one has some too.
-    bool PairWith(CarWorld& other);
+    // J: when given, the impulse on this car (or on the other one; the
+    // crimes read its size only).
+    bool PairWith(CarWorld& other, float* J = nullptr);
 
     // The car's physics set up for vehicle v (id, handling table T, the
     // creation pose pos / heading) as main.cpp InitCar did: the model's

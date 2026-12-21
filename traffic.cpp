@@ -1162,16 +1162,18 @@ void Traffic::Drive(TrafficCar& c, const TrafficPlayer& player)
 // a unit sees the player, its time back to 1800 while he is seen, one less
 // a tick otherwise (the original's allocator 0x434dd0 and the chase's own
 // count are not followed yet).
-void Traffic::Pursuit(const float target[3], float heading, float speed, bool wanted, bool seen)
+int Traffic::Pursuit(const float target[3], float heading, float speed, bool wanted, bool seen)
 {
     memcpy(target_, target, sizeof(target_));
     targetHeading_ = heading, targetSpeed_ = speed;
+    int joined = 0;
     for (const auto& c : cars) {
         if (!c->police || c->parked || c->abandoned || c->dead) continue;
         const float* p = c->world.body.pos;
         if (c->mode != 3) {
             if (!wanted || !seen || c->mode == 4) continue;
             c->mode = 3;
+            ++joined;
             c->chaseLeft = 1800;
             c->lights = true;
             c->chaseSteer = c->controls[1];
@@ -1190,6 +1192,7 @@ void Traffic::Pursuit(const float target[3], float heading, float speed, bool wa
             if (log) log("Police: car (vehicle %d) at (%.1f %.1f) leaves the chase", c->model->data->id, p[0], p[2]);
         }
     }
+    return joined;
 }
 
 // Mode 3's controls (0x4255c0 -> 0x420eb0 -> 0x422810), stage 1: aimed
@@ -1230,24 +1233,22 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player)
     // way is used up.
     bool close = false;
     float next[2] = { target_[0], target_[2] };
-    // the other movers (+0x2d18; what fills it is not traced: stand-in, the
-    // 11 nearest other traffic cars within 60 m, not the player)
+    // the other movers: the planner's block (chaser +0x1e44, block +0xed4 =
+    // chaser +0x2d18, count +0x1084), filled by 0x42c5e0: entry 0 the car
+    // itself, then the objects of the world grid's 9 cells around it
+    // (0x412050 -> 0x411f90) within 32 m across (d^2 < 1024) and 8 m up or
+    // down, at most 24, but the car and its target (the player's car, not
+    // in this list)
     ChaseObstacles movers;
     movers.speed = speed;
     movers.width = c.model->half[0] * 2.0f, movers.length = c.model->half[2] * 2.0f;
-    {
-        std::vector<std::pair<float, const TrafficCar*>> near;
-        for (const auto& o : cars) {
-            if (o.get() == &c || !o->model) continue;
-            const float ox = o->world.body.pos[0] - pos[0], oz = o->world.body.pos[2] - pos[2];
-            if (ox * ox + oz * oz < 3600.0f) near.push_back({ ox * ox + oz * oz, o.get() });
-        }
-        std::sort(near.begin(), near.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (size_t i = 0; i < near.size() && i < 11; ++i) {
-            const RigidBody& ob = near[i].second->world.body;
-            movers.boxes.push_back({ ob.pos[0], ob.pos[2], ob.vel[0], ob.vel[2], near[i].second->model->half[0] * 2.0f,
-                                     near[i].second->model->half[2] * 2.0f });
-        }
+    for (const auto& o : cars) {
+        if (o.get() == &c || !o->model || movers.boxes.size() >= 24) continue;
+        const RigidBody& ob = o->world.body;
+        const float ox = ob.pos[0] - pos[0], oz = ob.pos[2] - pos[2], oy = ob.pos[1] - body.pos[1];
+        if (ox * ox + oz * oz >= 1024.0f || std::fabs(oy) >= 8.0f) continue;
+        movers.boxes.push_back({ ob.pos[0], ob.pos[2], ob.vel[0], ob.vel[2], o->model->half[0] * 2.0f,
+                                 o->model->half[2] * 2.0f });
     }
     if (grid && grid->Tiles()) {
         const float px = target_[0] - c.planned[0], pz = target_[2] - c.planned[1];
@@ -1478,7 +1479,9 @@ void Traffic::PairsWith(CarWorld& car)
         const float d[3] = { c->world.body.pos[0] - car.body.pos[0], c->world.body.pos[1] - car.body.pos[1],
                              c->world.body.pos[2] - car.body.pos[2] };
         const float reach = r + c->model->radius + 1.0f;
-        if (Dot3(d, d) >= reach * reach || !car.PairWith(c->world)) continue;
+        float J[3] = {};
+        if (Dot3(d, d) >= reach * reach || !car.PairWith(c->world, J)) continue;
+        if (onPlayerHit) onPlayerHit(*c, J);
         const bool again = c->age - c->touched < 120;
         c->touched = c->age;
         if (!again && ++hits <= 60 && log)

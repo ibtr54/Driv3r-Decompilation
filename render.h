@@ -238,6 +238,14 @@ public:
     void OnLostDevice();
     void OnResetDevice();
     void Release();
+    // Another drawer (the HUD) changed the device's states: the caches of
+    // render / sampler states and the declaration start again.
+    void ForgetStates()
+    {
+        memset(rsValid_, 0, sizeof(rsValid_));
+        memset(samplerValid_, 0, sizeof(samplerValid_));
+        currentDecl_ = nullptr;
+    }
     const std::string& Error() const { return error_; }
     // Counts for the log: effects loaded; groups that will be drawn and
     // groups left out (no effect for their render id, or a vertex layout

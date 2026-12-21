@@ -51,6 +51,7 @@
 #include "peds.h"
 #include "carsound.h"
 #include "police.h"
+#include "hud.h"
 
 #pragma comment(lib, "winmm.lib")  // waveOut (menu sounds, music)
 #pragma comment(lib, "dinput8.lib")  // joystick (DirectInput8Create, c_dfDIJoystick2)
@@ -643,6 +644,8 @@ public:
     // DispatchJoystick): the same as the arrow keys, Enter and Escape.
     virtual void OnPad(WPARAM vk) { OnKey(vk); }
 };
+
+static float Dot3(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
 static const int kWidth = 640, kHeight = 480;  // CreateWindowExA in WinMain (0x576bf0)
 
@@ -3241,6 +3244,7 @@ public:
         MouseLook(false);
         carSounds_.Clear();
         carSounds_.SetDevice(nullptr);
+        hud_.Release();
         city_.Release();
         view_.Close();
         loader_.Wait();
@@ -3343,6 +3347,11 @@ public:
                     city_.failedEffects.empty() ? "" : " (not created:",
                     city_.failedEffects.empty() ? "" : (city_.failedEffects + ")").c_str(), city_.groupsDrawn,
                     city_.groupsSkipped);
+            if (view_.IsOpen()) {
+                const bool hudOk = hud_.Load(view_.Device(), g.gameDir);
+                Log("Level 0x%02x: the HUD (OVERLAYS\\TAKE_A_RIDE.BIN, OVERLAYS.GFX): %s%s", mission,
+                    hudOk ? "" : "not loaded: ", hud_.report.c_str());
+            }
             if (city_.effects) {
                 Log("Level 0x%02x: %zu textures created, %zu not, %zu drawn groups without a texture", mission,
                     city_.textures, city_.texturesSkipped, city_.groupsUntextured);
@@ -3408,6 +3417,27 @@ public:
             trafficTicks_ = 0;
             police_.log = &::Log;
             police_.Reset(rideCops || mission < 0x4d || mission > 0x54);
+            // The crimes' sources (police.h, BOOT_TO_MENU.md section 120)
+            police_.roadAt = [this](const float p[3]) {
+                const RoadNetwork& roads = traffic_.Roads();
+                PoliceRoad r;
+                const RoadNetwork::NearLane n = roads.Nearest(p);
+                if (n.ref < 0) return r;
+                const RoadNetwork::Road& road = roads.roads[size_t(n.road)];
+                r.found = true, r.distance = n.distance, r.t = n.t, r.reversed = n.reversed, r.fast = road.fast;
+                for (int k = 0; k < 3; ++k) r.dir[k] = n.point.dir[k];
+                for (int k = 0; k < 2; ++k) r.light[k] = road.light[k], r.lightIndex[k] = road.lightIndex[k];
+                return r;
+            };
+            police_.lightState = [this](int group, int index) { return traffic_.Roads().LightState(group, index); };
+            traffic_.onPlayerHit = [this](const TrafficCar& c, const float J[3]) {
+                police_.CarHit(J, std::sqrt(Dot3(carBody_.vel, carBody_.vel)),
+                               std::sqrt(Dot3(c.world.body.vel, c.world.body.vel)),
+                               c.police || c.model->data->id == traffic_.policeId, c.mode == 3);
+            };
+            peds_.onStruck = [this](const PedVehicle& by) {
+                if (by.player) police_.PersonHit(false);
+            };
             traffic_.Fill(startEye_, TrafficSees());
             // The cars' sounds (carsound.h): Take A Ride is in Miami
             // (0x4aa100: NICE.VSB for cities 3 / 4, ISTANBUL.VSB for 5 / 6).
@@ -3484,7 +3514,17 @@ public:
         float vp[16], fov = 2.0f * std::atan(1.0f / 1.74654f), aspect = view_.Aspect();
         CameraMatrix(eye, at, fov, aspect, vp);
         float back[3] = { -std::sin(yaw) * std::cos(pitch), -std::sin(pitch), -std::cos(yaw) * std::cos(pitch) };
-        bool ok = view_.Frame(D3DCOLOR_XRGB(0, 0, 0), [&](IDirect3DDevice9*) { city_.Draw(vp, eye, back, fov, aspect); });
+        // The HUD's bars (hud.h): the character's health, the felony, the
+        // car's damage (0x509870: the slot's total, clamped).
+        Hud::Values bars;
+        bars.health = foot_.health;
+        bars.felony = police_.Felony();
+        bars.damage = std::max(0.0f, std::min(1.0f, damage_.total));
+        bool ok = view_.Frame(D3DCOLOR_XRGB(0, 0, 0), [&](IDirect3DDevice9* device) {
+            city_.Draw(vp, eye, back, fov, aspect);
+            hud_.Draw(device, bars, dt);
+            city_.ForgetStates();
+        });
         if (!city_.treeBuild.empty()) {
             Log("Level 0x%02x: tree shadows rebuilt %s", mission, city_.treeBuild.c_str());
             city_.treeBuild.clear();
@@ -3605,6 +3645,14 @@ private:
         world_.log = &::Log;
         const float pos[3] = { draw.body[12], draw.body[13], draw.body[14] };
         world_.Init(*v, id, carTable_, WheelOffset(carTable_, HandlingClass(id)), pos, pose[3]);
+        // the car against the world (no body owner): police vtbl+0xe0
+        {
+            auto own = world_.contacts.onImpulse;
+            world_.contacts.onImpulse = [this, own](const BodyContact& c, const float J[3]) {
+                if (own) own(c, J);
+                police_.WorldHit(J);
+            };
+        }
         world_.onPartBody = [this](const DamageRequest& q) { PartBodyDrawn(q); };
         world_.onWheelOff = [this](CarWorld::LooseWheel& lw) { WheelOffDrawn(lw); };
         // a prop's debris slot freed (the ring of 20 reused): the prop is gone
@@ -4015,11 +4063,14 @@ private:
         } else {
             front[0] = std::sin(foot_.heading), front[1] = 0, front[2] = std::cos(foot_.heading);
         }
-        if (police_.Tick(at, inCar, p.armed, units, traffic_.PoliceCars())) traffic_.SendPolice(at, front, p);
+        const float speed = inCar ? std::sqrt(Dot3(carBody_.vel, carBody_.vel)) : 0.0f;
+        if (police_.Tick(at, inCar, p.armed, units, traffic_.PoliceCars(), speed, front))
+            traffic_.SendPolice(at, front, p);
         // the target's heading and speed for the goal's sectors (0x42a2f0)
         const float targetHeading = std::atan2(front[0], front[2]);
         const float targetSpeed = inCar ? carBody_.vel[0] * carBody_.matrix[2][0] + carBody_.vel[2] * carBody_.matrix[2][2] : 0.0f;
-        traffic_.Pursuit(at, targetHeading, targetSpeed, police_.Felony() > 0, police_.Seen());
+        if (traffic_.Pursuit(at, targetHeading, targetSpeed, police_.Felony() > 0, police_.Seen()) > 0)
+            police_.ChaseJoined(targetSpeed);
     }
     TrafficPlayer TrafficSees()
     {
@@ -4121,7 +4172,10 @@ private:
         traffic_.left.clear();
         if (!peds_.Active()) return;
         std::vector<PedVehicle> cars;
-        if (carOn_) cars.push_back(Meet(world_, !OnFootNow()));
+        if (carOn_) {
+            cars.push_back(Meet(world_, !OnFootNow()));
+            cars.back().player = !OnFootNow();
+        }
         for (const auto& c : traffic_.cars) {
             const float x = c->world.body.pos[0] - eye[0], z = c->world.body.pos[2] - eye[2];
             if (x * x + z * z < 90.0f * 90.0f) cars.push_back(Meet(c->world, c->driver.character >= 0));
@@ -4463,6 +4517,7 @@ private:
             grenade_.on = true;
             for (int k = 0; k < 3; ++k) grenade_.pos[k] = shot.from[k], grenade_.vel[k] = shot.dir[k] * 30.0f;
             grenade_.vel[1] += 2.0f;
+            police_.Grenade();  // 0x5277a0 -> vtbl+0xf8
         } else {
             flash_ = 5;
         }
@@ -4482,12 +4537,22 @@ private:
             int who = peds_.OnRay(shot.from, d, at);
             if (at >= reach || at >= gun.range) who = -1;
             if (who >= 0) reach = at;
+            // the crimes of 0x527ad0's outcomes: a person hit: vtbl+0xf4 and
+            // +0xf0; a car: +0xec and +0xe8; nothing or the world: +0xe8
+            bulletDriver_ = 0;
             if (BulletCar(shot.from, d, reach, gun.range)) {
                 ++car;
+                if (bulletDriver_) police_.Attack(bulletDriver_ == 2, true);
+                police_.ShotHit();
+                if (!bulletDriver_) police_.ShotFired();
             } else if (who >= 0) {
                 peds_.Hurt(who, GunDamage(shot.gun, at), shot.from);
                 ++person;
-            } else if (any) {
+                police_.Attack(false, peds_.people[size_t(who)].health <= 0);
+                police_.ShotHit();
+            } else {
+                police_.ShotFired();
+                if (!any) continue;
                 ++world;
                 nearest = hit.distance;
                 float mark[3];
@@ -4536,6 +4601,7 @@ private:
         TrafficCar* driver = traffic_.DriverOnRay(from, dir, driverAt);
         if (driver && driverAt >= range) driver = nullptr;
         if (driver && driverAt <= best) {
+            bulletDriver_ = driver->police || driver->model->data->id == traffic_.policeId ? 2 : 1;
             traffic_.Kill(*driver, "a bullet");
             return true;
         }
@@ -4551,7 +4617,10 @@ private:
             if (carOn_ && carVehicle_ && first != &world_) ray(world_);
             for (const auto& c : traffic_.cars)
                 if (first != &c->world) ray(c->world);
-            if (driverAt < best) traffic_.Kill(*driver, "a bullet through the glass");
+            if (driverAt < best) {
+                bulletDriver_ = driver->police || driver->model->data->id == traffic_.policeId ? 2 : 1;
+                traffic_.Kill(*driver, "a bullet through the glass");
+            }
             hit = first;
         }
         // No push: only bodies that are no vehicles get one (0x5286d5 -> 0x5287e3)
@@ -4703,6 +4772,8 @@ private:
     CarDoor carDoor_;              // the driver's (doors.h)
     CarSounds carSounds_;          // door sounds (carsound.h)
     Police police_;                // felony and patrol cars (police.h)
+    Hud hud_;                      // the bars at the top left (hud.h)
+    int bulletDriver_ = 0;         // BulletCar: 1 a driver was hit, 2 a police car's
     float roofGround_ = 0;         // crawling out of a car on its roof: the ground's height
     std::vector<float> carRest_;   // carLocal_ with the door shut
     std::vector<float> carLocal_, carWorld_;  // the parts relative to the body, and in the world
@@ -4740,6 +4811,7 @@ private:
 
     void StartLoading()
     {
+        hud_.Release();
         city_.Release();
         view_.Close();
         loading_ = true;

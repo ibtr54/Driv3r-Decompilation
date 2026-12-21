@@ -102,6 +102,20 @@ public:
     // 0x4305e0: the lights' clock: red -> green, 16 s, amber, 4 s, then the
     // next of the group.
     void TickLights(float seconds);
+    // 0x4172e0 -> 0x4121a0 -> 0x403010, as the police's crimes call it (with
+    // 1, 1: the driving lanes): the nearest lane to p, how far (3D), t on
+    // its road and the point there; reversed: a back lane (driven from t = 1).
+    // Stand-in for the walk of the graph's cells outwards from p's (0x403170):
+    // every road whose segments come near.
+    struct NearLane { int ref = -1, road = -1; float distance = 1e6f, t = 0.5f; bool reversed = false; RoadPoint point; };
+    NearLane Nearest(const float p[3]) const;
+    // A light's state (Lights::state; 0 red, 1 green, 2 amber), -1: none.
+    int LightState(int group, int index) const
+    {
+        if (group < 0 || size_t(group) >= lights.size() || index < 0 || size_t(index) >= lights[size_t(group)].state.size())
+            return -1;
+        return lights[size_t(group)].state[size_t(index)];
+    }
 
 private:
     std::vector<Piece> pieces_;

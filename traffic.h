@@ -196,6 +196,10 @@ public:
     void Step(const float eye[3], const TrafficPlayer& player);
     // The player's car against the traffic, in the pairs' phase of its step.
     void PairsWith(CarWorld& car);
+    // A contact of the player's car with a traffic car (the contact callback
+    // 0x44a820 -> police vtbl+0xdc): J the impulse.
+    std::function<void(const TrafficCar& car, const float J[3])> onPlayerHit;
+    const RoadNetwork& Roads() const { return roads_; }
     // 0x529730 for the drivers: the nearest one (dead ones too) on a bullet's
     // way, dir of length 1, and how far; nullptr: none.
     TrafficCar* DriverOnRay(const float from[3], const float dir[3], float& distance) const;
@@ -208,7 +212,8 @@ public:
     // The pursuit, every tick: police cars join a chase of the player while
     // the felony is above 0 and he is seen, and leave it when the chase's
     // time runs out (stage 1, BOOT_TO_MENU.md section 118).
-    void Pursuit(const float target[3], float heading, float speed, bool wanted, bool seen);
+    // Returns how many cars joined the chase this tick.
+    int Pursuit(const float target[3], float heading, float speed, bool wanted, bool seen);
     const class ChaseGrid* grid = nullptr;  // the city's GEBR grid (chase.h), for the chase's paths
     float targetHeading_ = 0, targetSpeed_ = 0;
     int policeId = -1;

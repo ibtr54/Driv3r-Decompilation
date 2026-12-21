@@ -13,10 +13,13 @@ struct CrimeRule
 {
     int delay, hold, repeat, min, add, max;
 };
-// 0x7a2e10: table A (+0x1c / +0x20). Sources found so far: 11 (+0xe4) and
-// 15 (+0x114), a speed in a car (0x78f314..0x78f320); 12 (+0xf0), a way;
-// 13 (+0xfc); 16 (+0x120), against the way; 17 (+0x12c), above the limit.
-// None of them is wired here yet.
+// 0x7a2e10: table A (+0x1c / +0x20). The sources (section 120): 0..2 the
+// player's car hits a car (0x433180), 4 / 6 a civilian / an officer
+// (0x4337c0), 7 / 8 the world (0x4336b0); 11 / 15 speeding, seen in a car
+// (over 50 / 60 mph, 70 / 80 on a fast road: 0x78f314..0x78f320); 12 a red
+// light (leaving a road whose end light is red); 13 (+0xfc, not wired: the
+// car's vtbl+0x44 -> +0x24(0 / 1), meaning unknown); 14 (0x433df0, from the
+// traffic code: not wired); 16 the wrong way; 17 above the limit (+0x2a).
 const CrimeRule kA[18] = {
     { 0, 240, 480, 5, 1, 60 },    { 0, 240, 480, 10, 1, 80 },     { 0, 240, 480, 15, 4, 90 },
     { 0, 120, 480, 30, 4, 100 },  { 0, 120, 480, 40, 4, 100 },    { 0, 120, 480, 35, 4, 100 },
@@ -25,13 +28,22 @@ const CrimeRule kA[18] = {
     { 0, 120, 432000, 5, 5, 60 }, { 240, 30, 240, 5, 2, 60 },     { 0, 60, 240, 10, 2, 80 },
     { 120, 30, 480, 10, 2, 80 },  { 300, 30, 480, 10, 2, 80 },    { 0, 432000, 120, 0, 2, 20 },
 };
-// 0x7a2fc0: table B (+0x24). 0 (+0x138): seen on foot with a gun in hand.
+// 0x7a2fc0: table B (+0x24). 0 (+0x138): seen on foot with a gun in hand;
+// 1 a shot fired; 2 a shot hit something; 3 / 4 a civilian / an officer
+// hurt, 5 / 6 killed; 7 the grenade launcher; 8 (0x433d20: a car of a
+// police unit, maybe taken) and 9..11 not wired.
 const CrimeRule kB[12] = {
     { 0, 432000, 432000, 25, 0, 25 }, { 0, 120, 360, 25, 2, 40 },        { 0, 120, 360, 25, 2, 60 },
     { 0, 120, 120, 30, 2, 80 },       { 0, 120, 120, 35, 4, 90 },        { 0, 120, 120, 40, 4, 100 },
     { 0, 120, 120, 50, 5, 100 },      { 0, 120, 120, 40, 5, 100 },       { 0, 240, 480, 5, 2, 10 },
     { 0, 2400, 432000, 20, 2, 40 },   { 0, 2400, 432000, 20, 3, 50 },    { 0, 2400, 432000, 30, 4, 60 },
 };
+
+const char* const kNamesA[18] = { "a car touched", "a car hit", "a car rammed", "3", "a civilian run over", "5",
+                                  "an officer run over", "a crash", "a hard crash", "9", "10", "speeding",
+                                  "a red light", "13", "14", "fast speeding", "the wrong way", "above the limit" };
+const char* const kNamesB[12] = { "a gun seen", "a shot fired", "a shot hit", "a civilian hurt", "an officer hurt",
+                                  "a civilian killed", "an officer killed", "a grenade", "8", "9", "10", "11" };
 
 // 0x434230 with 0x71b514..0x71b530, index +0x1350 (somebody wanted): seen
 // within 75 / 100 m in a cone of 45 / 90 degrees either side, heard within
@@ -50,8 +62,12 @@ const int kPoliceCars = 2;        // +0x2642 (4 in levels 0x38..0x3a)
 void Police::Reset(bool cops)
 {
     auto keep = log;
+    auto road = roadAt;
+    auto light = lightState;
     *this = Police();
     log = keep;
+    roadAt = road;
+    lightState = light;
     cops_ = cops;
 }
 
@@ -71,6 +87,10 @@ void Police::Crimes(PoliceCrime* list, int count, bool tableB)
             c.on = c.now;
             c.timer = c.on ? r.hold : r.delay;
             if (c.on) raise = true;
+            if (c.on && log && crimeLog_ < 100) {
+                ++crimeLog_;
+                log("Police: crime %c%d (%s)", tableB ? 'B' : 'A', i, tableB ? kNamesB[i] : kNamesA[i]);
+            }
         }
         if (c.on && !raise) {
             if (c.repeat == 0) raise = true;
@@ -112,11 +132,57 @@ void Police::Look(const float player[3], const std::vector<PoliceUnit>& units)
 }
 
 bool Police::Tick(const float player[3], bool inVehicle, bool gunInHand, const std::vector<PoliceUnit>& units,
-                  int policeCars)
+                  int policeCars, float speed, const float* forward)
 {
     ++tick_;
-    // the sources (0x431bb0, before the records): seen on foot, gun in hand
-    if (seen_ && !inVehicle && gunInHand) b_[0].now = true;
+    // 0x431bb0, each entry first: A17's limit counts down to 0x140 (10 m/s)
+    // while wanted, but only from below 0xc80 (100 m/s), where it starts:
+    // it moves once the chase sets it (ChaseJoined); the contact crimes' wait.
+    wantedTicks_ = felony_ <= 0 ? 0 : std::min(wantedTicks_ + 1, 0xffff);
+    if (felony_ <= 0) limit_ = 0xc80;
+    else if (limit_ > 0x140 && limit_ < 0xc80) --limit_;
+    if (wait_ > 0) --wait_;
+    // the sources, before the records
+    const float v = std::fabs(speed);
+    if (inVehicle && float(limit_ >> 5) < v) a_[17].now = true;
+    if (seen_) {
+        if (!inVehicle) {
+            if (gunInHand) b_[0].now = true;
+        } else {
+            // +0x33 / +0x1cf (unknown, 0 here) would stop these
+            if (v > (fastRoad_ ? 35.762f : 26.822f)) a_[15].now = true;
+            else if (v > (fastRoad_ ? 31.292f : 22.351f)) a_[11].now = true;
+            // every 13 ticks: the road (0x4172e0). On a lane (within 5 m,
+            // t inside the road): the road's speed class is taken when it is
+            // entered, and the wrong way is checked above 5 m/s (cos 45
+            // degrees). Off it, after being on one: a red light at the road's
+            // nearer end is a red light run (A12).
+            if (every13_ == 0) {
+                wrongWay_ = false;
+                const PoliceRoad r = roadAt ? roadAt(player) : PoliceRoad();
+                bool stay = false;
+                if (r.found && r.distance < 5.0f) {
+                    if (r.t > 0.0f && r.t < 1.0f) {
+                        if (!onRoad_) fastRoad_ = r.fast, onRoad_ = true;
+                        if (v > 5.0f && forward) {
+                            float dot = r.dir[0] * forward[0] + r.dir[1] * forward[1] + r.dir[2] * forward[2];
+                            if (r.reversed) dot = -dot;
+                            if (dot < 0.70710677f) wrongWay_ = true;
+                        }
+                        stay = true;
+                    } else if (onRoad_) {
+                        const int end = r.t >= 0.5f ? 1 : 0;
+                        if (r.light[end] >= 0 && lightState && lightState(r.light[end], r.lightIndex[end]) == 0) {
+                            a_[12].now = true;
+                            if (log) log("Police: a red light run (light group %d)", r.light[end]);
+                        }
+                    }
+                }
+                if (!stay) onRoad_ = false;
+            }
+            if (wrongWay_) a_[16].now = true;
+        }
+    }
     Crimes(a_, 18, false);
     Crimes(b_, 12, true);
     bool send = false;
@@ -145,4 +211,74 @@ bool Police::Tick(const float player[3], bool inVehicle, bool gunInHand, const s
         logged_ = felony_;
     }
     return send;
+}
+
+// The events. 0x437940 finds the player's entry; every handler wants it seen
+// or heard (0x433ad0 also takes an attack on an officer unseen).
+namespace {
+float Strength(const float J[3])
+{
+    const float x = J[0] * 0.01f, y = J[1] * 0.01f, z = J[2] * 0.01f;  // 0x78e8dc
+    return x * x + y * y + z * z;
+}
+}  // namespace
+
+void Police::CarHit(const float J[3], float ownSpeed, float otherSpeed, bool otherPolice, bool chasing)
+{
+    if (!seen_ && !heard_) return;
+    const float f = Strength(J);
+    if (otherPolice) {
+        // the police car's side: the player is the culprit; a chasing one
+        // makes a wait instead (0x433623: the strength x 0.025, ftol)
+        if (chasing) {
+            wait_ = int(f * 0.025f);
+            return;
+        }
+    } else if (std::fabs(ownSpeed) < std::fabs(otherSpeed)) {
+        return;  // the other car is the faster: its fault (called both ways)
+    }
+    if (wait_ != 0) return;
+    if (f > 2000.0f) (f <= 10000.0f ? a_[1] : a_[2]).now = true;  // 0x78ea28, 0x78ea3c
+    else a_[0].now = true;
+}
+
+void Police::WorldHit(const float J[3])
+{
+    const float f = Strength(J);
+    if (f <= 1000.0f || (!seen_ && !heard_) || wait_ != 0) return;  // 0x78e8cc
+    (f <= 10000.0f ? a_[7] : a_[8]).now = true;
+}
+
+void Police::PersonHit(bool officer)
+{
+    if ((!seen_ && !heard_) || wait_ != 0) return;
+    (officer ? a_[6] : a_[4]).now = true;
+}
+
+void Police::ShotFired()
+{
+    if (seen_ || heard_) b_[1].now = true;
+}
+
+void Police::ShotHit()
+{
+    if (seen_ || heard_) b_[2].now = true;
+}
+
+void Police::Attack(bool officer, bool dead)
+{
+    if (!seen_ && !heard_ && !officer) return;
+    if (dead) (officer ? b_[6] : b_[5]).now = true;
+    else (officer ? b_[4] : b_[3]).now = true;
+}
+
+void Police::ChaseJoined(float speed)
+{
+    if (wantedTicks_ >= 60) return;
+    limit_ = std::max(0x140, ((int(speed) * 2) & 0xffff) * 32);
+}
+
+void Police::Grenade()
+{
+    if (seen_ || heard_) b_[7].now = true;
 }
