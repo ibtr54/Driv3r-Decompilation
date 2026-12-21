@@ -442,6 +442,14 @@ bool CityRenderer::Init(IDirect3DDevice9* device, const std::string& exePath)
         *static_cast<uint32_t*>(lr.pBits) = 0xffffffff;
         white_->UnlockRect(0);
     }
+    if (SUCCEEDED(device_->CreateCubeTexture(1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &blackCube_, nullptr))) {
+        for (int f = 0; f < 6; ++f) {
+            if (SUCCEEDED(blackCube_->LockRect(D3DCUBEMAP_FACES(f), 0, &lr, nullptr, 0))) {
+                *static_cast<uint32_t*>(lr.pBits) = 0xff000000;
+                blackCube_->UnlockRect(D3DCUBEMAP_FACES(f), 0);
+            }
+        }
+    }
     // Declaration index 1 / 2 (0x5d0680): position, normal, texcoord, tangent.
     const D3DVERTEXELEMENT9 elems[] = {
         { 0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
@@ -933,7 +941,12 @@ bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first
         }
         int car = int(packages_.size());
         AddPackage(*vehicle->package);
-        ResolveGroups(packages_.back(), carUid, car, true);
+        // 0x5cbea0 finds a material's package by its uid (up to 0x40) among
+        // the loaded ones: a package naming its own uid (Miami.vvv, 0x2d:
+        // the police car) resolves to itself.
+        std::map<uint32_t, int> own = carUid;
+        if (vehicle->package->uid <= 0x40) own[vehicle->package->uid] = car;
+        ResolveGroups(packages_.back(), own, car, true);
         carPackages[vehicle->package] = car;
         memcpy(vehicleColour_, vehicle->colour, sizeof(vehicleColour_));
         std::map<int, size_t> perFx;
@@ -977,7 +990,9 @@ bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first
             if (known == carPackages.end()) {
                 const int index = int(packages_.size());
                 AddPackage(*p);
-                ResolveGroups(packages_.back(), carUid, index, true);
+                std::map<uint32_t, int> own = carUid;  // its own uid (0x5cbea0), as above
+                if (p->uid <= 0x40) own[p->uid] = index;
+                ResolveGroups(packages_.back(), own, index, true);
                 known = carPackages.emplace(p, index).first;
             }
             trafficPackages_.push_back(known->second);
@@ -2033,9 +2048,10 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
     device_->SetVertexDeclaration(decl_);
     currentDecl_ = decl_;
     // 0x5dc35a: s_TextureEnvironment / s_TextureShine = the cubes when there
-    // are (else the texture the caller passes; here the white one).
-    if (envTex_) shared_->SetTexture(envTex_, cubes_[1] ? static_cast<IDirect3DBaseTexture9*>(cubes_[1]) : white_);
-    if (shineTex_) shared_->SetTexture(shineTex_, cubes_[0] ? static_cast<IDirect3DBaseTexture9*>(cubes_[0]) : white_);
+    // are, else 0x5dc270's fallback ([0x7a5be8]: the black blackCube_).
+    IDirect3DBaseTexture9* fallback = blackCube_ ? static_cast<IDirect3DBaseTexture9*>(blackCube_) : white_;
+    if (envTex_) shared_->SetTexture(envTex_, cubes_[1] ? static_cast<IDirect3DBaseTexture9*>(cubes_[1]) : fallback);
+    if (shineTex_) shared_->SetTexture(shineTex_, cubes_[0] ? static_cast<IDirect3DBaseTexture9*>(cubes_[0]) : fallback);
     DrawSky(eye);
     // The mood (0x5dc1e0): s_FogParams and FOGCOLOR (0x5cefb0), the light
     // (0x5dc3f0): ambient (w 1), directional colour (w 1) and direction
@@ -2178,7 +2194,9 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
                 for (int j = 0; j < 3; ++j) o.world[12 + j] += d[j] * s.lod.offset / n;
         }
         float alpha = s.lod.alpha;
-        if (inst.alpha) alpha *= *inst.alpha;  // stand-in for the request's own alpha (0x80)
+        // 0x5d2990: a request with flag 0x80 (0x4fd7f0's light bar) draws
+        // with min(1.5 x its alpha, 1); any other with alpha 1.
+        if (inst.alpha) alpha = std::min(*inst.alpha * 1.5f, 1.0f);
         uint32_t high = 0;
         if (alpha != 1.0f) {
             high = s.lod.mask & 0x1f;
@@ -2449,6 +2467,8 @@ void CityRenderer::Release()
     trafficParts_.clear();
     trafficShown_ = 0;
     if (white_) white_->Release();
+    if (blackCube_) blackCube_->Release();
+    blackCube_ = nullptr;
     shared_ = nullptr;
     pool_ = nullptr;
     decl_ = nullptr;

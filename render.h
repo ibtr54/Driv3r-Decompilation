@@ -550,6 +550,10 @@ private:
     const std::vector<D3DMATRIX>* drawSkin_ = nullptr;  // the drawn object's bones (BindGroup)
     float drawDamage_ = 0;  // the drawn object's +0x70 (BindGroup)
     IDirect3DTexture9* white_ = nullptr;
+    // 0x5d12b0's 16 x 16 render target ([0x7a5be8], R5G6B5, nothing draws
+    // into it): what 0x5dc270 binds as the environment / shine when a cube
+    // is missing (no shine at night). Here a black 1 x 1 cube.
+    IDirect3DCubeTexture9* blackCube_ = nullptr;
     std::vector<Package> packages_;
     std::vector<Instance> instances_;
     const CityPlacement* city_ = nullptr;
