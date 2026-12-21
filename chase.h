@@ -63,7 +63,11 @@ public:
     // speed): the path's cell centres (x, z pairs) from the first step on.
     // False when the search fails (no way within its 600 open nodes).
     bool Search(const float from[2], float heading, float speed, const float to[2], float toHeading, float toSpeed,
-                std::vector<float>& path, int* expanded = nullptr, const ChaseObstacles* movers = nullptr) const;
+                std::vector<float>& path, int* expanded = nullptr, const ChaseObstacles* movers = nullptr,
+                std::vector<int>* sectors = nullptr) const;
+    // 0x42dbc0: a sector's way (x, z) = (sin, cos) of its heading.
+    static void SectorWay(int sector, float& x, float& z);
+    static float SectorHeading(int sector);
 
 private:
     struct Tile

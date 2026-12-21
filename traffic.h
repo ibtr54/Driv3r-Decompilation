@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "carworld.h"
+#include "route.h"
 #include "doors.h"
 #include "drivers.h"
 #include "mdpc.h"
@@ -128,14 +129,24 @@ struct TrafficCar
     float flash = 0;
     float chaseSteer = 0;   // +0x3c: moves 0.25 an update, within +-1.1 (0x422810)
     int slow = 0, backing = 0;  // +0x42 (7 updates), +0x58 (0xf0, -5 an update)
-    std::vector<float> path;    // the hex search's cell centres (x, z), +0x1908
+    // The chase's route (section 122), the chaser's lists (count +0x1908,
+    // cursor +0x1914): oldest first, the cursor an index into them.
+    std::vector<float> path;    // the rabbit list (x, z; +0x76f8): the hex search to the next waypoint
+    std::vector<int> pathSector;  // its nodes' sectors (+0x15)
     size_t pathAt = 0;
-    float planned[2] = {};      // the target's place when it was planned (+0xeb0)
-    bool havePlan = false;
+    std::vector<RoutePiece> trail;  // the road pieces to the target (+0x2ed0, +0x44b8), the target's last
+    size_t trailAt = 0;             // its cursor (+0x15f4): the piece driven on
+    RoutePiece trailFrom[2], trailTo[2];  // the road search's starts and goals (+0xe80.. of +0x9c)
+    bool trailSearch = false;       // +0xed1 of +0x9c: 0x42e250 searches on the next update
+    std::vector<float> ways;        // the waypoints (x, z; +0x44d0 list +0x1908): 15 m apart on the trail
+    std::vector<int> waySector;
+    size_t waysAt = 0;              // its cursor (+0x5de4): the one the rabbit list leads to
+    int chaseIndex = 0;             // 0..4: its turn in 0x4255c0's cycle (+0x28a)
     float rabbit[2] = {};      // the point driven at (+0x7720, 0x422000)
     float rabbitSpeed = 0;     // its speed (+0x7730)
+    float rabbitHeading = 0;   // the way it runs (+0x7734)
     unsigned brakeCount = 0;   // the brake's pulse (+0x38)
-    int replanWait = 0;        // updates before a used-up way is planned again (+0x1088)
+    int replanWait = 12;       // 0x42b6e0's counter (+0x1088)
     float exitShift = 0;    // what brings the clips' end onto the ground
     bool groundStart = false; // on the roof: the way starts on the ground
     float startGround = 0;    // (0x4d2b00 -> 0x4d2ba0 with param 4 set), there
@@ -246,7 +257,16 @@ private:
     void Extend(TrafficCar& c);
     void Track(TrafficCar& c);
     void Drive(TrafficCar& c, const TrafficPlayer& player);
-    void Pursue(TrafficCar& c, const TrafficPlayer& player);  // mode 3 (0x420eb0 -> 0x422810)
+    // mode 3 (0x420eb0): on its turns of 0x4255c0's cycle the plan (the road
+    // route and the waypoints), the follower and the controls (0x422000 ->
+    // 0x422810); section 122
+    void Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool follow, bool control);
+    void RoadRoute(TrafficCar& c, bool plan);                 // 0x42dd20 + 0x42e250
+    void Waypoints(TrafficCar& c, float rabbitHeading);       // 0x429140
+    bool WaySearch(TrafficCar& c, float fx, float fz, float heading, float speed, float gx, float gz, int gs);  // 0x42a920 -> 0x42a6c0
+    bool Follow(TrafficCar& c, const struct ChaseObstacles& movers, float rabbitHeading);  // 0x42b6e0 + 0x42bb70
+    float RabbitCap(const TrafficCar& c) const;               // 0x422000's speed
+    int chaseTick_ = 0, chaseTurn_ = 0;  // 0x4255c0: +0x289 (0..10) and +0x28a (0..4)
     float target_[3] = {};
     int planLog_ = 0;
     bool ChangeLane(TrafficCar& c, float speed);

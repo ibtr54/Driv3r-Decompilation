@@ -191,6 +191,7 @@ void Traffic::Clear()
     roads_ = RoadNetwork();
     active_ = haveEye_ = false;
     tick_ = cursor_ = made = removed = hits = gotOut = logged_ = 0;
+    chaseTick_ = chaseTurn_ = 0;
     eyeSpeed_ = 0;
 }
 
@@ -1178,8 +1179,28 @@ int Traffic::Pursuit(const float target[3], float heading, float speed, bool wan
             c->lights = true;
             c->chaseSteer = c->controls[1];
             c->slow = c->backing = 0;
-            c->path.clear();
-            c->havePlan = false;
+            // 0x425aa0: a chaser's index (+0x31d, at most 5: here the
+            // first free one, shared past 5)
+            {
+                bool used[5] = {};
+                int n = 0;
+                for (const auto& o : cars)
+                    if (o.get() != c.get() && o->mode == 3) used[o->chaseIndex] = true, ++n;
+                c->chaseIndex = n % 5;
+                for (int k = 0; k < 5; ++k)
+                    if (!used[k]) { c->chaseIndex = k; break; }
+            }
+            // 0x421eb0: the rabbit 0.3125 s ahead of the car (0x78ee4c) at
+            // its speed and heading; its list, the waypoints and the trail
+            // empty
+            c->rabbit[0] = p[0] + c->world.body.vel[0] * 0.3125f;
+            c->rabbit[1] = p[2] + c->world.body.vel[2] * 0.3125f;
+            c->rabbitSpeed = c->Speed();
+            c->rabbitHeading = std::atan2(c->world.body.matrix[2][0], c->world.body.matrix[2][2]);
+            c->path.clear(), c->pathSector.clear(), c->pathAt = 0;
+            c->ways.clear(), c->waySector.clear(), c->waysAt = 0;
+            c->trail.clear(), c->trailAt = 0, c->trailSearch = false;
+            c->replanWait = 12;
             if (c->blocked >= 0) Block(*c, -1);
             if (log)
                 log("Police: car (vehicle %d) at (%.1f %.1f) joins the chase, the player %.0f m away", c->model->data->id, p[0], p[2],
@@ -1195,18 +1216,389 @@ int Traffic::Pursuit(const float target[3], float heading, float speed, bool wan
     return joined;
 }
 
-// Mode 3's controls (0x4255c0 -> 0x420eb0 -> 0x422810), stage 1: aimed
-// straight at the player (the route over the roads, 0x429140 / 0x42b6e0,
-// and the probes ahead, 0x42ca70 / 0x42d030, are not ported). From
-// 0x422810: the angle to the target less the heading, wrapped to +-pi
-// (0x71c144 / 0x78e8f0 / 0x78e8f4); the wheel's demand -(0.7 e) x 4 / pi
-// (0x7a1460, 0x78ec04); the wheel moves by at most 0.25 an update
-// (0x78e9a8) and stays within +-1.1 (0x78e9c8 / 0x78ef74); slow for 7
-// updates (+0x42) -> backing up for 0xf0 / 5 = 48 updates (+0x58) with
-// the wheel the other way. The throttle's own law (its turn and speed
-// branches) is a stand-in: full ahead, brakes when the target is more
-// than 60 degrees aside above 7.5 m/s (0x78e9dc, 0x78e924).
-void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player)
+// The chase's route (section 122), the three stages that 0x420eb0 runs for
+// a car target, each on its own turn of 0x4255c0's cycle: the road route
+// (0x42dd20 + 0x42e250: road pieces from the car to the target, the
+// trail), the waypoints (0x429140: points 15 m apart along the trail's
+// pieces, and the hex search from the last of them to a goal), and the
+// follower (0x42b6e0 + 0x42bb70: the hex search from the rabbit to the next
+// waypoint, the rabbit list the point runs along).
+namespace {
+
+// 0x42f750: the piece the other way.
+RoutePiece Flipped(RoutePiece p)
+{
+    std::swap(p.t0, p.t1);
+    p.reversed = !p.reversed;
+    return p;
+}
+
+// A list's push at the front (0x423df0 / 0x42eda0): at most 200; the
+// cursor goes to the first node pushed into an empty list.
+void PushNode(std::vector<float>& xz, std::vector<int>& sector, size_t& at, float x, float z, int s)
+{
+    if (xz.size() / 2 >= 200) return;
+    if (xz.empty()) at = 0;
+    xz.push_back(x);
+    xz.push_back(z);
+    sector.push_back(s);
+}
+
+// The removal at the back up to the cursor (0x42b310 while back != cursor).
+void DropBehind(std::vector<float>& xz, std::vector<int>& sector, size_t& at)
+{
+    if (at == 0) return;
+    const size_t n = std::min(at, sector.size());
+    xz.erase(xz.begin(), xz.begin() + ptrdiff_t(n * 2));
+    sector.erase(sector.begin(), sector.begin() + ptrdiff_t(n));
+    at -= n;
+}
+
+}  // namespace
+
+// 0x42dd20 (when it is the car's turn to plan) and 0x42e250 (every update):
+// the trail. The nearest roads (0x42f450) to the target and to the car;
+// with no trail: the same road within 50 m (2500 squared, 0x78ede4) one
+// piece the whole road, the way the target lies; further two pieces from
+// the car's side (t +- the distance x 1 / length); another road: a search
+// from the car's road either way (0 -> t + d, 1 -> t - d) to the target's
+// road either way. With a trail: the pieces behind the cursor go; the
+// target on the trail's last road: nothing; within 150 m (0x78eab8; 3D)
+// the trail is the target's road alone, the way its half of the road says
+// (t >= 0.5); else a search from the cursor's piece (both ways when it is
+// the only one). 0x42e250: a goal met at the trail's end is added without a
+// search; else 100 steps of the search (route.h), the trail its way.
+void Traffic::RoadRoute(TrafficCar& c, bool plan)
+{
+    const float* pos = c.world.body.pos;
+    if (plan) {
+        if (c.trail.empty()) c.ways.clear(), c.waySector.clear(), c.waysAt = 0;
+        float dT, tT;
+        int road = roads_.NearestRoad(target_, dT, tT);
+        if (road < 0 && !c.trail.empty()) road = c.trail.back().road;
+        const float ox = target_[0] - pos[0], oy = target_[1] - pos[1], oz = target_[2] - pos[2];
+        const float d2 = ox * ox + oy * oy + oz * oz;
+        if (c.trail.empty()) {
+            float dC, tC;
+            const int car = roads_.NearestRoad(pos, dC, tC);
+            if (road >= 0 && car >= 0) {
+                const float delta = std::sqrt(dC) * roads_.roads[size_t(car)].inverse;
+                const float back = std::max(0.0f, tC - delta), ahead = std::min(1.0f, tC + delta);
+                if (road == car) {
+                    c.trailAt = 0;
+                    if (d2 < 2500.0f) {
+                        c.trail.push_back(Route::Whole(road, tC >= tT));
+                    } else {
+                        const bool on = tC < tT;
+                        const float mid = on ? ahead : back;
+                        c.trail.push_back(Route::Piece(car, on ? 0.0f : 1.0f, mid));
+                        c.trail.push_back(Route::Piece(car, mid, on ? 1.0f : 0.0f));
+                    }
+                } else {
+                    c.trailFrom[0] = Route::Piece(car, 0.0f, ahead);
+                    c.trailFrom[1] = Route::Piece(car, 1.0f, back);
+                    c.trailTo[0] = Route::Whole(road, false);
+                    c.trailTo[1] = Route::Whole(road, true);
+                    c.trailSearch = true;
+                }
+            }
+        } else if (road >= 0) {
+            c.trail.erase(c.trail.begin(), c.trail.begin() + ptrdiff_t(c.trailAt));
+            c.trailAt = 0;
+            if (c.trail.back().road != road) {
+                if (d2 < 150.0f * 150.0f) {
+                    c.trail.clear();
+                    c.trail.push_back(Route::Whole(road, tT >= 0.5f));
+                } else {
+                    c.trailFrom[0] = c.trailFrom[1] = c.trail[c.trailAt];
+                    if (c.trail.size() == 1) c.trailFrom[1] = Flipped(c.trailFrom[1]);
+                    c.trailTo[0] = Route::Whole(road, false);
+                    c.trailTo[1] = Route::Whole(road, true);
+                    c.trailSearch = true;
+                }
+            }
+        }
+    }
+    if (!c.trailSearch) return;
+    c.trailSearch = false;
+    if (!c.trail.empty()) {
+        for (const RoutePiece& g : c.trailTo) {
+            if (Route::LinkCost(roads_, c.trail.back(), g) < 999998.0f) {  // 0x78ef10
+                if (c.trail.size() < 200) c.trail.push_back(g);
+                return;
+            }
+        }
+    }
+    std::vector<RoutePiece> way;
+    int steps = 0;
+    const int state = Route::Search(roads_, c.trailFrom, c.trailTo, way, &steps);
+    c.trail = way;
+    if (c.trail.size() > 200) c.trail.resize(200);
+    c.trailAt = 0;
+    if (log && planLog_ < 60) {
+        ++planLog_;
+        log("Police: car (vehicle %d) at (%.1f %.1f) road route: road %d -> road %d, state %d after %d steps, %zu pieces",
+            c.model->data->id, pos[0], pos[2], c.trailFrom[0].road, c.trailTo[0].road, state, steps, c.trail.size());
+    }
+}
+
+// The hex search from (fx, fz) to the goal node and the nodes that 0x42a6c0
+// adds to the waypoints: about one in 8 of the way's nodes (n >> 3 + 1 of
+// them, round(n / (n >> 3 + 1) + 0.5) apart, the last the goal).
+bool Traffic::WaySearch(TrafficCar& c, float fx, float fz, float heading, float speed, float gx, float gz, int gs)
+{
+    if (!grid || !grid->Tiles()) return false;
+    std::vector<float> cells;
+    std::vector<int> sectors;
+    const float from[2] = { fx, fz }, to[2] = { gx, gz };
+    int steps = 0;
+    const bool ok = grid->Search(from, heading, speed, to, ChaseGrid::SectorHeading(gs), 10.5f, cells, &steps, nullptr, &sectors);
+    if (!ok) return false;
+    std::vector<float> chain = { fx, fz };
+    std::vector<int> chainSector = { ChaseGrid::Sector(heading) };
+    chain.insert(chain.end(), cells.begin(), cells.end());
+    chainSector.insert(chainSector.end(), sectors.begin(), sectors.end());
+    const int n = int(chainSector.size());
+    const int k = n >> 3;
+    const int step = int(std::floor(float(n) / float(k + 1) + 0.5f));  // 0x78e864
+    int skip = n - k * step - 1, count = k + 1;
+    if (skip == -1) skip = 7, count = k;
+    int at = std::min(std::max(skip, 0), n - 1);
+    for (int i = 0; i < count; ++i) {
+        PushNode(c.ways, c.waySector, c.waysAt, chain[size_t(at) * 2], chain[size_t(at) * 2 + 1], chainSector[size_t(at)]);
+        at = std::min(at + step, n - 1);
+    }
+    return true;
+}
+
+// 0x429140: the waypoints, from the rabbit (+0x7720, its heading +0x7734
+// and speed +0x7730). The goal: the target when the cursor's piece is the
+// trail's last; else the end of the cursor's piece (the cursor first moves
+// on when the rabbit, projected onto its road with y 0 (0x4207d0), is
+// within 0.05 of that end, 0x78e86c), the way the piece runs there. No
+// waypoints: a hex search from the rabbit when the goal is 38.4 m away or
+// more (1475 squared, 0x78f220), else the goal alone. Then the waypoints
+// behind the cursor go, and with more than 2 or the trail's cursor at its
+// end: nothing when the last is the goal's node (0x4208d0); the goal alone
+// within 38.4 m; else the last ones nearer the goal than 20 m (400,
+// 0x78eb30) or past it (their sector's way, 0x42dbc0, against the goal) go
+// and the hex search runs from the last one. Otherwise the cursor has moved
+// to the next piece: between pieces (its t0 within 0.05 of an end, 0x78e86c
+// / 0x78e8f8) two points a third of the gap along each road's way when the
+// gap is over 20 m; then points every 15 m (0xf) along the piece, each with
+// the road's way (on the target's road only when the target is further than
+// 100 m, 0x78ea3c, up to the target's place, then the hex search to the
+// target; on others the whole piece).
+void Traffic::Waypoints(TrafficCar& c, float rabbitHeading)
+{
+    if (c.trail.empty()) return;
+    const float rx = c.rabbit[0], rz = c.rabbit[1];
+    auto advance = [&]() {  // 0x423d20
+        if (c.trailAt + 1 >= c.trail.size()) return false;
+        ++c.trailAt;
+        return true;
+    };
+    auto headingOf = [&](const RoutePiece& p, float t, float out[2]) {
+        const RoadPoint q = Route::Point(roads_, p.road, p.reversed, t);
+        float wx = q.dir[0], wz = q.dir[2];
+        if (p.reversed) wx = -wx, wz = -wz;
+        out[0] = q.pos[0], out[1] = q.pos[2];
+        return std::atan2(wx, wz);
+    };
+    auto push = [&](float x, float z, float h) { PushNode(c.ways, c.waySector, c.waysAt, x, z, ChaseGrid::Sector(h)); };
+    float gx = target_[0], gz = target_[2], gh = targetHeading_;
+    if (!c.trail[c.trailAt].Same(c.trail.back())) {
+        const RoutePiece& cur = c.trail[c.trailAt];
+        const float p3[3] = { rx, 0.0f, rz };
+        float d2, pt[3];
+        const float t = roads_.Project(cur.road, p3, d2, pt);
+        if (!cur.reversed ? t > cur.t1 - 0.05f : t < cur.t1 + 0.05f) advance();
+        const RoutePiece& now = c.trail[c.trailAt];
+        float p[2];
+        gh = headingOf(now, now.t1, p);
+        gx = p[0], gz = p[1];
+    }
+    const int gs = ChaseGrid::Sector(gh);
+    auto far = [&](float x, float z) { return (x - rx) * (x - rx) + (z - rz) * (z - rz) >= 1475.0f; };
+    if (c.ways.empty()) {
+        if (far(gx, gz)) {
+            WaySearch(c, rx, rz, rabbitHeading, c.rabbitSpeed, gx, gz, gs);
+            return;
+        }
+        push(gx, gz, gh);
+    }
+    DropBehind(c.ways, c.waySector, c.waysAt);
+    auto searchFromLast = [&](float x, float z, int s) {
+        const size_t last = c.waySector.size() - 1;
+        WaySearch(c, c.ways[last * 2], c.ways[last * 2 + 1], ChaseGrid::SectorHeading(c.waySector[last]), 10.5f, x, z, s);
+    };
+    if (c.waySector.size() > 2 || !advance()) {
+        const size_t last = c.waySector.size() - 1;
+        if (grid && grid->Tiles()) {
+            int ac, ar, bc, br;
+            grid->CellOf(c.ways[last * 2], c.ways[last * 2 + 1], ac, ar);
+            grid->CellOf(gx, gz, bc, br);
+            if (ac == bc && ar == br && c.waySector[last] == gs) return;
+        }
+        if (!far(gx, gz)) {
+            c.ways.clear(), c.waySector.clear(), c.waysAt = 0;
+            push(gx, gz, gh);
+            return;
+        }
+        while (c.waySector.size() > 1) {
+            const size_t f = c.waySector.size() - 1;
+            const float ox = gx - c.ways[f * 2], oz = gz - c.ways[f * 2 + 1];
+            float wx, wz;
+            ChaseGrid::SectorWay(c.waySector[f], wx, wz);
+            if (ox * ox + oz * oz >= 400.0f && wx * ox + wz * oz >= 0.0f) break;
+            c.ways.resize(f * 2), c.waySector.resize(f);  // 0x42b380
+            if (c.waysAt >= f) c.waysAt = f - 1;
+        }
+        searchFromLast(gx, gz, gs);
+        return;
+    }
+    const RoutePiece cur = c.trail[c.trailAt];
+    const RoadNetwork::Road& road = roads_.roads[size_t(cur.road)];
+    auto between = [&]() {
+        if (!(cur.t0 < 0.05f || cur.t0 > 0.95f)) return;
+        const RoutePiece prev = c.trail[c.trailAt - 1];  // 0x42b2e0, then 0x423d20 back
+        float p1[2], p2[2];
+        const float h1 = headingOf(prev, prev.t1, p1), h2 = headingOf(cur, cur.t0, p2);
+        const float dx = p2[0] - p1[0], dz = p2[1] - p1[1], gap2 = dx * dx + dz * dz;
+        if (gap2 <= 400.0f) return;
+        const float s = std::sqrt(gap2) * 0.333333343f;  // 0x78eb98
+        push(p1[0] + std::sin(h1) * s, p1[1] + std::cos(h1) * s, h1);
+        push(p2[0] - std::sin(h2) * s, p2[1] - std::cos(h2) * s, h2);
+    };
+    auto along = [&](float t0, float span, int n) {
+        const float step = n ? span / float(n) * (cur.reversed ? -1.0f : 1.0f) : 0.0f;
+        for (int i = 0; i <= n; ++i) {
+            float p[2];
+            const float h = headingOf(cur, t0 + step * float(i), p);
+            push(p[0], p[1], h);
+        }
+    };
+    if (cur.Same(c.trail.back())) {
+        const float ox = target_[0] - rx, oz = target_[2] - rz;
+        if (ox * ox + oz * oz > 10000.0f) {
+            between();
+            float d2, pt[3];
+            float t = roads_.Project(cur.road, target_, d2, pt);
+            const float delta = std::sqrt(d2) * road.inverse;
+            t = cur.reversed ? t + delta : t - delta;
+            t = std::min(1.0f, std::max(0.0f, t));
+            const float span = std::fabs(t - cur.t0);
+            const int n = int(std::lrint(road.length * span)) / 15;
+            if (n) along(cur.t0, span, n);
+        }
+        if (!c.waySector.empty()) searchFromLast(target_[0], target_[2], ChaseGrid::Sector(targetHeading_));
+        return;
+    }
+    between();
+    const float span = std::fabs(cur.t1 - cur.t0);
+    along(cur.t0, span, int(std::lrint(road.length * span)) / 15);
+}
+
+// 0x42b6e0: the follower. Nothing without waypoints. The rabbit list's
+// nodes behind its cursor go, and the search starts at the cursor's node;
+// with no list, at the rabbit (0x42be40: its cell, its sector and the
+// opposite one unless it is faster than 10). The movers fill (0x42c5e0).
+// The waypoints in a corridor ahead of the car (along its nose -20 .. 30 m,
+// 0x78eeb0 / 0x71be08, aside under 20 m, 400) are passed; all of them
+// passed and the target within 22.4 m (500, 0x78ebe8) of the last: the
+// target's node is added and becomes the cursor. The goal: the waypoints'
+// cursor node (0x42b5e0). The search (0x42a920) and, on its end (0x42bb70 ->
+// 0x42c500), the rabbit list is the way, the start first, the cursor on
+// it. Without a corridor pass the counter (+0x1088) counts down from 12: at
+// 0 it returns false (0x420eb0 then drops the trail and both lists).
+bool Traffic::Follow(TrafficCar& c, const ChaseObstacles& movers, float rabbitHeading)
+{
+    if (c.ways.empty()) return true;
+    const RigidBody& body = c.world.body;
+    float sx = c.rabbit[0], sz = c.rabbit[1], sh = rabbitHeading;
+    float sv = std::fabs(c.rabbitSpeed) > 10.0f ? 10.5f : 0.0f;
+    if (!c.path.empty()) {
+        DropBehind(c.path, c.pathSector, c.pathAt);
+        if (!c.pathSector.empty()) {
+            sx = c.path[0], sz = c.path[1];
+            sh = ChaseGrid::SectorHeading(c.pathSector[0]), sv = 10.5f;
+        }
+    }
+    const float* fwd = body.matrix[2];
+    auto inCorridor = [&](size_t i) {
+        const float dx = c.ways[i * 2] - body.pos[0], dz = c.ways[i * 2 + 1] - body.pos[2];
+        const float a = dx * fwd[0] + dz * fwd[2];
+        return a < 30.0f && a > -20.0f && dx * dx + dz * dz - a * a < 400.0f;
+    };
+    bool passed = false;
+    if (c.waysAt < c.waySector.size() && inCorridor(c.waysAt)) {
+        passed = true;
+        bool all = true;
+        while (c.waysAt + 1 < c.waySector.size()) {
+            ++c.waysAt;
+            if (!inCorridor(c.waysAt)) { all = false; break; }
+        }
+        if (all) {
+            const float ox = target_[0] - c.ways[c.waysAt * 2], oz = target_[2] - c.ways[c.waysAt * 2 + 1];
+            if (ox * ox + oz * oz < 500.0f) {
+                PushNode(c.ways, c.waySector, c.waysAt, target_[0], target_[2], ChaseGrid::Sector(targetHeading_));
+                if (c.waysAt + 1 < c.waySector.size()) ++c.waysAt;  // 0x423db0
+            }
+        }
+    }
+    const size_t g = std::min(c.waysAt, c.waySector.size() - 1);
+    if (grid && grid->Tiles()) {
+        std::vector<float> cells;
+        std::vector<int> sectors;
+        const float from[2] = { sx, sz }, to[2] = { c.ways[g * 2], c.ways[g * 2 + 1] };
+        int steps = 0;
+        const bool ok = grid->Search(from, sh, sv, to, ChaseGrid::SectorHeading(c.waySector[g]), 10.5f, cells, &steps,
+                                     &movers, &sectors);
+        if (ok) {
+            c.path = { sx, sz };
+            c.pathSector = { ChaseGrid::Sector(sh) };
+            c.path.insert(c.path.end(), cells.begin(), cells.end());
+            c.pathSector.insert(c.pathSector.end(), sectors.begin(), sectors.end());
+            if (c.path.size() > 400) c.path.resize(400), c.pathSector.resize(200);
+            c.pathAt = 0;
+        }
+        if (log && planLog_ < 60) {
+            ++planLog_;
+            log("Police: car (vehicle %d) at (%.1f %.1f) follows: waypoint %zu of %zu at (%.1f %.1f), %s, %zu nodes, %d taken",
+                c.model->data->id, body.pos[0], body.pos[2], g + 1, c.waySector.size(), to[0], to[1], ok ? "found" : "none",
+                c.pathSector.size(), steps);
+        }
+    }
+    if (passed) {
+        c.replanWait = 12;
+        return true;
+    }
+    if (--c.replanWait == 0) {
+        c.replanWait = 12;
+        return false;
+    }
+    return true;
+}
+
+// Mode 3 (0x4255c0 -> 0x420eb0 -> 0x422000 / 0x422810), on the turns of
+// 0x4255c0's cycle: plan (the road route and the waypoints), follow (the
+// rabbit list) and control (the point and the controls). From 0x422810:
+// the angle to the target less the heading, wrapped to +-pi (0x71c144 /
+// 0x78e8f0 / 0x78e8f4); the wheel's demand -(0.7 e) x 4 / pi (0x7a1460,
+// 0x78ec04); the wheel moves by at most 0.25 an update (0x78e9a8) and
+// stays within +-1.1 (0x78e9c8 / 0x78ef74); slow for 7 updates (+0x42) ->
+// backing up for 0xf0 / 5 = 48 updates (+0x58) with the wheel the other way.
+float Traffic::RabbitCap(const TrafficCar& c) const
+{
+    const float* pos = c.world.body.pos;
+    const float px = target_[0] - pos[0] + targetSpeed_ * std::sin(targetHeading_);
+    const float pz = target_[2] - pos[2] + targetSpeed_ * std::cos(targetHeading_);
+    const float a = std::max((px * px + pz * pz) * 0.0152f, 37.5f);
+    const float b = std::max(55.0f - 30.0f * 0.0f, 25.0f);
+    return std::min(std::min(100.0f, a), std::min(b, 50.0f));
+}
+
+void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool follow, bool control)
 {
     (void)player;
     const RigidBody& body = c.world.body;
@@ -1214,25 +1606,13 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player)
     const float* fwd = body.matrix[2];
     const float speed = c.Speed();
     c.wrecked = body.matrix[1][1] < 0.3f;
-    c.handbrake = false;
     if (c.dead || c.wrecked) {
-        c.controls[0] = c.controls[1] = 0;
+        if (!control) return;
         c.handbrake = !c.dead;
+        c.controls[0] = c.controls[1] = 0;
         return;
     }
     const float heading = std::atan2(fwd[0], fwd[2]);
-    // the slip (+0x1dd2, 0x423180): the way it moves less the way it
-    // points; none above 100 degrees (0x78ef48)
-    float slip = 0.0f;
-    if (body.vel[0] * body.vel[0] + body.vel[2] * body.vel[2] > 1.0f)
-        slip = Wrap(std::atan2(body.vel[0], body.vel[2]) - heading);
-    if (std::fabs(slip) > 1.74532926f) slip = 0.0f;
-    // The way (section 119): the hex grid's search (0x42a920 / 0x42ad20)
-    // from the car to the player, again when he has gone 38.4 m from the
-    // place it was planned to (0x78f220 = 1475 squared, 0x429140) or the
-    // way is used up.
-    bool close = false;
-    float next[2] = { target_[0], target_[2] };
     // the other movers: the planner's block (chaser +0x1e44, block +0xed4 =
     // chaser +0x2d18, count +0x1084), filled by 0x42c5e0: entry 0 the car
     // itself, then the objects of the world grid's 9 cells around it
@@ -1250,39 +1630,44 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player)
         movers.boxes.push_back({ ob.pos[0], ob.pos[2], ob.vel[0], ob.vel[2], o->model->half[0] * 2.0f,
                                  o->model->half[2] * 2.0f });
     }
-    if (grid && grid->Tiles()) {
-        const float px = target_[0] - c.planned[0], pz = target_[2] - c.planned[1];
-        if (c.replanWait > 0) --c.replanWait;
-        // a used-up way waits for the counter of 12 updates (+0x1088, 0x42b6e0)
-        if (!c.havePlan || px * px + pz * pz >= 1475.0f || (c.pathAt * 2 >= c.path.size() && c.replanWait == 0)) {
-            c.replanWait = 12;
-            const float from[2] = { pos[0], pos[2] }, to[2] = { target_[0], target_[2] };
-            int steps = 0;
-            const bool ok = grid->Search(from, heading, speed, to, targetHeading_, targetSpeed_, c.path, &steps, &movers);
-            if (!ok) c.path.clear();
-            c.pathAt = 0;
-            c.planned[0] = target_[0], c.planned[1] = target_[2];
-            // the point keeps its place (stand-in: the path's cells nearer
-            // the car than the point are passed); on the first plan, the car
-            if (!c.havePlan) c.rabbit[0] = pos[0], c.rabbit[1] = pos[2];
-            const float rx = c.rabbit[0] - pos[0], rz = c.rabbit[1] - pos[2], r2 = rx * rx + rz * rz;
-            while ((c.pathAt + 1) * 2 < c.path.size()) {
-                const float x = c.path[c.pathAt * 2] - pos[0], z = c.path[c.pathAt * 2 + 1] - pos[2];
-                if (x * x + z * z >= r2) break;
-                ++c.pathAt;
-            }
-            c.havePlan = true;
-            if (log && planLog_ < 40) {
-                ++planLog_;
-                log("Police: car (vehicle %d) at (%.1f %.1f) plans a way to (%.1f %.1f): %s, %zu cells, %d nodes taken",
-                    c.model->data->id, pos[0], pos[2], to[0], to[1], ok ? "found" : "none", c.path.size() / 2, steps);
-            }
-        }
+    // 0x420eb0's order: the trail (planning: the waypoints go with an
+    // empty trail), its search, the waypoints (planning: the rabbit list
+    // goes with no waypoints), the follower, the target's node at the
+    // rabbit list's end
+    RoadRoute(c, plan);
+    if (plan) {
+        if (c.ways.empty()) c.path.clear(), c.pathSector.clear(), c.pathAt = 0;
+        Waypoints(c, c.rabbitHeading);
     }
+    if (follow && !Follow(c, movers, c.rabbitHeading)) {
+        c.trail.clear(), c.trailAt = 0, c.trailSearch = false;
+        c.ways.clear(), c.waySector.clear(), c.waysAt = 0;
+        c.path.clear(), c.pathSector.clear(), c.pathAt = 0;
+    }
+    // 0x42bb70 with no search running: the rabbit list's last node between
+    // 1.7 and 4.3 m from the target (2.88 / 18.72 squared, 0x78ef14 /
+    // 0x78f050): the target's node is added
+    if (!c.pathSector.empty()) {
+        const size_t f = c.pathSector.size() - 1;
+        const float ox = c.path[f * 2] - target_[0], oz = c.path[f * 2 + 1] - target_[2], d2 = ox * ox + oz * oz;
+        if (d2 > 2.88f && d2 < 18.72f)
+            PushNode(c.path, c.pathSector, c.pathAt, target_[0], target_[2], ChaseGrid::Sector(targetHeading_));
+    }
+    if (!control) return;
+    c.handbrake = false;
+    // the slip (+0x1dd2, 0x423180): the way it moves less the way it
+    // points; none above 100 degrees (0x78ef48)
+    float slip = 0.0f;
+    if (body.vel[0] * body.vel[0] + body.vel[2] * body.vel[2] > 1.0f)
+        slip = Wrap(std::atan2(body.vel[0], body.vel[2]) - heading);
+    if (std::fabs(slip) > 1.74532926f) slip = 0.0f;
+    bool close = false;
+    float next[2] = { target_[0], target_[2] };
     // 0x422000, the point the car drives at (+0x7720, the "rabbit"). Close
     // behind the player (nearer than 3 v^2 + 15 squared and 700, 0x78e964 /
     // 0x78ea84 / 0x78ee48, pointing within 90 degrees of his heading, and
-    // faster than 5): the player himself at his speed (+0x7746).
+    // faster than 5): the player himself at his speed (+0x7746), the
+    // rabbit list his node alone.
     {
         const float dx = target_[0] - pos[0], dz = target_[2] - pos[2], d2 = dx * dx + dz * dz;
         const float off = std::fabs(Wrap(targetHeading_ - heading));
@@ -1290,15 +1675,23 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player)
             close = true;
             c.rabbit[0] = target_[0], c.rabbit[1] = target_[2];
             c.rabbitSpeed = std::fabs(targetSpeed_);
+            c.path = { target_[0], target_[2] };
+            c.pathSector = { ChaseGrid::Sector(targetHeading_) };
+            c.pathAt = 0;
         }
     }
     if (!close && c.pathAt * 2 < c.path.size()) {
         // otherwise along the path: it waits while it is further than
         // (2 |slip| + 1) (0.390625 v^2 + 4) squared (0x7a1470 / 0x78e8a4;
-        // backing 0.25, 0x7a1474); it takes the next cell within 2 m; it
-        // runs at the least of 100, 37.5 (0x78ee3c: the stand-in for
-        // param_7 x 0.0152), 55 - 30 x [0x770c] (0: stand-in) and the
-        // vehicle's +0x1c (not read: stand-in), for 1/24 s (0x78ee34)
+        // backing 0.25, 0x7a1474); it takes the next node within 2 m; it
+        // runs for 1/24 s (0x78ee34) at the least of 100 (0x78e8d8),
+        // p x 0.0152 (0x78ee40; p the squared distance (x, z) from the car
+        // to where the target will be in a second, at its speed along its
+        // heading (0x420eb0)), at least 37.5 (0x78ee3c) while the target
+        // record's flags (+0x20, 0 in a ride: only the script's 0x430e30
+        // sets them) have bit 0 clear or bit 1 set; 55 - 30 x [+0x770c]
+        // (0x78ee38 / 0x78e90c, at least 25; +0x770c is never written: 55)
+        // and the target record's +0x1c (50, 0x425fb0)
         const float rx = c.rabbit[0] - pos[0], rz = c.rabbit[1] - pos[2];
         const float k = speed >= 0 ? 0.390625f : 0.25f;
         const float hold = (2.0f * std::fabs(slip) + 1.0f) * (k * speed * speed + 4.0f);
@@ -1320,18 +1713,16 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player)
                 }
                 c.pathAt = c.path.size() / 2;
             }
-            if (c.pathAt * 2 < c.path.size()) c.rabbitSpeed = std::min(37.5f, 55.0f);
+            if (c.pathAt * 2 < c.path.size()) c.rabbitSpeed = RabbitCap(c);
             const float n = std::sqrt(nx * nx + nz * nz);
             if (n > 0.0f && c.pathAt * 2 < c.path.size()) {
                 const float step = std::min(n, c.rabbitSpeed * 0.0416666679f);
                 c.rabbit[0] += nx / n * step, c.rabbit[1] += nz / n * step;
+                c.rabbitHeading = std::atan2(nx, nz);
             }
         }
         if (c.pathAt * 2 < c.path.size()) next[0] = c.path[c.pathAt * 2], next[1] = c.path[c.pathAt * 2 + 1];
-    } else if (!close && c.path.empty()) {
-        c.rabbit[0] = target_[0], c.rabbit[1] = target_[2];  // no way: straight at him (stand-in)
-        c.rabbitSpeed = 37.5f;
-    }
+    }  // an empty rabbit list: the point stays where it is (0x422000 returns)
     float aim[2] = { c.rabbit[0], c.rabbit[1] };
     if (grid && grid->Tiles()) {
         // 0x422810's probes (when the point is further than 6 m, 0x78ef68):
@@ -1869,6 +2260,11 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
     if (tick_ % 30 == 0) Place(eye, player, false);
 
     cursor_ = (cursor_ + 1) % kThinkTicks;
+    // 0x4255c0's cycle: +0x289 counts 0..10, then +0x28a 0..4. Chaser
+    // +0x28a plans when +0x289 is 0, the next one follows then, and each
+    // drives when +0x289 % 5 is its index
+    const int sub = chaseTick_, turn = chaseTurn_;
+    if (++chaseTick_ > 10) chaseTick_ = 0, chaseTurn_ = (chaseTurn_ + 1) % 5;
     for (const auto& c : cars) {
         if (c->parked || c->abandoned) continue;
         if (c->mode == 4) {  // released: stops where it is (stand-in)
@@ -1878,8 +2274,8 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
             continue;
         }
         if (c->mode == 3) {
-            // 0x4255c0: the chasers' update spread over 5 ticks
-            if ((tick_ + c->slot) % 5 == 0) Pursue(*c, player);
+            const int i = c->chaseIndex;
+            Pursue(*c, player, sub == 0 && i == turn, sub == 0 && i == (turn + 1) % 5, i == sub % 5);
             continue;
         }
         if (((tick_ + c->slot) & 1) == 0) Track(*c);

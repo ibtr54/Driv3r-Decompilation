@@ -95,6 +95,7 @@ bool RoadNetwork::Load(const std::vector<uint8_t>& d)
         const size_t p = at + 0x1c * i;
         Road r;
         r.length = b.F32(p);
+        r.inverse = b.F32(p + 4);
         r.first = b.U16(p + 0x0e);
         r.count = b.U8(p + 0x18);
         for (int k = 0; k < 2; ++k) {
@@ -209,6 +210,14 @@ bool RoadNetwork::Load(const std::vector<uint8_t>& d)
         list(0x14, e.back);
         list(0x1c, e.walk);
         list(0x24, e.parking);
+        for (size_t s = 0; s < 2; ++s) {
+            const size_t count = b.U8(p + 8 + s), at2 = p + 4 * s + size_t(int32_t(b.U32(p + 4 * s)));
+            for (size_t k = 0; k < count; ++k) {
+                const uint16_t v = b.U16(at2 + 2 * k);
+                if (size_t(v & 0x7fff) >= entryCount) b.ok = false;
+                e.link[s].push_back({ v & 0x7fff, (v & 0x8000) != 0 });
+            }
+        }
         entries.push_back(std::move(e));
     }
     parkingOffset[0] = b.F32(0xc0);
@@ -262,6 +271,78 @@ RoadPoint RoadNetwork::LanePoint(int lane, float t) const
     out.pos[1] += vertical;
     out.pos[2] += out.dir[0] * lateral;
     return out;
+}
+
+RoadPoint RoadNetwork::RoadCentre(int road, float t) const
+{
+    const Road& r = roads[size_t(road)];
+    t = std::min(1.0f, std::max(0.0f, t));
+    float u = 0;
+    int k = 0;
+    for (;; ++k) {
+        const Segment& s = segments[size_t(r.first + k)];
+        if (t <= s.fraction || k + 1 == r.count) {
+            u = s.fraction > 0 ? std::min(1.0f, t / s.fraction) : 0.0f;
+            break;
+        }
+        t -= s.fraction;
+    }
+    const Segment& s = segments[size_t(r.first + k)];
+    RoadPoint out;
+    out.segment = k;
+    for (int c = 0; c < 3; ++c) out.pos[c] = s.pos[c];
+    float want = u * s.length;
+    for (int i = 0; i < s.count; ++i) {
+        const Piece& q = pieces_[size_t(s.first + i)];
+        const bool end = want <= q.length || i + 1 == s.count;
+        const float w = end ? want : q.length;
+        for (int c = 0; c < 3; ++c) out.pos[c] += q.dir[c] * w, out.dir[c] = q.dir[c];
+        out.piece = q.length;
+        if (end) break;
+        want -= w;
+    }
+    return out;
+}
+
+float RoadNetwork::Project(int road, const float p[3], float& dist2, float point[3]) const
+{
+    const Road& r = roads[size_t(road)];
+    dist2 = 3.4028235e38f;
+    float best = 0.5f, start = 0;
+    for (int k = 0; k < r.count; ++k) {
+        const Segment& s = segments[size_t(r.first + k)];
+        float a[3] = { s.pos[0], s.pos[1], s.pos[2] }, along = 0;
+        for (int i = 0; i < s.count; ++i) {
+            const Piece& q = pieces_[size_t(s.first + i)];
+            const float d[3] = { p[0] - a[0], p[1] - a[1], p[2] - a[2] };
+            float w = d[0] * q.dir[0] + d[1] * q.dir[1] + d[2] * q.dir[2];
+            w = std::min(q.length, std::max(0.0f, w));
+            const float c[3] = { a[0] + q.dir[0] * w, a[1] + q.dir[1] * w, a[2] + q.dir[2] * w };
+            const float e2 = (p[0] - c[0]) * (p[0] - c[0]) + (p[1] - c[1]) * (p[1] - c[1]) + (p[2] - c[2]) * (p[2] - c[2]);
+            if (e2 < dist2) {
+                dist2 = e2;
+                memcpy(point, c, sizeof(c));
+                best = start + (s.length > 0 ? (along + w) / s.length : 0.0f) * s.fraction;
+            }
+            for (int j = 0; j < 3; ++j) a[j] += q.dir[j] * q.length;
+            along += q.length;
+        }
+        start += s.fraction;
+    }
+    return best;
+}
+
+int RoadNetwork::NearestRoad(const float p[3], float& dist2, float& t) const
+{
+    int best = -1;
+    dist2 = 3.4028235e38f;
+    t = 0.5f;
+    for (size_t r = 0; r < roads.size(); ++r) {
+        float d2, point[3];
+        const float u = Project(int(r), p, d2, point);
+        if (d2 < dist2) dist2 = d2, t = u, best = int(r);
+    }
+    return best;
 }
 
 RoadPoint RoadNetwork::CurvePoint(int conn, float t) const

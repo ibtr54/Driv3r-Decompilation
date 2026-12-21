@@ -33,6 +33,7 @@ public:
     struct Road  // +0x18, 0x1c bytes
     {
         float length;
+        float inverse;       // +4: 1 / length (0x42dd20, 0x429140)
         int first, count;    // segments
         int light[2];        // +0x14 / +0x15: the group at the road's start / end (-1: none)
         int lightIndex[2];   // +0x16 / +0x17: which light of the group
@@ -65,6 +66,10 @@ public:
     {
         std::vector<int> forward, back, parking;  // lane references
         std::vector<int> walk;                    // +0x1c: the footpaths (peds.h)
+        // +0 / +4 (counts +8 / +9), as a lane reference's: the roads met at
+        // the road's start ([0]) and end ([1]), each {entry, driven from
+        // its end}; +0xa the road itself (0x42f020, 0x42f200)
+        std::vector<Next> link[2];
     };
     struct Lights  // +0x28: states 0 red, 1 green, 2 amber
     {
@@ -93,6 +98,15 @@ public:
     RoadPoint LanePoint(int lane, float t) const;
     RoadPoint RefPoint(int ref, float t) const { return LanePoint(refs[size_t(ref)].lane, t); }
     RoadPoint CurvePoint(int conn, float t) const;
+    // 0x408040 / 0x4082f0: the road's centre line at t and its direction.
+    RoadPoint RoadCentre(int road, float t) const;
+    // 0x408b40: the nearest point of the road's centre line to p (per
+    // segment its pieces, 0x404920): t, the squared distance and the point.
+    float Project(int road, const float p[3], float& dist2, float point[3]) const;
+    // 0x42f450 -> 0x417270 -> 0x40ec40: the nearest road to p, its squared
+    // distance and t; -1: none. Stand-in for the world grid's walk: every
+    // road.
+    int NearestRoad(const float p[3], float& dist2, float& t) const;
     // 0x408920: how the road bends between t0 and t1: 0 not, 1, 2 sharply
     // (a segment of that kind, or two whose directions' dot is below 0.85).
     int Bend(int road, float t0, float t1) const;

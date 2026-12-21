@@ -133,7 +133,8 @@ float ChaseGrid::Movers(const ChaseObstacles& o, float x, float z, float along)
 }
 
 bool ChaseGrid::Search(const float from[2], float heading, float speed, const float to[2], float toHeading, float toSpeed,
-                       std::vector<float>& path, int* expanded, const ChaseObstacles* movers) const
+                       std::vector<float>& path, int* expanded, const ChaseObstacles* movers,
+                       std::vector<int>* sectors) const
 {
     path.clear();
     if (expanded) *expanded = 0;
@@ -259,6 +260,22 @@ bool ChaseGrid::Search(const float from[2], float heading, float speed, const fl
         Centre(nodes[size_t(chain[k])].col, nodes[size_t(chain[k])].row, x, z);
         path.push_back(x);
         path.push_back(z);
+        if (sectors) sectors->push_back(nodes[size_t(chain[k])].dir);
     }
     return true;
+}
+
+void ChaseGrid::SectorWay(int sector, float& x, float& z)
+{
+    static const float kWay[6][2] = { { -0.866025f, 0.5f }, { -0.866025f, -0.5f }, { 0.0f, -1.0f },
+                                      { 0.866025f, -0.5f }, { 0.866025f, 0.5f },   { 0.0f, 1.0f } };
+    if (sector < 0 || sector > 5) { x = z = 0; return; }
+    x = kWay[sector][0], z = kWay[sector][1];
+}
+
+float ChaseGrid::SectorHeading(int sector)
+{
+    float x, z;
+    SectorWay(sector, x, z);
+    return std::atan2(x, z);
 }
