@@ -1,4 +1,5 @@
-// The cars' sounds (BOOT_TO_MENU.md section 115). So far only the doors.
+// The cars' sounds (BOOT_TO_MENU.md sections 115, 119): the doors and the
+// police siren.
 //
 // Data: SOUNDS\<city>.VSB (loaded by 0x4aa100 into [0x8ac494], vtbl
 // 0x7850ac, parser 0x4af000): "81SV", u32 records offset, u32 count, u32
@@ -17,6 +18,14 @@
 // record. Door sounds go into one handle per slot (+0x4c8): 0x4aec90 (open)
 // and 0x4aed20 (slam) start a sound only while that handle is empty
 // (0x4ac2f0), so a slam while the opening still sounds is not heard.
+//
+// The siren (section 119): the slot update 0x4adae0 reads the car's sound
+// state (vtbl+0x48, 0x4f6870 for a car): +0x7e is set while the light bar
+// is on (car +0x24a4) and +0x1f63 is clear. Then it starts, once, the
+// record's +0xb4 sound (vtbl+8, 0x510c80; 4 bytes {bank, sample, volume %,
+// 1 = looping}) on the slot's handle +0x1fc at volume x 1.0, and stops it
+// when the flag goes off. For other cars +0xb4 is the horn (bank 12); for
+// the police cars 9 and 89 it is bank 63 sample 0 looping (24 % / 75 %).
 //
 // The sound (0x5971a0 / 0x594da0): volume = the percent x 0.01 x the
 // categories 3 (overall) and 0 (effects); DirectSound 3D with min distance
@@ -46,6 +55,7 @@ struct CarSoundCar
     const void* key = nullptr;  // the car, as the caller knows it
     int id = 0;                 // vehicle id (VehicleData::id)
     float pos[3] = {}, vel[3] = {};
+    bool siren = false;         // the sound state's +0x7e: the light bar is on
 };
 
 class CarSounds
@@ -87,11 +97,14 @@ private:
         int keep = 0;        // +0x6c0
         float pos[3] = {}, vel[3] = {};
         Voice door;          // +0x4c8
+        Voice siren;         // +0x1fc
         float volume = 0;    // the record's share
     };
     struct Sample { int bank, index; uint32_t rate; std::vector<uint8_t> pcm; IDirectSoundBuffer* master = nullptr; };
 
     void Door(const void* key, int at, const char* what);
+    // 0x5971a0 + 0x496410: the record's sound at +at on a voice; false: none
+    bool Start(Slot& slot, Voice& voice, int at, const char* what);
     void Refresh(const std::vector<CarSoundCar>& cars);
     void Listener();
     IDirectSoundBuffer* MasterOf(int bank, int index, uint32_t& rate);

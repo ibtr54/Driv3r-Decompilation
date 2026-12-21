@@ -92,6 +92,7 @@
     <ClCompile Include="police.cpp" />
     <ClCompile Include="doors.cpp" />
     <ClCompile Include="traffic.cpp" />
+    <ClCompile Include="chase.cpp" />
     <ClCompile Include="treeshadow.cpp" />
     <ClCompile Include="carworld.cpp" />
     <ClCompile Include="marks.cpp" />
@@ -125,6 +126,7 @@
     <ClInclude Include="police.h" />
     <ClInclude Include="doors.h" />
     <ClInclude Include="traffic.h" />
+    <ClInclude Include="chase.h" />
     <ClInclude Include="treeshadow.h" />
     <ClInclude Include="carworld.h" />
     <ClInclude Include="marks.h" />

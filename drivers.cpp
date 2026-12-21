@@ -115,6 +115,19 @@ bool Drivers::Init(const CharacterFile& file, const AnimBank& bank, const AnimLo
             }
         }
     if (!any || file.characters.empty()) return false;
+    // The second officer (0x439090 with 1 gives DRIVE 10 = eADrive_Passenger_Sedan,
+    // 0x4ba9c0's list +0x15060): eAct_Drive = male_sedan_passenger_pose; dead
+    // (condition Dead): male_sedan_passenger_slump.
+    passenger_.assign(file.skeletons.size(), ClipBinding());
+    passengerSlump_.assign(file.skeletons.size(), ClipBinding());
+    for (size_t s = 0; s < file.skeletons.size(); ++s) {
+        const std::string own = file.skeletons[s].name.compare(0, 6, "female") == 0 ? "female" : "male";
+        const AnimLookup::Entry* e = lookup.Find(own, "Default", "Passenger_Sedan", "Default", "Drive");
+        if (!e) e = lookup.Find("male", "Default", "Passenger_Sedan", "Default", "Drive");
+        if (e) passenger_[s].Bind(bank.Find(e->clip), file.skeletons[s]);
+        const AnimLookup::Entry* d = lookup.Find("male", "Dead", "Passenger_Sedan", "Default", "Drive");
+        if (d) passengerSlump_[s].Bind(bank.Find(d->clip), file.skeletons[s]);
+    }
     // male_crawl twice and male_get_up_back in every seat kind
     static const char* const kOut[2][8] = {
         { "", "Exit_Vehicle_StartExit", "Exit_Vehicle_ReachForDoor", "Exit_Vehicle_SlamDoorShut", "Exit_Vehicle_NoDoor",
@@ -252,6 +265,33 @@ int Drivers::PickFlags(uint32_t mask, uint32_t random) const
     // come twice as often and, of an odd count, the last one never does.
     const uint32_t n = uint32_t(list.size()), at = random % n;
     return list[(at + std::max(at, 1u) - 1) % n];
+}
+
+bool Drivers::DrawPassenger(const Driver& d, const float car[16], const float seat[3], float world[16],
+                            std::vector<float>& skin) const
+{
+    if (!file_ || d.character < 0 || size_t(d.character) >= file_->characters.size()) return false;
+    const size_t s = SkeletonOf(d);
+    const Skeleton& k = file_->skeletons[s];
+    if (s >= passenger_.size() || !passenger_[s].clip || k.bones.size() > size_t(kMaxBones)) return false;
+    Pose p;
+    RestPose(k, p);
+    SamplePose(passenger_[s], 0, p);
+    if (d.dead && passengerSlump_[s].clip) {
+        Pose q;
+        RestPose(k, q);
+        const float t = float(d.deadTicks) / 120.0f, w = std::min(1.0f, t / kSlumpFade);
+        SamplePose(passengerSlump_[s], std::min(t, passengerSlump_[s].clip->duration), q);
+        BlendPose(k, p, q, w * w * (3.0f - 2.0f * w));
+    }
+    float bones[kMaxBones * 16];
+    PoseMatrices(k, p, bones);
+    memcpy(world, car, 16 * sizeof(float));
+    const float y = seat[1] - p.rootPos[1];
+    for (int j = 0; j < 3; ++j) world[12 + j] = car[12 + j] + seat[0] * car[j] + y * car[4 + j] + seat[2] * car[8 + j];
+    skin.resize(k.bones.size() * 16);
+    for (size_t b = 0; b < k.bones.size(); ++b) Mul(&k.bindInverse[b * 16], bones + b * 16, &skin[b * 16]);
+    return true;
 }
 
 bool Drivers::Draw(const Driver& d, int kind, const float car[16], const float seat[3], float world[16],

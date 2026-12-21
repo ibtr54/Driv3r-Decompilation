@@ -68,7 +68,8 @@ struct TrafficModel
     float radius = 3;            // the half diagonal of the bounding box (model +0x830)
     float half[3] = {};          // half width, height, length
     float colour[8][4] = {};     // the handling keys 142..149, RGBA (0x50b000)
-    std::vector<int> drawParts;  // per drawn part its model: body, wheels, rims
+    std::vector<int> drawParts;  // per drawn part its model: body, wheels, rims, light bar
+    size_t beacon0 = 0;          // the light bar's first drawn part (VehicleData::beacons)
 };
 
 // One part of a route: a lane, or a junction's curve.
@@ -118,13 +119,30 @@ struct TrafficCar
     float patience = 0;     // seconds of standing before it
     bool abandoned = false; // no longer one of the driving cars
     bool police = false;    // a patrol car sent by the police (police.h)
+    // The pursuit (section 118): the driver's mode (slot +8 vtbl+0xc, +0x534:
+    // 5 patrol, 3 chase, 4 released), the chase's time left (+0x320, 1800 at
+    // 0x424f10), the light bar (slot +0xac) and its phase (+0x17e4, 0x4fca10).
+    int mode = 0;
+    int chaseLeft = 0;
+    bool lights = false;
+    float flash = 0;
+    float chaseSteer = 0;   // +0x3c: moves 0.25 an update, within +-1.1 (0x422810)
+    int slow = 0, backing = 0;  // +0x42 (7 updates), +0x58 (0xf0, -5 an update)
+    std::vector<float> path;    // the hex search's cell centres (x, z), +0x1908
+    size_t pathAt = 0;
+    float planned[2] = {};      // the target's place when it was planned (+0xeb0)
+    bool havePlan = false;
+    float rabbit[2] = {};      // the point driven at (+0x7720, 0x422000)
+    float rabbitSpeed = 0;     // its speed (+0x7730)
+    unsigned brakeCount = 0;   // the brake's pulse (+0x38)
+    int replanWait = 0;        // updates before a used-up way is planned again (+0x1088)
     float exitShift = 0;    // what brings the clips' end onto the ground
     bool groundStart = false; // on the roof: the way starts on the ground
     float startGround = 0;    // (0x4d2b00 -> 0x4d2ba0 with param 4 set), there
     CarDoor door;
 
     // Drawing: the parts in the world after Traffic::Draw.
-    std::vector<float> local, worlds, dent, panel;
+    std::vector<float> local, worlds, dent, panel, glow;  // glow: alpha (1 but the light bar's)
     std::vector<uint8_t> hidden;
     float drawn[16] = {};   // the body's matrix there
     void Place(float f);    // between the last two ticks
@@ -187,6 +205,12 @@ public:
     // coming towards the player; policeId: the city's police model.
     TrafficCar* SendPolice(const float eye[3], const float front[3], const TrafficPlayer& player);
     int PoliceCars() const;
+    // The pursuit, every tick: police cars join a chase of the player while
+    // the felony is above 0 and he is seen, and leave it when the chase's
+    // time runs out (stage 1, BOOT_TO_MENU.md section 118).
+    void Pursuit(const float target[3], float heading, float speed, bool wanted, bool seen);
+    const class ChaseGrid* grid = nullptr;  // the city's GEBR grid (chase.h), for the chase's paths
+    float targetHeading_ = 0, targetSpeed_ = 0;
     int policeId = -1;
 
     // The frame of a driver who is getting out of a car with this matrix: the
@@ -217,6 +241,9 @@ private:
     void Extend(TrafficCar& c);
     void Track(TrafficCar& c);
     void Drive(TrafficCar& c, const TrafficPlayer& player);
+    void Pursue(TrafficCar& c, const TrafficPlayer& player);  // mode 3 (0x420eb0 -> 0x422810)
+    float target_[3] = {};
+    int planLog_ = 0;
     bool ChangeLane(TrafficCar& c, float speed);
     float StopDistance(TrafficCar& c, float speed, float front);
     float TargetSpeed(const TrafficCar& c) const;

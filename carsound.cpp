@@ -46,6 +46,7 @@ void CarSounds::Clear()
 {
     for (Slot& s : slots_) {
         s.door.Stop();
+        s.siren.Stop();
         s = Slot();
     }
     records_.clear();
@@ -64,7 +65,7 @@ void CarSounds::ReleaseSamples()
 void CarSounds::SetDevice(IDirectSound8* ds)
 {
     if (ds == ds_) return;
-    for (Slot& s : slots_) s.door.Stop();
+    for (Slot& s : slots_) s.door.Stop(), s.siren.Stop();
     ReleaseSamples();
     if (listener_) listener_->Release();
     if (primary_) primary_->Release();
@@ -139,41 +140,49 @@ void CarSounds::Door(const void* key, int at, const char* what)
         if (log && dropped <= 20) log("Car sounds: door %s not started, the slot's sound still plays", what);
         return;
     }
-    const int8_t bank = int8_t(slot->record->bytes[at]), index = int8_t(slot->record->bytes[at + 1]);
-    const int percent = int8_t(slot->record->bytes[at + 2]);
+    Start(*slot, slot->door, at, what);
+}
+
+bool CarSounds::Start(Slot& slot, Voice& voice, int at, const char* what)
+{
+    const int8_t bank = int8_t(slot.record->bytes[at]), index = int8_t(slot.record->bytes[at + 1]);
+    const int percent = int8_t(slot.record->bytes[at + 2]);
+    const bool loop = slot.record->bytes[at + 3] == 1;  // the 4th byte (0x4adae0 reads +3)
     // 0x5971a0: bank 0..0x7f, sample 0..0x1f, else nothing
-    if (bank < 0 || index < 0 || index > 0x1f || !ds_) return;
-    const float dx = slot->pos[0] - listen_[12], dy = slot->pos[1] - listen_[13], dz = slot->pos[2] - listen_[14];
+    if (bank < 0 || index < 0 || index > 0x1f || !ds_) return false;
+    const float dx = slot.pos[0] - listen_[12], dy = slot.pos[1] - listen_[13], dz = slot.pos[2] - listen_[14];
     const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
     if (distance > 100.0f) {  // 0x594da0: out of hearing, stopped at once
-        if (log && started + dropped < 200) log("Car sounds: door %s %.1f m away, not heard", what, distance);
-        return;
+        if (log && !loop && started + dropped < 200) log("Car sounds: %s %.1f m away, not heard", what, distance);
+        return false;
     }
     // 0x595110 / 0x595150: overall x effects x the record's share, in
     // millibels: 2000 log10, -10000 below 1e-5
     float v = std::min(1.0f, std::max(0.0f, overall_ * effects_ * float(percent) * 0.01f));
-    if (v < 1e-4f) return;  // 0x594da0: [0x78e914]
+    if (v < 1e-4f) return false;  // 0x594da0: [0x78e914]
     uint32_t rate = 0;
     IDirectSoundBuffer* master = MasterOf(bank, index, rate);
-    if (!master) return;
+    if (!master) return false;
     IDirectSoundBuffer* b = nullptr;
-    if (FAILED(ds_->DuplicateSoundBuffer(master, &b))) return;
-    slot->door.buffer = b;
-    if (SUCCEEDED(b->QueryInterface(IID_IDirectSound3DBuffer, reinterpret_cast<void**>(&slot->door.spatial)))) {
-        IDirectSound3DBuffer* s = slot->door.spatial;
+    if (FAILED(ds_->DuplicateSoundBuffer(master, &b))) return false;
+    voice.buffer = b;
+    if (SUCCEEDED(b->QueryInterface(IID_IDirectSound3DBuffer, reinterpret_cast<void**>(&voice.spatial)))) {
+        IDirectSound3DBuffer* s = voice.spatial;
         s->SetMode(DS3DMODE_NORMAL, DS3D_DEFERRED);
         s->SetMinDistance(5.0f, DS3D_DEFERRED);
         s->SetMaxDistance(100.0f, DS3D_DEFERRED);
-        s->SetPosition(slot->pos[0], slot->pos[1], slot->pos[2], DS3D_DEFERRED);
-        s->SetVelocity(slot->vel[0], slot->vel[1], slot->vel[2], DS3D_DEFERRED);
+        s->SetPosition(slot.pos[0], slot.pos[1], slot.pos[2], DS3D_DEFERRED);
+        s->SetVelocity(slot.vel[0], slot.vel[1], slot.vel[2], DS3D_DEFERRED);
     }
     b->SetVolume(v < 1e-5f ? -10000 : LONG(std::lround(0.30103 * std::log2(double(v)) * 2000.0)));
     b->SetFrequency(rate);  // pitch 1
     if (listener_) listener_->CommitDeferredSettings();
-    b->Play(0, 0, 0);
+    b->Play(0, 0, loop ? DSBPLAY_LOOPING : 0);
     ++started;
     if (log && started <= 60)
-        log("Car sounds: door %s, bank %d sample %d at %d%%, %.1f m from the listener", what, bank, index, percent, distance);
+        log("Car sounds: %s, bank %d sample %d at %d%%%s, %.1f m from the listener", what, bank, index, percent,
+            loop ? " looping" : "", distance);
+    return true;
 }
 
 // 0x4ae890 every 20 ticks: the 8 nearest cars within 150 m (0x50e470).
@@ -199,6 +208,7 @@ void CarSounds::Refresh(const std::vector<CarSoundCar>& cars)
             }
         if (!kept && --s.keep < 1) {  // 0x4ad4e0
             s.door.Stop();
+            s.siren.Stop();
             s = Slot();
         }
     }
@@ -257,19 +267,29 @@ void CarSounds::Tick(const float camera[16], const std::vector<CarSoundCar>& car
             if (x.key == s.key) c = &x;
         if (!c) {
             s.door.Stop();
+            s.siren.Stop();
             s = Slot();
             continue;
         }
         memcpy(s.pos, c->pos, sizeof(s.pos));
         memcpy(s.vel, c->vel, sizeof(s.vel));
+        // 0x4adae0: the siren while the flag is on, started when the
+        // handle is empty; stopped when it goes off
+        if (c->siren && !s.siren.buffer && s.record) {
+            Start(s, s.siren, 0xb4, "siren");
+        } else if (!c->siren && s.siren.buffer) {
+            s.siren.Stop();
+            if (log && started <= 60) log("Car sounds: siren stopped");
+        }
     }
     if (--refresh_ == 0) {
         Refresh(cars);
         refresh_ = 20;
     }
     // 0x594da0 per sound: follow the car, stop beyond 100 m or at the end
-    for (Slot& s : slots_) {
-        Voice& v = s.door;
+    for (Slot& s : slots_)
+        for (Voice* pv : { &s.door, &s.siren }) {
+        Voice& v = *pv;
         if (!v.buffer) continue;
         const float dx = s.pos[0] - listen_[12], dy = s.pos[1] - listen_[13], dz = s.pos[2] - listen_[14];
         DWORD status = 0;
@@ -282,6 +302,6 @@ void CarSounds::Tick(const float camera[16], const std::vector<CarSoundCar>& car
             v.spatial->SetPosition(s.pos[0], s.pos[1], s.pos[2], DS3D_DEFERRED);
             v.spatial->SetVelocity(s.vel[0], s.vel[1], s.vel[2], DS3D_DEFERRED);
         }
-    }
+        }
     if (listener_) listener_->CommitDeferredSettings();
 }

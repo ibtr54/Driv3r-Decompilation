@@ -60,6 +60,9 @@ struct VehicleData
     // +0x17f4 by 0x503da7); -1: none. Vehicle 6: part 1, model 23, centred
     // at the origin (the wheel models sit at a hardpoint).
     int rim = -1;
+    // The light bar (parts of type 8, ids 0x50..0x53; slot +0xac switches
+    // them, 0x4fca10 / 0x4fd7f0 draw them): part id and model.
+    std::vector<std::pair<int, int>> beacons;
     // The body's collision shapes (BOOT_TO_MENU.md section 65): the PDL
     // entry of the part of type 4 (entry 0 in every vehicle checked; vehicle
     // 6: a bounding box and four boxes of surface 11), as 0x5a0b60 gives

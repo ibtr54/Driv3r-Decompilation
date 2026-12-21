@@ -3311,6 +3311,9 @@ public:
             traffic_.log = &::Log;
             traffic_.drivers = haveActor && drivers_.Init(foot_.File(), foot_.Bank(), foot_.Lookup()) ? &drivers_ : nullptr;
             if (!traffic_.drivers) Log("Level 0x%02x: no drivers (no character file or seated clips)", mission);
+            else Log("Level 0x%02x: drivers ready, the passenger's pose on %d skeletons", mission, drivers_.PassengerPoses());
+            traffic_.grid = &loader_.City().chase;
+            Log("Level 0x%02x: the chase grid: %zu GEBR tiles", mission, loader_.City().chase.Tiles());
             // The police model (police.h): the manager's constructor 0x4313e0
             // puts one model in group 0's car list (+0x135c +0x298, 0x431771)
             // from 0x71b584 by city (setup vtbl+0x28: 1 / 2 Miami, 3 / 4 Nice,
@@ -4013,6 +4016,10 @@ private:
             front[0] = std::sin(foot_.heading), front[1] = 0, front[2] = std::cos(foot_.heading);
         }
         if (police_.Tick(at, inCar, p.armed, units, traffic_.PoliceCars())) traffic_.SendPolice(at, front, p);
+        // the target's heading and speed for the goal's sectors (0x42a2f0)
+        const float targetHeading = std::atan2(front[0], front[2]);
+        const float targetSpeed = inCar ? carBody_.vel[0] * carBody_.matrix[2][0] + carBody_.vel[2] * carBody_.matrix[2][2] : 0.0f;
+        traffic_.Pursuit(at, targetHeading, targetSpeed, police_.Felony() > 0, police_.Seen());
     }
     TrafficPlayer TrafficSees()
     {
@@ -4054,7 +4061,10 @@ private:
         };
         if (carOn_ && carVehicle_) add(world_, carVehicle_->id);
         for (const auto& c : traffic_.cars)
-            if (c->model && c->model->data) add(c->world, c->model->data->id);
+            if (c->model && c->model->data) {
+                add(c->world, c->model->data->id);
+                cars.back().siren = c->lights;  // the sound state's +0x7e (0x4f6870)
+            }
         carSounds_.Tick(cam, cars);
     }
 
@@ -4145,14 +4155,14 @@ private:
             t.worlds = &c->worlds;
             t.hidden = &c->hidden;
             t.dents = &c->dent;
+            t.glow = &c->glow;
             memcpy(t.colour, c->model->colour[c->colour], sizeof(t.colour));
             items.push_back(t);
-            // a police car's second officer: the driver's seated pose at the
-            // passenger's seat point (stand-in: the pose 0x439090 asks for, 10
-            // and 2 to 0x4ca700, is not decoded), the wheel held straight
+            // a police car's second officer: DRIVE 10 (eADrive_Passenger_Sedan,
+            // male_sedan_passenger_pose) at the passenger's seat point
             if (c->passenger.character >= 0 && c->model->data->hasPassenger) {
                 CityRenderer::PersonItem q;
-                if (drivers_.Draw(c->passenger, c->model->drive, c->drawn, c->model->data->passenger, q.world, q.skin)) {
+                if (drivers_.DrawPassenger(c->passenger, c->drawn, c->model->data->passenger, q.world, q.skin)) {
                     q.model = drivers_.Character(c->passenger.character).model;
                     q.shadowModel = drivers_.Character(c->passenger.character).shadowModel;
                     people.push_back(std::move(q));

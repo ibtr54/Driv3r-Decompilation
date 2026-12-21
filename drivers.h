@@ -52,6 +52,12 @@ public:
     bool Draw(const Driver& d, int kind, const float car[16], const float seat[3], float world[16],
               std::vector<float>& skin) const;
 
+    // A police car's second officer (DRIVE 10, eADrive_Passenger_Sedan): the
+    // seated passenger's pose at the passenger seat point. False: no clip.
+    int PassengerPoses() const { int n = 0; for (const ClipBinding& b : passenger_) n += b.clip != nullptr; return n; }
+    bool DrawPassenger(const Driver& d, const float car[16], const float seat[3], float world[16],
+                       std::vector<float>& skin) const;
+
     // Getting out (0x4d2180). The clip at a place of the sequence (eAct_: 0
     // Shuffle, 1 Start, 2 Reach_Door, 3 Close_Door, 4 No_Door; on the roof
     // 5, 6, 7 = ExitVehicleUpsideDown1..3), -1: the end.
@@ -75,4 +81,5 @@ private:
     const CharacterFile* file_ = nullptr;
     std::vector<Clips> clips_[5][2];  // [kind][reverse], per skeleton
     std::vector<ClipBinding> slump_[5];  // [kind], per skeleton
+    std::vector<ClipBinding> passenger_, passengerSlump_;  // per skeleton
 };

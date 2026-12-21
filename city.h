@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include "chase.h"
 #include <string>
 #include <vector>
 
@@ -195,6 +196,7 @@ public:
     std::vector<CityTreeCell> treeCells;
     // The GRTD chunks: the ground heights of the cells.
     CityGround ground;
+    ChaseGrid chase;  // the GEBR chunks: the pursuit's hex grid (chase.h)
     // The GEPM / PMLD chunks of the GESR regions (collision).
     std::vector<CityCollisionRegion> collision;
     // The cells' static collision objects (JNR! chunks, BOOT_TO_MENU.md

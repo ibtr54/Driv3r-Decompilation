@@ -1,9 +1,11 @@
 // The civilian traffic: see traffic.h.
 #include "traffic.h"
+#include "chase.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <string>
 
 #include "damage.h"
@@ -151,6 +153,15 @@ void TrafficCar::Place(float f)
             hidden[rim] = !burst || gone;
         }
     }
+    // the light bar (0x4fd7f0): drawn with the body's matrix (part +0x1c =
+    // -1) while on (record +8), with the alpha of 0x4f74a0 from the phase:
+    // 0x50 / 0x51 rise from 0 to 1 and fall, 0x52 / 0x53 the other way
+    for (size_t b = 0; b < v.beacons.size() && model->beacon0 + b < hidden.size(); ++b) {
+        const size_t part = model->beacon0 + b;
+        hidden[part] = !lights;
+        const int id = v.beacons[b].first;
+        glow[part] = id <= 0x51 ? (flash > 1.0f ? 2.0f - flash : flash) : (flash > 1.0f ? flash - 1.0f : 1.0f - flash);
+    }
     memcpy(drawn, body, sizeof(drawn));
     for (size_t i = 0; i * 16 < local.size(); ++i) Mul(&local[i * 16], body, &worlds[i * 16]);
     for (const CarWorld::LooseWheel& lw : world.looseWheels) {
@@ -220,6 +231,8 @@ bool Traffic::Init(const RoadNetwork& roads, const std::vector<VehicleData>& veh
             t->drawParts = v.body;
             for (const VehicleWheel& w : v.wheels) t->drawParts.push_back(w.model);
             if (v.rim >= 0) t->drawParts.insert(t->drawParts.end(), v.wheels.size(), v.rim);
+            t->beacon0 = t->drawParts.size();
+            for (const auto& b : v.beacons) t->drawParts.push_back(b.second);
             models_.push_back(std::move(t));
             break;
         }
@@ -249,6 +262,17 @@ bool Traffic::Init(const RoadNetwork& roads, const std::vector<VehicleData>& veh
             t->drawParts = v.body;
             for (const VehicleWheel& w : v.wheels) t->drawParts.push_back(w.model);
             if (v.rim >= 0) t->drawParts.insert(t->drawParts.end(), v.wheels.size(), v.rim);
+            t->beacon0 = t->drawParts.size();
+            for (const auto& b : v.beacons) t->drawParts.push_back(b.second);
+            if (log) {
+                std::string bar;
+                for (const auto& b : v.beacons) {
+                    char one[40];
+                    snprintf(one, sizeof(one), " 0x%x (model %d)", b.first, b.second);
+                    bar += one;
+                }
+                log("Traffic: police model %d, light bar:%s", v.id, bar.empty() ? " none" : bar.c_str());
+            }
             models_.push_back(std::move(t));
             break;
         }
@@ -450,6 +474,7 @@ TrafficCar* Traffic::Spawn(int index, const float pos[3], const float dir[3], fl
     c->worlds = c->local;
     c->dent.assign(parts, 0.0f);
     c->hidden.assign(parts, 0);
+    c->glow.assign(parts, 1.0f);
     c->panel.assign(c->world.damage.records.size() * 17, 0.0f);
     // the parts and wheels that come off, as the player's car's
     c->world.onPartBody = [c](const DamageRequest& q) {
@@ -583,6 +608,7 @@ TrafficCar* Traffic::SendPolice(const float eye[3], const float front[3], const 
             if (!Clear(p.pos, dir, speed, m.radius * 1.5f, 3.0f, player)) continue;
             TrafficCar* car = Spawn(model, p.pos, dir, speed);
             car->police = true;
+    car->mode = 5;  // patrol (0x435db0: slot +8 vtbl+0xc(5))
             // 0x439790: the officers, the driver (0x439090 with 0: seat id 10)
             // and, if he was made, a second one (with 1: seat id 0xb); each
             // character by 0x4385d0 (the bits 4 of 0x4c6800).
@@ -1127,6 +1153,322 @@ void Traffic::Drive(TrafficCar& c, const TrafficPlayer& player)
     c.controls[2] = c.controls[3] = c.controls[4] = 0;
 }
 
+// The pursuit, stage 1 (BOOT_TO_MENU.md section 118). A police car joins
+// the chase object [0x8ac31c] through +0x60 (0x424f10 -> +0x28 = 0x424bb0):
+// off the traffic (0x417210), the driver's mode 3 (slot +8 vtbl+4 / +0xc),
+// the light bar on (0x435db0: slot +0xac(0x50..0x53, 1, 0)), the chase's
+// time 1800 (+0x320). Released (0x43a800): mode 4, the light bar off.
+// Here every police car in the world joins while the felony is above 0 and
+// a unit sees the player, its time back to 1800 while he is seen, one less
+// a tick otherwise (the original's allocator 0x434dd0 and the chase's own
+// count are not followed yet).
+void Traffic::Pursuit(const float target[3], float heading, float speed, bool wanted, bool seen)
+{
+    memcpy(target_, target, sizeof(target_));
+    targetHeading_ = heading, targetSpeed_ = speed;
+    for (const auto& c : cars) {
+        if (!c->police || c->parked || c->abandoned || c->dead) continue;
+        const float* p = c->world.body.pos;
+        if (c->mode != 3) {
+            if (!wanted || !seen || c->mode == 4) continue;
+            c->mode = 3;
+            c->chaseLeft = 1800;
+            c->lights = true;
+            c->chaseSteer = c->controls[1];
+            c->slow = c->backing = 0;
+            c->path.clear();
+            c->havePlan = false;
+            if (c->blocked >= 0) Block(*c, -1);
+            if (log)
+                log("Police: car (vehicle %d) at (%.1f %.1f) joins the chase, the player %.0f m away", c->model->data->id, p[0], p[2],
+                    std::sqrt((target[0] - p[0]) * (target[0] - p[0]) + (target[2] - p[2]) * (target[2] - p[2])));
+        } else if (seen) {
+            c->chaseLeft = 1800;
+        } else if (--c->chaseLeft <= 0) {
+            c->mode = 4;
+            c->lights = false;
+            if (log) log("Police: car (vehicle %d) at (%.1f %.1f) leaves the chase", c->model->data->id, p[0], p[2]);
+        }
+    }
+}
+
+// Mode 3's controls (0x4255c0 -> 0x420eb0 -> 0x422810), stage 1: aimed
+// straight at the player (the route over the roads, 0x429140 / 0x42b6e0,
+// and the probes ahead, 0x42ca70 / 0x42d030, are not ported). From
+// 0x422810: the angle to the target less the heading, wrapped to +-pi
+// (0x71c144 / 0x78e8f0 / 0x78e8f4); the wheel's demand -(0.7 e) x 4 / pi
+// (0x7a1460, 0x78ec04); the wheel moves by at most 0.25 an update
+// (0x78e9a8) and stays within +-1.1 (0x78e9c8 / 0x78ef74); slow for 7
+// updates (+0x42) -> backing up for 0xf0 / 5 = 48 updates (+0x58) with
+// the wheel the other way. The throttle's own law (its turn and speed
+// branches) is a stand-in: full ahead, brakes when the target is more
+// than 60 degrees aside above 7.5 m/s (0x78e9dc, 0x78e924).
+void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player)
+{
+    (void)player;
+    const RigidBody& body = c.world.body;
+    const float* pos = body.pos;
+    const float* fwd = body.matrix[2];
+    const float speed = c.Speed();
+    c.wrecked = body.matrix[1][1] < 0.3f;
+    c.handbrake = false;
+    if (c.dead || c.wrecked) {
+        c.controls[0] = c.controls[1] = 0;
+        c.handbrake = !c.dead;
+        return;
+    }
+    const float heading = std::atan2(fwd[0], fwd[2]);
+    // the slip (+0x1dd2, 0x423180): the way it moves less the way it
+    // points; none above 100 degrees (0x78ef48)
+    float slip = 0.0f;
+    if (body.vel[0] * body.vel[0] + body.vel[2] * body.vel[2] > 1.0f)
+        slip = Wrap(std::atan2(body.vel[0], body.vel[2]) - heading);
+    if (std::fabs(slip) > 1.74532926f) slip = 0.0f;
+    // The way (section 119): the hex grid's search (0x42a920 / 0x42ad20)
+    // from the car to the player, again when he has gone 38.4 m from the
+    // place it was planned to (0x78f220 = 1475 squared, 0x429140) or the
+    // way is used up.
+    bool close = false;
+    float next[2] = { target_[0], target_[2] };
+    // the other movers (+0x2d18; what fills it is not traced: stand-in, the
+    // 11 nearest other traffic cars within 60 m, not the player)
+    ChaseObstacles movers;
+    movers.speed = speed;
+    movers.width = c.model->half[0] * 2.0f, movers.length = c.model->half[2] * 2.0f;
+    {
+        std::vector<std::pair<float, const TrafficCar*>> near;
+        for (const auto& o : cars) {
+            if (o.get() == &c || !o->model) continue;
+            const float ox = o->world.body.pos[0] - pos[0], oz = o->world.body.pos[2] - pos[2];
+            if (ox * ox + oz * oz < 3600.0f) near.push_back({ ox * ox + oz * oz, o.get() });
+        }
+        std::sort(near.begin(), near.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t i = 0; i < near.size() && i < 11; ++i) {
+            const RigidBody& ob = near[i].second->world.body;
+            movers.boxes.push_back({ ob.pos[0], ob.pos[2], ob.vel[0], ob.vel[2], near[i].second->model->half[0] * 2.0f,
+                                     near[i].second->model->half[2] * 2.0f });
+        }
+    }
+    if (grid && grid->Tiles()) {
+        const float px = target_[0] - c.planned[0], pz = target_[2] - c.planned[1];
+        if (c.replanWait > 0) --c.replanWait;
+        // a used-up way waits for the counter of 12 updates (+0x1088, 0x42b6e0)
+        if (!c.havePlan || px * px + pz * pz >= 1475.0f || (c.pathAt * 2 >= c.path.size() && c.replanWait == 0)) {
+            c.replanWait = 12;
+            const float from[2] = { pos[0], pos[2] }, to[2] = { target_[0], target_[2] };
+            int steps = 0;
+            const bool ok = grid->Search(from, heading, speed, to, targetHeading_, targetSpeed_, c.path, &steps, &movers);
+            if (!ok) c.path.clear();
+            c.pathAt = 0;
+            c.planned[0] = target_[0], c.planned[1] = target_[2];
+            // the point keeps its place (stand-in: the path's cells nearer
+            // the car than the point are passed); on the first plan, the car
+            if (!c.havePlan) c.rabbit[0] = pos[0], c.rabbit[1] = pos[2];
+            const float rx = c.rabbit[0] - pos[0], rz = c.rabbit[1] - pos[2], r2 = rx * rx + rz * rz;
+            while ((c.pathAt + 1) * 2 < c.path.size()) {
+                const float x = c.path[c.pathAt * 2] - pos[0], z = c.path[c.pathAt * 2 + 1] - pos[2];
+                if (x * x + z * z >= r2) break;
+                ++c.pathAt;
+            }
+            c.havePlan = true;
+            if (log && planLog_ < 40) {
+                ++planLog_;
+                log("Police: car (vehicle %d) at (%.1f %.1f) plans a way to (%.1f %.1f): %s, %zu cells, %d nodes taken",
+                    c.model->data->id, pos[0], pos[2], to[0], to[1], ok ? "found" : "none", c.path.size() / 2, steps);
+            }
+        }
+    }
+    // 0x422000, the point the car drives at (+0x7720, the "rabbit"). Close
+    // behind the player (nearer than 3 v^2 + 15 squared and 700, 0x78e964 /
+    // 0x78ea84 / 0x78ee48, pointing within 90 degrees of his heading, and
+    // faster than 5): the player himself at his speed (+0x7746).
+    {
+        const float dx = target_[0] - pos[0], dz = target_[2] - pos[2], d2 = dx * dx + dz * dz;
+        const float off = std::fabs(Wrap(targetHeading_ - heading));
+        if (d2 < 3.0f * targetSpeed_ * targetSpeed_ + 15.0f && d2 < 700.0f && off < 1.57079637f && speed > 5.0f) {
+            close = true;
+            c.rabbit[0] = target_[0], c.rabbit[1] = target_[2];
+            c.rabbitSpeed = std::fabs(targetSpeed_);
+        }
+    }
+    if (!close && c.pathAt * 2 < c.path.size()) {
+        // otherwise along the path: it waits while it is further than
+        // (2 |slip| + 1) (0.390625 v^2 + 4) squared (0x7a1470 / 0x78e8a4;
+        // backing 0.25, 0x7a1474); it takes the next cell within 2 m; it
+        // runs at the least of 100, 37.5 (0x78ee3c: the stand-in for
+        // param_7 x 0.0152), 55 - 30 x [0x770c] (0: stand-in) and the
+        // vehicle's +0x1c (not read: stand-in), for 1/24 s (0x78ee34)
+        const float rx = c.rabbit[0] - pos[0], rz = c.rabbit[1] - pos[2];
+        const float k = speed >= 0 ? 0.390625f : 0.25f;
+        const float hold = (2.0f * std::fabs(slip) + 1.0f) * (k * speed * speed + 4.0f);
+        if (rx * rx + rz * rz < hold) {
+            float nx = c.path[c.pathAt * 2] - c.rabbit[0], nz = c.path[c.pathAt * 2 + 1] - c.rabbit[1];
+            if (nx * nx + nz * nz < 4.0f && (c.pathAt + 1) * 2 < c.path.size()) {
+                ++c.pathAt;
+                nx = c.path[c.pathAt * 2] - c.rabbit[0], nz = c.path[c.pathAt * 2 + 1] - c.rabbit[1];
+            } else if (nx * nx + nz * nz < 4.0f) {
+                // the last cell (0x423db0): the player when he is within
+                // 14 |v| + 9 squared of it (0x78ee44 / 0x78e9fc), at his
+                // speed; else it stops there; then plan again
+                const float tx = target_[0] - c.path[c.pathAt * 2], tz = target_[2] - c.path[c.pathAt * 2 + 1];
+                if (tx * tx + tz * tz < std::fabs(targetSpeed_) * 14.0f + 9.0f) {
+                    c.rabbit[0] = target_[0], c.rabbit[1] = target_[2];
+                    c.rabbitSpeed = std::fabs(targetSpeed_);
+                } else {
+                    c.rabbitSpeed = 0.0f;
+                }
+                c.pathAt = c.path.size() / 2;
+            }
+            if (c.pathAt * 2 < c.path.size()) c.rabbitSpeed = std::min(37.5f, 55.0f);
+            const float n = std::sqrt(nx * nx + nz * nz);
+            if (n > 0.0f && c.pathAt * 2 < c.path.size()) {
+                const float step = std::min(n, c.rabbitSpeed * 0.0416666679f);
+                c.rabbit[0] += nx / n * step, c.rabbit[1] += nz / n * step;
+            }
+        }
+        if (c.pathAt * 2 < c.path.size()) next[0] = c.path[c.pathAt * 2], next[1] = c.path[c.pathAt * 2 + 1];
+    } else if (!close && c.path.empty()) {
+        c.rabbit[0] = target_[0], c.rabbit[1] = target_[2];  // no way: straight at him (stand-in)
+        c.rabbitSpeed = 37.5f;
+    }
+    float aim[2] = { c.rabbit[0], c.rabbit[1] };
+    if (grid && grid->Tiles()) {
+        // 0x422810's probes (when the point is further than 6 m, 0x78ef68):
+        // from 8.4 m, every 4.8 m up to 20.4 m and short of the point, two
+        // points 1.2 m either side of the line (0x78ea98, 2.4 apart
+        // 0x78eb38); a blocked cell sets its side's bit; the first distance
+        // with a bit moves the point aside: one side 0.5, the other -0.5
+        // (0x78e864 / 0x78eabc), both 1.5 away from the way it turns
+        // (0x78ef70 / 0x78ea20), x 1.2 x c4 x the distance over the
+        // probe's; c4 0.9, 0.45 when close and faster than 7.5 (0x78e924)
+        const float ax = aim[0] - pos[0], az = aim[1] - pos[2], dist = std::sqrt(ax * ax + az * az);
+        if (dist * dist > 36.0f) {
+            const float ux = ax / dist, uz = az / dist;
+            const float e0 = Wrap(std::atan2(ax, az) - heading);
+            const float c4 = close && speed > 7.5f ? 0.45f : 0.9f;
+            int cls = 1;
+            {
+                int col, row;
+                grid->CellOf(pos[0], pos[2], col, row);
+                cls = grid->StartClass(col, row);
+            }
+            for (float d = 8.4f; d < dist && d < 20.4f; d += 4.8f) {
+                int bits = 0;
+                for (int side = 0; side < 2; ++side) {
+                    const float off = side ? 1.2f : -1.2f;
+                    const float x = pos[0] + ux * d + uz * off, z = pos[2] + uz * d - ux * off;
+                    int col, row, nextCls;
+                    grid->CellOf(x, z, col, row);
+                    float cost = grid->Cost(col, row, cls, nextCls);
+                    if (cost < ChaseGrid::kBlocked) cost *= ChaseGrid::Movers(movers, x, z, d);
+                    if (cost > 999998.0f) bits |= 1 << side;
+                }
+                if (!bits) continue;
+                const float f = bits == 1 ? 0.5f : bits == 2 ? -0.5f : (e0 > 0 ? -1.5f : 1.5f);
+                const float s = f * (dist / d) * 1.2f * c4;
+                aim[0] += uz * s, aim[1] += -ux * s;
+                break;
+            }
+        }
+    }
+    const float dx = aim[0] - pos[0], dz = aim[1] - pos[2];
+    const float toAim = std::atan2(dx, dz);
+    float e = Wrap(toAim - heading), absE = std::fabs(e);
+    float d2 = dx * dx + dz * dz;
+    // the way the path runs at the point (+0x7734, 0x4206d0; with no path
+    // the player's heading) and the point's motion (+0x7728)
+    float pathDir = targetHeading_, rabbitVel[2] = { 0.0f, 0.0f };
+    {
+        const float nx = next[0] - c.rabbit[0], nz = next[1] - c.rabbit[1], n = std::sqrt(nx * nx + nz * nz);
+        if (!close && n > 0.0f) {
+            pathDir = std::atan2(nx, nz);
+            rabbitVel[0] = nx / n * c.rabbitSpeed, rabbitVel[1] = nz / n * c.rabbitSpeed;
+        }
+    }
+    const float alongPath = Wrap(pathDir - heading);
+    // the corner (+0xc of the stack, 0x422dda): the angle between the way
+    // to the point and the way to the cell after it; k = angle x 8 / pi - 1
+    const float nx = next[0] - pos[0], nz = next[1] - pos[2];
+    const float corner = nx * nx + nz * nz > 0.0f ? std::fabs(Wrap(std::atan2(nx, nz) - toAim)) : 0.0f;
+    const float k = std::max(0.0f, corner * 2.54647899f - 1.0f);
+    // 0x422ef6: which way to drive. f = |e| x 4 / pi - 1; slower than
+    // 1.667 f (0x78ef58) and not backing faster than 3.33 f (0x78ef54), with
+    // the point going away from the car or slower than 2.5 (0x78e928): turn
+    // round, backing with the wheels straight (-1.5, or -1 with them over
+    // 0.5 (0x78e864)); backing (v < 0) otherwise: further than 60 degrees
+    // (0x78e9dc) full lock against e and -1 (0 past -7, 0x78ef50), else
+    // forward at 1.5 with e x 4 / pi (0x423040)
+    const float f = absE * 1.27323954f - 1.0f;
+    const bool away = dx * rabbitVel[0] + dz * rabbitVel[1] > 0.0f || c.rabbitSpeed < 2.5f;
+    float drive = 0.0f, want = 0.0f, vt = 0.0f;
+    if (!(1.66666663f * f <= speed) && !(speed <= -3.33333325f * f) && away) {
+        drive = std::fabs(c.chaseSteer) <= 0.5f ? -1.5f : -1.0f;
+        want = 0.0f;
+    } else if (speed < 0.0f && away) {
+        if (absE > 1.04719755f) {
+            drive = speed <= -7.0f ? 0.0f : -1.0f;
+            want = e >= 0.0f ? 1.1f : -1.1f;
+        } else {
+            drive = 1.5f;
+            want = e * 1.27323954f;
+        }
+    } else {
+        // 0x4230d7: pointing along the path (within 45 degrees, 0x78eaa0)
+        // with the point behind (over 90): the distance counts against it
+        // and it steers along the path
+        if (std::fabs(alongPath) < 0.785398185f && absE > 1.57079637f) {
+            d2 = -d2;
+            e = alongPath, absE = std::fabs(alongPath);
+        }
+        // 0x4231fd: steering -(0.7 slip + e) x 4 / pi x (1 + max(0, 0.04 v
+        // - 1) k) (0x7a1460, 0x78ec04, 0x78e870)
+        want = -(0.7f * slip + e) * 1.27323954f * (std::max(0.0f, speed * 0.04f - 1.0f) * k + 1.0f);
+        // 0x42329a: the speed it wants: the least of 50 / (1 + max(k, k2))
+        // (0x71c01c; k2 = 1 - param_7 x 0.0004 is not known: 0) and the
+        // point's speed + 10 (d^2 - 0.25 v^2) / (0.25 v^2) (0x7a149c: more
+        // when the point is further than half a second); within 0..100.
+        // The drive: (6 x that - 5 v) / 38.5 (0x78ef04, 0x78e954,
+        // 0x78ef34); within 1.1 when it slips little or is slower than 20
+        // (0x78ef30 / 0x78ec50), a brake of -1 in f x 10 of each 10
+        // updates for -1.1 < f < 0
+        const float demand = 0.25f * speed * speed;
+        vt = 50.0f / (1.0f + k);
+        if (demand > 0.0f) vt = std::min(vt, (d2 - demand) / demand * 10.0f + c.rabbitSpeed);
+        else if (d2 < 0.0f) vt = 0.0f;
+        vt = Clamp(vt, 0.0f, 100.0f);
+        drive = (vt * 6.0f - speed * 5.0f) * 0.025974026f;
+        if (std::fabs(slip) <= 0.174532935f || speed <= 20.0f) {
+            if (drive > 1.1f) {
+                drive = 1.1f, c.brakeCount = 0;
+            } else if (drive < 0.0f) {
+                const float fb = std::max(drive, -1.1f);
+                drive = float(c.brakeCount % 10) <= fb * -10.0f ? -1.0f : 0.0f;
+                ++c.brakeCount;
+            } else {
+                c.brakeCount = 0;
+            }
+        } else {
+            drive = Clamp(drive, 0.0f, 1.1f);
+            c.brakeCount = 0;
+        }
+    }
+    // 0x423643: the wheel moves 0.25 an update at most, within 1.1
+    c.chaseSteer = Clamp(Clamp(want, c.chaseSteer - 0.25f, c.chaseSteer + 0.25f), -1.1f, 1.1f);
+    float steer = c.chaseSteer;
+    if (c.backing > 0) {
+        c.backing -= 1;
+        drive = -1.0f;
+        steer = -steer;
+    } else if (std::fabs(speed) < 1.0f) {
+        if (++c.slow >= 7) c.backing = 48, c.slow = 0;
+    } else {
+        c.slow = 0;
+    }
+    c.controls[0] = Clamp(drive, -1.0f, 1.0f);
+    c.controls[1] = Clamp(steer, -1.0f, 1.0f);
+    c.controls[2] = c.controls[3] = c.controls[4] = 0;
+}
+
 // --------------------------------------------------------------- tick --
 
 void Traffic::PairsWith(CarWorld& car)
@@ -1526,6 +1868,17 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
     cursor_ = (cursor_ + 1) % kThinkTicks;
     for (const auto& c : cars) {
         if (c->parked || c->abandoned) continue;
+        if (c->mode == 4) {  // released: stops where it is (stand-in)
+            c->controls[0] = c->Speed() > 0.5f ? -1.0f : 0.0f;
+            c->controls[1] = 0;
+            c->handbrake = c->Speed() <= 0.5f;
+            continue;
+        }
+        if (c->mode == 3) {
+            // 0x4255c0: the chasers' update spread over 5 ticks
+            if ((tick_ + c->slot) % 5 == 0) Pursue(*c, player);
+            continue;
+        }
         if (((tick_ + c->slot) & 1) == 0) Track(*c);
         if (c->slot == cursor_) Drive(*c, player);
     }
@@ -1537,7 +1890,7 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
             if (c->parked) continue;
             if (c->world.hardest > kKills) Kill(*c, "the crash");
             c->dead = c->driver.dead;
-            if (c->abandoned || !drivers) continue;
+            if (c->abandoned || !drivers || c->mode == 3) continue;
             if (const int reason = WantsOut(*c)) Leave(*c, reason, player);
         }
         armed_ = player.onFoot && player.armed;
@@ -1546,6 +1899,9 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
     for (size_t k = 0; k < cars.size(); ++k) {
         TrafficCar& c = *cars[k];
         ++c.age;
+        // 0x4fca10 (slot pre-tick): the light phase, +0.025 a tick, back to 0 at 2
+        c.flash += 0.025f;
+        if (c.flash >= 2.0f) c.flash = 0;
         c.world.debrisOwner = player.car;
         // the cars after it in the list (the player's car met them all in
         // its own step)

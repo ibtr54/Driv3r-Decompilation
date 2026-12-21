@@ -2178,6 +2178,7 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
                 for (int j = 0; j < 3; ++j) o.world[12 + j] += d[j] * s.lod.offset / n;
         }
         float alpha = s.lod.alpha;
+        if (inst.alpha) alpha *= *inst.alpha;  // stand-in for the request's own alpha (0x80)
         uint32_t high = 0;
         if (alpha != 1.0f) {
             high = s.lod.mask & 0x1f;
@@ -2526,6 +2527,7 @@ void CityRenderer::SetTraffic(const std::vector<TrafficItem>& items)
             TrafficPart& p = trafficParts_[trafficShown_];
             memcpy(p.world, &(*t.worlds)[i * 16], sizeof(p.world));
             p.dent = (*t.dents)[i];
+            p.alpha = t.glow && i < t.glow->size() ? (*t.glow)[i] : 1.0f;
             memcpy(p.colour, t.colour, sizeof(p.colour));
             Instance& inst = instances_[size_t(trafficInstances_[trafficShown_++])];
             inst.package = package;
@@ -2533,6 +2535,7 @@ void CityRenderer::SetTraffic(const std::vector<TrafficItem>& items)
             inst.world = p.world;
             inst.damage = &p.dent;
             inst.colour = p.colour;
+            inst.alpha = p.alpha != 1.0f ? &p.alpha : nullptr;
             memcpy(inst.centre, p.world + 12, sizeof(inst.centre));
         }
     }

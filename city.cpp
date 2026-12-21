@@ -53,6 +53,7 @@ bool CityPlacement::Load(const std::vector<uint8_t>& d)
     water = CityWater();
     treeCells.clear();
     ground.Clear();
+    chase.Clear();
     collision.clear();
     dynamicModels.clear();
     propTypes.clear();
@@ -82,6 +83,7 @@ bool CityPlacement::Load(const std::vector<uint8_t>& d)
             if (memcmp(&d[c], "GWTR", 4) == 0 && d[c + 8] == 5 && !LoadGwtr(d, g + U32(d, c + 4), U32(d, c + 12)))
                 return false;
             if (memcmp(&d[c], "ATRD", 4) == 0 && !LoadAtrd(d, g + U32(d, c + 4), U32(d, c + 12))) return false;
+            if (memcmp(&d[c], "GEBR", 4) == 0) chase.Add(d, g + U32(d, c + 4), U32(d, c + 12));
             if (memcmp(&d[c], "GRTD", 4) == 0 && !ground.Add(d, g + U32(d, c + 4), U32(d, c + 12))) {
                 error_ = "GRTD";
                 return false;

@@ -153,6 +153,7 @@ public:
         const std::vector<float>* worlds = nullptr;
         const std::vector<uint8_t>* hidden = nullptr;
         const std::vector<float>* dents = nullptr;
+        const std::vector<float>* glow = nullptr;  // per part its alpha (null: 1)
         float colour[3] = {};
     };
     void SetTraffic(const std::vector<TrafficItem>& items);
@@ -352,6 +353,9 @@ private:
         const float* world = nullptr;
         const float* damage = nullptr;
         const float* colour = nullptr;  // its paint (null: vehicleColour_)
+        // The request's alpha (0x4fd7f0: flag 0x80 with the light bar's
+        // alpha); null: 1.
+        const float* alpha = nullptr;
         // The character: its skinning matrices (transposed, one per bone); a
         // gun: the submesh's matrix is used.
         const std::vector<D3DMATRIX>* skin = nullptr;
@@ -516,7 +520,7 @@ private:
     float vehicleColour_[3] = {};
     // The traffic: per model its package, and the parts drawn (SetTraffic):
     // entries of instances_ made as they are needed and used again.
-    struct TrafficPart { float world[16]; float dent; float colour[3]; };
+    struct TrafficPart { float world[16]; float dent; float colour[3]; float alpha; };
     std::vector<int> trafficPackages_, trafficInstances_;
     std::deque<TrafficPart> trafficParts_;
     size_t trafficShown_ = 0;

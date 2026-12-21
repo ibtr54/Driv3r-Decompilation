@@ -79,6 +79,7 @@ bool ReadUpvh(const std::vector<uint8_t>& d, size_t up, size_t size, VehicleData
         }
         if (unsigned(ref >> 10) != own) continue;  // no model (of this package)
         int model = ref & 0x3ff;
+        if (type == 8 && U16(d, r + 2) >= 0x50 && U16(d, r + 2) <= 0x53) v.beacons.push_back({ int(U16(d, r + 2)), model });
         if (type == 1) {
             v.body.push_back(model);
             v.bodyParts.push_back(int(i));
