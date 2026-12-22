@@ -88,7 +88,8 @@ private:
 // active list and its update, and the node types ported so far: 1 the start,
 // 8 the relay, 6 the mission's failure, 0x13 the character watch (kinds 1
 // to 9 and 12: every one the missions use, section 142), 3 the timer, 0xb the frame delay, 0x18 the message (section 134),
-// 0xc the area (section 135), 0x68 the traffic's setting (section 141).
+// 0xc the area (section 135), 0x68 the traffic's setting (section 141),
+// 0x76 the music (section 143).
 // Every other type is activated (and logged) but does nothing.
 //
 // Node base (0x4878c0 / 0x487940 / 0x59c300; +8 active): turning a node on
@@ -160,6 +161,10 @@ public:
     // mission's things appear and go (0x47e770), 0 as they are.
     struct TrafficSetting { bool clear; int moving, parked; float in, out; };
     std::function<bool(const TrafficSetting& s)> traffic;
+    // Section 143, type 0x76 (class 0xe1, vtable 0x7844b8, On 0x48adc0): the
+    // music from now on: pMusicType 1 the usual, 2 the chase's, 3 a
+    // cutscene's, anything else none (0x4abd90, ridemusic.h).
+    std::function<void(int type)> music;
     void (*log)(const char*, ...) = nullptr;
 
     // An area actor's distance to a point (its object's interface 0xe,

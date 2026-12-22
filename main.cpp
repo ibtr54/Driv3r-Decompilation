@@ -57,6 +57,7 @@
 #include "pickups.h"
 #include "characters.h"
 #include "scriptvehicles.h"
+#include "ridemusic.h"
 
 #pragma comment(lib, "winmm.lib")  // waveOut (menu sounds, music)
 #pragma comment(lib, "dinput8.lib")  // joystick (DirectInput8Create, c_dfDIJoystick2)
@@ -3249,6 +3250,8 @@ public:
         MouseLook(false);
         carSounds_.Clear();
         carSounds_.SetDevice(nullptr);
+        music_.Reset();
+        music_.SetDevice(nullptr);
         hud_.Release();
         text_.Release();
         city_.Release();
@@ -4241,6 +4244,9 @@ private:
                 cars.back().siren = c->lights;  // the sound state's +0x7e (0x4f6870)
             }
         carSounds_.Tick(cam, cars);
+        music_.SetDevice(g_videoSound.ds);
+        music_.SetVolume(cat(g.vol.overall), cat(g.vol.music));
+        music_.Tick();  // the last part of 0x4aabd0
     }
 
     void StepTraffic()
@@ -5355,11 +5361,17 @@ private:
     }
     TextTable missionText_;
     bool missionEnd_ = false;
+    RideMusic music_;
     // 0x47e4b2: once the level is loaded, node 0 on.
     void StartScript()
     {
         missionEnd_ = false;
         engine_ = ScriptEngine();
+        // the music (ridemusic.h): silent until the script asks for one,
+        // which node 0's wires can do at once
+        music_.log = &::Log;
+        music_.SetDevice(g_videoSound.ds);
+        music_.Load(g.gameDir + "\\" + mood_.music);
         engine_.log = &::Log;
         // the watch (type 0x13) on the player: the actor with pRole 1
         // (Mission77's actor 0). Kind 1 (0x487b80): 1 - the damage (the
@@ -5424,6 +5436,7 @@ private:
         };
         engine_.found = [this](int kind, int number, bool set) { return Found(kind, number, set); };
         // Type 0x68 (section 141): 0x415af0, the densities, 0x47e770.
+        engine_.music = [this](int type) { music_.Request(type); };
         engine_.traffic = [this](const ScriptEngine::TrafficSetting& s) {
             const bool any = traffic_.Active();  // [0x8af9d8]
             if (any) {
@@ -5647,6 +5660,7 @@ private:
 
     void StartLoading()
     {
+        music_.Reset();  // 0x4aacf0, from "restart" (0x54d908)
         hud_.Release();
         text_.Release();
         city_.Release();

@@ -15,6 +15,7 @@ struct Mood
 {
     // Defaults of 0x471870, for keys a file leaves out.
     std::string skydome = "Dev:sky.d3c";            // +0x50 SKYDOME_NAME
+    std::string music;                               // +0xd0 MUSIC_NAME (ridemusic.h)
     float sunElevation = 0.534f;                     // +0x04 SUN_ELEVATION
     float ambient[4] = { 0.3984375f, 0.3984375f, 0.3984375f, 1 };      // +0x180 LIGHT_AMBIENT_COLOUR
     float directional[4] = { 1.1015625f, 1.1015625f, 1.1015625f, 1 };  // +0x1c0 LIGHT_DIRECTIONAL_COLOUR

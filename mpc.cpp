@@ -432,6 +432,14 @@ void ScriptEngine::On(int i)
               t.clear ? ", those there go" : "", done ? "" : ", no traffic here");
         return;
     }
+    case 0x76: {  // 0x48adc0: pFlags is not read, no wires, never on the active list
+        const auto* t = MissionScript::Find(n.props, "pMusicType");  // Init 0x48ada0
+        const int asked = t ? t->Int() : 0, type = asked >= 1 && asked <= 3 ? asked : 0;
+        Event("node %d (music) on: %s", i,
+              type == 1 ? "the usual" : type == 2 ? "the chase's" : type == 3 ? "a cutscene's" : "none");
+        if (music) music(type);
+        return;
+    }
     case 0x81: {  // 0x485480: wires by 0x59efa0 / 0x59f030 only; never active
         auto num = [&n](const char* name) {
             const auto* p = MissionScript::Find(n.props, name);

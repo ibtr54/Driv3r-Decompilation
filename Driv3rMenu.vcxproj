@@ -96,6 +96,7 @@
     <ClCompile Include="chase.cpp" />
     <ClCompile Include="route.cpp" />
     <ClCompile Include="hud.cpp" />
+    <ClCompile Include="ridemusic.cpp" />
     <ClCompile Include="mpc.cpp" />
     <ClCompile Include="screentext.cpp" />
     <ClCompile Include="pickups.cpp" />
@@ -137,6 +138,7 @@
     <ClInclude Include="chase.h" />
     <ClInclude Include="route.h" />
     <ClInclude Include="hud.h" />
+    <ClInclude Include="ridemusic.h" />
     <ClInclude Include="mpc.h" />
     <ClInclude Include="screentext.h" />
     <ClInclude Include="pickups.h" />

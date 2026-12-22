@@ -44,6 +44,12 @@ bool Mood::Load(const std::string& path)
             size_t len = strlen(name);
             if (len && name[len - 1] == '"') name[len - 1] = 0;  // %63s keeps the closing quote
             skydome = name;
+        } else if (is(l, "MUSIC_NAME")) {
+            char name[64] = {};
+            sscanf(l, "MUSIC_NAME: \"%63s\"", name);
+            size_t len = strlen(name);
+            if (len && name[len - 1] == '"') name[len - 1] = 0;
+            music = name;
         } else if (is(l, "SUN_ELEVATION")) {
             sscanf(l, "SUN_ELEVATION: %f", &sunElevation);
         } else if (is(l, "LIGHT_AMBIENT_COLOUR")) {
@@ -85,7 +91,7 @@ bool Mood::Load(const std::string& path)
         }
         // The other keys (street / head lights, car specular,
         // rain, shiny road, sun flare,
-        // music, light glow, time of day, weather, kerb height, headlight
+        // light glow, time of day, weather, kerb height, headlight
         // colours) are not used here.
     }
     BuildSkyMatrix();
