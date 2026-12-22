@@ -20,3 +20,6 @@ Release/
 *.exe
 *.tlog
 *.log
+
+# NuGet packages (Microsoft.DXSDK.D3DX, etc.; restored from packages.config)
+packages/
