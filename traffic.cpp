@@ -93,12 +93,17 @@ bool TrafficDensity::Load(const std::vector<uint8_t>& d)
         if (o + 0x28 > d.size()) return false;
         active = d[o + 0x14] != 0;
         moving = int(std::min<uint32_t>(u32(o + 0x18), kDrivers));
-        parked = int(std::min<uint32_t>(u32(o + 0x1c), 32));
-        out = std::min(f32(o + 0x24), 180.0f);      // 0x410d10
-        in = std::min(f32(o + 0x20), out - 9.6f);
+        parked = int(std::min<uint32_t>(u32(o + 0x1c), kDrivers));  // 0x4102f7
+        Range(f32(o + 0x20), f32(o + 0x24));
         return in > 0;
     }
     return false;
+}
+
+void TrafficDensity::Range(float i, float o)
+{
+    out = std::min(o, 180.0f);
+    in = std::min(i, out - 9.6f);
 }
 
 void TrafficRandom::Seed(uint32_t s)
@@ -931,6 +936,18 @@ void Traffic::Place(const float eye[3], const TrafficPlayer& player, bool first)
 void Traffic::Fill(const float eye[3], const TrafficPlayer& player)
 {
     if (active_) Place(eye, player, true);
+}
+
+int Traffic::ClearCars()
+{
+    int gone = 0;
+    for (size_t k = cars.size(); k-- > 0;) {
+        const TrafficCar& c = *cars[k];
+        if (c.police || c.script >= 0 || c.player) continue;
+        Remove(k);
+        ++gone;
+    }
+    return gone;
 }
 
 void Traffic::Remove(size_t k)

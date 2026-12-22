@@ -1,6 +1,7 @@
 // Missions\MissionNN.mpc: see mpc.h.
 #include "mpc.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -259,10 +260,12 @@ void ScriptEngine::Start(const MissionScript* script)
         if (n.type == 0x13) {  // Init 0x4877f0
             const auto* k = MissionScript::Find(n.props, "pWatchover");
             const auto* a = MissionScript::Find(n.props, "pCharacter");
+            const auto* o = MissionScript::Find(n.props, "pObject");
             const auto* v = MissionScript::Find(n.props, "pValue");
             const auto* f = MissionScript::Find(n.props, "pFlags");
             s.kind = k ? k->Int() : 0;
             s.actor = a && a->type == 7 ? a->Int() : -1;
+            s.object = o && o->type == 7 ? o->Int() : -1;
             s.value = v ? v->Float() : 1.0f;
             s.flags = f ? f->Int() : 0;
             s.first = (~s.flags >> 1) & 1;
@@ -281,6 +284,18 @@ void ScriptEngine::Start(const MissionScript* script)
                 s.activate = (v ? v->Int() : 1) == 1;
                 s.uses = (f && (f->Int() & 2)) ? 1 : 2;
             }
+        } else if (n.type == 0x68) {  // 0x488670
+            const auto* d = MissionScript::Find(n.props, "pDensity");
+            const auto* p = MissionScript::Find(n.props, "pParkedCarDensity");
+            const auto* in = MissionScript::Find(n.props, "pPingInRadius");
+            const auto* out = MissionScript::Find(n.props, "pPingOutRadius");
+            const auto* f = MissionScript::Find(n.props, "pFlags");
+            const int fl = f ? f->Int() : 2;
+            if (d) s.density = d->Int();
+            if (p) s.parked = p->Int();
+            if (in) s.in = in->Float();
+            if (out) s.out = out->Float();
+            s.again = ((fl >> 1) & 1) != 0, s.clear = ((fl >> 16) & 1) != 0;
         } else if (n.type == 0xc) {  // 0x4850f0: both pArea and pActor, or unset
             const auto* a = MissionScript::Find(n.props, "pArea");
             const auto* c = MissionScript::Find(n.props, "pActor");
@@ -405,6 +420,18 @@ void ScriptEngine::On(int i)
         if (s.uses == 2) s.uses = 3;
         return;
     }
+    case 0x68: {  // 0x488730: no wires, never on the active list
+        if (!s.again && s.used) return;
+        s.used = true;
+        // -3 the usual number; else unsigned, at most 12
+        auto count = [](int v, int usual) { return v == -3 ? usual : int(std::min(uint32_t(v), 12u)); };
+        TrafficSetting t{ s.clear, count(s.density, 7), count(s.parked, 1), 0, 0 };
+        if (s.in > 10.0f && s.out > 10.0f) t.in = s.in, t.out = s.out;
+        const bool done = traffic && traffic(t);
+        Event("node %d (traffic) on: %d moving, %d parked, radii %.0f / %.0f%s%s", i, t.moving, t.parked, t.in, t.out,
+              t.clear ? ", those there go" : "", done ? "" : ", no traffic here");
+        return;
+    }
     case 0x81: {  // 0x485480: wires by 0x59efa0 / 0x59f030 only; never active
         auto num = [&n](const char* name) {
             const auto* p = MissionScript::Find(n.props, name);
@@ -491,11 +518,29 @@ void ScriptEngine::Deactivate(int i)
     Event("node %d off", i);
 }
 
+// 0x487a60(node, mode). The object asked for must be the one he sits in
+// (brain +0x18, while the state's vtbl+0xc says he is in it: not while
+// getting in, nor once the way out has begun); none asked for: any. Then
+// interface 1: +8 (0x476f10) drives, +0xc (0x476f90) a passenger, +0x10
+// (0x476fb0) on foot.
+bool ScriptEngine::WatchSeat(int kind, int object, int seat, int vehicle)
+{
+    const bool drives = seat == 4, rides = seat == 5;
+    const bool match = object < 0 || ((drives || rides) && vehicle == object);
+    switch (kind) {
+    case 4: return match && drives;                // mode 2
+    case 6: return match && rides;                 // mode 3
+    case 7: return match && (drives || rides);     // mode 0
+    case 8: return !match || seat == 1;            // mode 1: not in it
+    }
+    return false;
+}
+
 int ScriptEngine::Run(int i)
 {
     State& s = nodes_[i];
     if (script_->nodes[i].type == 0x13) {  // 0x487980: switch on pWatchover - 1
-        const int r = watch ? watch(s.actor, s.kind, s.value) : -1;
+        const int r = watch ? watch(s.actor, s.kind, s.value, s.object) : -1;
         if (r >= 0) Outcome(i, r != 0);
         return 10;
     }

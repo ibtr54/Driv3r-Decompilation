@@ -41,6 +41,7 @@ struct TrafficDensity
     int moving = 0;        // +0x18
     int parked = 0;        // +0x1c
     float in = 120, out = 125;  // +0x20 / +0x24: cars appear at / go beyond (0x410d10)
+    void Range(float in, float out);  // 0x410d10: out at most 180, in at least 9.6 less
     bool Load(const std::vector<uint8_t>& mpc);
 };
 
@@ -272,6 +273,14 @@ public:
 
     // The level's first cars, all around eye (0x412a30 with first set).
     void Fill(const float eye[3], const TrafficPlayer& player);
+    // Section 141, a script's setting: how many are kept (0x488730; too
+    // many there stay until they are left behind) and the radii.
+    void SetDensity(int moving, int parked) { density_.moving = moving, density_.parked = parked; }
+    void SetRange(float in, float out) { density_.Range(in, out); }
+    // 0x415af0 with 0: the civilian cars go at once, those left by their
+    // drivers too; not the police's or a mission's. The one the player is in
+    // stays (stand-in). How many went.
+    int ClearCars();
     // One 1/120 s tick after the player's car's.
     void Step(const float eye[3], const TrafficPlayer& player);
     // The player's car against the traffic, in the pairs' phase of its step.

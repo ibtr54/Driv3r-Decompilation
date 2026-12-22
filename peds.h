@@ -212,6 +212,9 @@ public:
     bool AddScripted(const ScriptPerson& s);
     void RemoveScripted(int actor);
     int FindScripted(int actor) const;  // into people; -1: none
+    // Section 141 (0x415af0): the traffic's drivers who are out of their
+    // cars go, the dead too. How many.
+    int RemoveDrivers();
     void SetScriptedHealth(int actor, float health);
     // The allocator's order back into the car (0x434dd0's tail): to the door.
     void Enter(size_t i, const float door[3], float heading);

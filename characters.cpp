@@ -70,7 +70,7 @@ void ScriptCharacters::Load(const MissionScript& script, const CharacterFile* fi
                             const std::vector<uint8_t>& missionAcp, float radius)
 {
     items_.clear();
-    radius_ = radius;
+    in_ = out_ = radius;  // 0x47e42a: both the same
     std::vector<Personality> personalities;
     LoadPersonalities(defaultAcp, personalities);
     const size_t base = personalities.size();  // [0x8ac314] +0xa950
@@ -149,6 +149,7 @@ bool ScriptCharacters::Activate(int actor, bool on, Pedestrians& peds)
         it->on = it->made = false;
         return true;
     }
+    it->in = in_, it->out = out_, it->fresh = true;
     it->on = true;  // 0x475ca0; the person comes with the trigger's update
     it->person.health = it->health;
     if (it->made) peds.SetScriptedHealth(actor, it->health);
@@ -182,7 +183,9 @@ void ScriptCharacters::Step(const float eye[3], Pedestrians& peds)
         float at[3];
         Place(it.person.actor, peds, at);
         const float x = at[0] - eye[0], z = at[2] - eye[2];
-        const bool in = x * x + z * z < radius_ * radius_;
+        const float r = it.made || it.fresh ? it.out : it.in;
+        it.fresh = false;
+        const bool in = x * x + z * z < r * r;
         if (in == it.made) continue;
         if (in) {
             it.made = peds.AddScripted(it.person);
@@ -219,5 +222,30 @@ bool ScriptCharacters::Place(int actor, const Pedestrians& peds, float pos[3]) c
     const int i = it->made ? peds.FindScripted(actor) : -1;
     const float* p = i >= 0 ? peds.people[size_t(i)].pos : it->person.pos;
     for (int k = 0; k < 3; ++k) pos[k] = p[k];
+    return true;
+}
+
+bool ScriptCharacters::Seat(int actor, const Pedestrians& peds, int& seat, int& vehicle) const
+{
+    const Item* it = Find(actor);
+    if (!it) return false;
+    seat = vehicle = -1;
+    if (it->linked) {  // made in the driver's seat (0x4d67c0)
+        const TrafficCar* c = it->on && traffic ? traffic->FindScripted(it->vehicle) : nullptr;
+        if (!c) return true;
+        seat = c->driver.exit >= 0 ? 6 : c->driver.enter >= 0 ? 0 : 4;
+        vehicle = it->vehicle;
+        return true;
+    }
+    if (it->made && peds.FindScripted(actor) >= 0) seat = 1;
+    return true;
+}
+
+bool ScriptCharacters::GunOut(int actor, const Pedestrians& peds, bool& out) const
+{
+    const Item* it = Find(actor);
+    if (!it) return false;
+    const int i = it->made ? peds.FindScripted(actor) : -1;
+    out = i >= 0 && peds.people[size_t(i)].gunOut;
     return true;
 }

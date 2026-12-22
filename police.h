@@ -122,6 +122,7 @@ public:
     void ChaseJoined(float speed);
 
     float Felony() const { return felony_; }  // +0x18, 0..1 (the HUD's bar)
+    bool Chased() const { return chased_; }   // +0x33, a car after him (the watch of kind 9)
     bool Seen() const { return seen_; }       // +0x31
     // Section 128: the gun an officer made now gets (0x438850 on the list at
     // +0x16e8: 1 from 0x4317a5; 0x434230 swaps it for 4 while he is seen,

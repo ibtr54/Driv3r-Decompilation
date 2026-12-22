@@ -73,7 +73,14 @@ public:
     // false: not one of these.
     bool Health(int actor, const Pedestrians& peds, float& health) const;
     bool Place(int actor, const Pedestrians& peds, float pos[3]) const;
+    // Section 142: his seat (ScriptEngine::WatchSeat) and the vehicle's
+    // actor; a gun in his hand (interface 1 +0x14, the person's +0x1634).
+    bool Seat(int actor, const Pedestrians& peds, int& seat, int& vehicle) const;
+    bool GunOut(int actor, const Pedestrians& peds, bool& out) const;
     size_t Count() const { return items_.size(); }
+    // Section 141 (0x47e770): the radii for those turned on from now on; a
+    // trigger takes them when it is made (0x46bff0).
+    void SetRange(float in, float out) { in_ = in, out_ = out; }
 
 private:
     struct Item
@@ -83,9 +90,13 @@ private:
         bool linked = false;
         int vehicle = -1;       // linked: the vehicle's actor
         bool on = false, made = false;
+        // Its trigger's (0x4da5b0): in range within in, gone beyond out; the
+        // first look (fresh, 0x46b936) takes out
+        float in = 120, out = 120;
+        bool fresh = false;
     };
     Item* Find(int actor);
     const Item* Find(int actor) const { return const_cast<ScriptCharacters*>(this)->Find(actor); }
     std::vector<Item> items_;
-    float radius_ = 120;
+    float in_ = 120, out_ = 120;
 };

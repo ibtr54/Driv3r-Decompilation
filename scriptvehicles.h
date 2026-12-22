@@ -46,6 +46,9 @@ public:
     void Left(int actor);  // he is out of it; the car itself is as it was (section 139)
     bool Place(int actor, const Traffic& traffic, float pos[3]) const;
     size_t Count() const { return items_.size(); }
+    // Section 141 (0x47e770): the radii for those turned on from now on; a
+    // trigger takes them when it is made (0x46bff0).
+    void SetRange(float in, float out) { in_ = in, out_ = out; }
 
 private:
     struct Item
@@ -54,11 +57,13 @@ private:
         int object = -1;
         bool first = false, keeps = false;
         bool on = false, made = false;
+        float in = 120, out = 120;  // as a character's (characters.h)
+        bool fresh = false;
         int seated = -1;
         bool safe = false;
     };
     Item* Find(int actor);
     const Item* Find(int actor) const { return const_cast<ScriptVehicles*>(this)->Find(actor); }
     std::vector<Item> items_;
-    float radius_ = 120;
+    float in_ = 120, out_ = 120;
 };

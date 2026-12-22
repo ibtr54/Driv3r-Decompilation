@@ -9,7 +9,7 @@
 void ScriptVehicles::Load(const MissionScript& script, float radius)
 {
     items_.clear();
-    radius_ = radius;
+    in_ = out_ = radius;  // 0x47e42a: both the same
     for (size_t i = 0; i < script.actors.size(); ++i) {
         const MissionScript::Actor& a = script.actors[i];
         if (a.type != 3 || a.object < 0) continue;
@@ -86,6 +86,7 @@ bool ScriptVehicles::Activate(int actor, bool on, Traffic& traffic)
         return true;
     }
     if (it->on) return true;
+    it->in = in_, it->out = out_, it->fresh = true;
     it->on = true;  // 0x479d20: from the file's state again (+0x6c = 0)
     it->car = it->file;
     return true;
@@ -109,7 +110,9 @@ void ScriptVehicles::Step(const float eye[3], Traffic& traffic)
         float at[3];
         Place(it.car.actor, traffic, at);
         const float x = at[0] - eye[0], z = at[2] - eye[2];
-        const bool in = x * x + z * z < radius_ * radius_;
+        const float r = it.made || it.fresh ? it.out : it.in;
+        it.fresh = false;
+        const bool in = x * x + z * z < r * r;
         if (in == it.made) continue;
         if (in) {
             TrafficCar* c = traffic.AddScripted(it.car);

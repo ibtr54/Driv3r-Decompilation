@@ -382,6 +382,17 @@ int Pedestrians::FindScripted(int actor) const
     return -1;
 }
 
+int Pedestrians::RemoveDrivers()
+{
+    const size_t before = people.size();
+    people.erase(std::remove_if(people.begin(), people.end(), [](const Pedestrian& p) {
+        return p.driver && !p.officer && p.script.actor < 0;  // not the police or a mission's
+    }), people.end());
+    if (people.size() != before)
+        for (Pedestrian& p : people) p.seen.clear(), p.look = true;  // the indices moved
+    return int(before - people.size());
+}
+
 void Pedestrians::RemoveScripted(int actor)
 {
     const int i = FindScripted(actor);

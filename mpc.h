@@ -87,9 +87,9 @@ private:
 // The script engine (section 133): the nodes' activation and the wires, the
 // active list and its update, and the node types ported so far: 1 the start,
 // 8 the relay, 6 the mission's failure, 0x13 the character watch (kinds 1
-// and 3), 3 the timer, 0xb the frame delay, 0x18 the message (section 134),
-// 0xc the area (section 135). Every other type is activated (and logged)
-// but does nothing.
+// to 9 and 12: every one the missions use, section 142), 3 the timer, 0xb the frame delay, 0x18 the message (section 134),
+// 0xc the area (section 135), 0x68 the traffic's setting (section 141).
+// Every other type is activated (and logged) but does nothing.
 //
 // Node base (0x4878c0 / 0x487940 / 0x59c300; +8 active): turning a node on
 // queues it on the active list (the queue [0x8ac2e8], vtbl+8(0, node);
@@ -132,8 +132,15 @@ class ScriptEngine
 public:
     ScriptMessages messages;
     // The watch's question to the game: -1 cannot tell (no such actor or
-    // kind), 0 false, 1 true.
-    std::function<int(int actor, int kind, float value)> watch;
+    // kind), 0 false, 1 true. object: the vehicle's actor (pObject; kinds 4
+    // and 6 to 8), -1 any.
+    std::function<int(int actor, int kind, float value, int object)> watch;
+    // Kinds 4 and 6 to 8 (0x487a60). seat: the state of the character's
+    // brain (object +0x68, class 0x4d6640; its state object +0x48, vtbl+8):
+    // 1 on foot, 4 in the driver's seat, 5 a passenger's, 0 getting in (2 / 3
+    // once he is in the way of it), 6 getting out; -1 not in the world.
+    // vehicle: the actor of the one he sits in, -1 none of the mission's.
+    static bool WatchSeat(int kind, int object, int seat, int vehicle);
     // 0x45c770: result 1 fail, 2 complete.
     std::function<void(int result, int message, float delay)> onResult;
     // An actor's place (its interface 6, vtbl+4); false: unknown here.
@@ -146,6 +153,13 @@ public:
     // pItem 1..15 (vehicles), 2 pWeapon 1..9 (guns). set: found now
     // (pAction bit 0; not for guns); else is it found? 0 / 1, -1 unknown.
     std::function<int(int kind, int number, bool set)> found;
+    // Section 141, type 0x68 (class 0xed, vtable 0x784144, On 0x488730):
+    // the traffic from now on. clear: the cars there are go first
+    // (0x415af0); moving, parked: how many are kept (0..12; the traffic
+    // manager's +0xa0, +0xa4); in, out: the radii at which cars and the
+    // mission's things appear and go (0x47e770), 0 as they are.
+    struct TrafficSetting { bool clear; int moving, parked; float in, out; };
+    std::function<bool(const TrafficSetting& s)> traffic;
     void (*log)(const char*, ...) = nullptr;
 
     // An area actor's distance to a point (its object's interface 0xe,
@@ -179,7 +193,7 @@ private:
     {
         bool active = false, state = false, evaluating = false;
         int first = 0;  // watch +0x24: 1 starts once (then 2), 0 every time
-        int kind = 0, actor = -1, flags = 0;
+        int kind = 0, actor = -1, object = -1, flags = 0;
         float value = 1;
         // type 3 (Init 0x48d080): +0x18 pInterval, +0x1c the start
         float interval = 0, since = 0;
@@ -197,6 +211,14 @@ private:
         // 2 once / 3 used
         bool activate = true;
         int uses = 0;
+        // type 0x68 (Init 0x488670): +0x10 pDensity (7), +0x14
+        // pParkedCarDensity (1), +0x18 pAttractorParkedCarDensity (not
+        // ported: no such cars here), +0x1c pPingInRadius (-1), +0x20
+        // pPingOutRadius (-1); pFlags (2): +0xc bit 2 (every time, else
+        // once: +0xd used), +0xe bit 0x10000 (the cars there are go)
+        int density = 7, parked = 1;
+        float in = -1, out = -1;
+        bool again = true, used = false, clear = false;
         bool fireIn = false, fireOut = false, offAfter = false;
         // type 0x18 (Init 0x489c80): +0x20 pMessage, +0x1c pPriority, +0x14
         // pTimer, +0x18 pFlags bit 0x10000 (the headline)

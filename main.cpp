@@ -5364,18 +5364,45 @@ private:
         // the watch (type 0x13) on the player: the actor with pRole 1
         // (Mission77's actor 0). Kind 1 (0x487b80): 1 - the damage (the
         // interface 2's vtbl+4) <= pValue, here the health. Kind 3
-        // (0x487c20): the actor's interface 1 slot +0x18, whose way to the
-        // busted flag (+0x184f, 0x4bc9a0) is not traced: here the flag.
-        engine_.watch = [this](int actor, int kind, float value) {
+        // (0x487c20): the actor's interface 1 slot +0x18 (0x476f70 -> the
+        // character's vtbl+0x134 0x4bc9a0), the busted flag +0x184f.
+        // Kind 2 (0x487bd0, section 141): the felony (interface 3 vtbl+4(0)
+        // = 0x476a80: the police manager's +0x18, 0 for one it does not
+        // know) >= pValue.
+        // Kinds 4 and 6 to 8 the seat (ScriptEngine::WatchSeat), 5 a gun in
+        // hand (0x487c60), 9 the police after him (0x487ca0: the record's
+        // +0x33, a car given to his chase; the second group's, +0x5b, is not
+        // here), 12 swimming (0x487cf0: the person's condition +0x2dc == 5).
+        // 10 and 11 (the second group's felony, the vehicle's speed) are in
+        // no mission. Section 142.
+        engine_.watch = [this](int actor, int kind, float value, int object) {
             if (actor < 0 || size_t(actor) >= script_.actors.size()) return -1;
             const auto* role = MissionScript::Find(script_.actors[actor].props, "pRole");
             if (!role || role->Int() != 1) {  // section 137: the characters' health
                 float health;
-                if (kind == 1 && characters_.Health(actor, peds_, health)) return health <= value ? 1 : 0;
+                int seat, vehicle;
+                bool gun;
+                if (!characters_.Health(actor, peds_, health) || !characters_.Seat(actor, peds_, seat, vehicle) ||
+                    !characters_.GunOut(actor, peds_, gun))
+                    return -1;
+                if (kind == 1) return health <= value ? 1 : 0;
+                if (kind == 2) return 0 >= value ? 1 : 0;  // no felony of his own
+                if (kind == 5) return gun ? 1 : 0;
+                if (kind == 4 || (kind >= 6 && kind <= 8)) return ScriptEngine::WatchSeat(kind, object, seat, vehicle) ? 1 : 0;
+                if (kind == 9) return 0;                      // the police do not know him
+                if (kind == 12) return seat < 0 ? -1 : 0;     // only the player swims here
                 return -1;
             }
             if (kind == 1) return foot_.health <= value ? 1 : 0;
+            if (kind == 2) return police_.Felony() >= value ? 1 : 0;
             if (kind == 3) return busted_ ? 1 : 0;
+            if (kind == 5) return OnFootNow() && foot_.gun >= 0 ? 1 : 0;
+            if (kind == 4 || (kind >= 6 && kind <= 8)) {
+                const int seat = OnFootNow() ? 1 : !InCar() ? foot_.State() == OnFoot::Where::Leaving ? 6 : 0 : Riding() ? 4 : -1;
+                return ScriptEngine::WatchSeat(kind, object, seat, driven_ ? driven_->script : -1) ? 1 : 0;
+            }
+            if (kind == 9) return police_.Chased() ? 1 : 0;
+            if (kind == 12) return OnFootNow() && foot_.Swimming() ? 1 : 0;
             return -1;
         };
         // An area's actor: the player (pRole 1) only, in his car or on foot
@@ -5396,6 +5423,24 @@ private:
                    vehicles_.Activate(actor, on, traffic_);
         };
         engine_.found = [this](int kind, int number, bool set) { return Found(kind, number, set); };
+        // Type 0x68 (section 141): 0x415af0, the densities, 0x47e770.
+        engine_.traffic = [this](const ScriptEngine::TrafficSetting& s) {
+            const bool any = traffic_.Active();  // [0x8af9d8]
+            if (any) {
+                if (s.clear) {
+                    const int cars = traffic_.ClearCars();  // one of them may be a driver's on foot
+                    const int people = peds_.RemoveDrivers();
+                    Log("Traffic: the script clears it: %d cars, %d drivers on foot", cars, people);
+                }
+                traffic_.SetDensity(s.moving, s.parked);
+            }
+            if (s.in > 0) {
+                if (any) traffic_.SetRange(s.in, s.out);
+                characters_.SetRange(s.in, s.out);
+                vehicles_.SetRange(s.in, s.out);
+            }
+            return any;
+        };
         // 0x45c770: "fail" / "complete" at once (the message bus 0x8ac268);
         // the message itself is shown by vtbl+0x1c (0x45c690, the screen
         // messages [0x8ac254]): see ScriptText.
