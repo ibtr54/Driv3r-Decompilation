@@ -99,6 +99,8 @@
     <ClCompile Include="mpc.cpp" />
     <ClCompile Include="screentext.cpp" />
     <ClCompile Include="pickups.cpp" />
+    <ClCompile Include="characters.cpp" />
+    <ClCompile Include="scriptvehicles.cpp" />
     <ClCompile Include="treeshadow.cpp" />
     <ClCompile Include="carworld.cpp" />
     <ClCompile Include="marks.cpp" />
@@ -138,6 +140,8 @@
     <ClInclude Include="mpc.h" />
     <ClInclude Include="screentext.h" />
     <ClInclude Include="pickups.h" />
+    <ClInclude Include="characters.h" />
+    <ClInclude Include="scriptvehicles.h" />
     <ClInclude Include="treeshadow.h" />
     <ClInclude Include="carworld.h" />
     <ClInclude Include="marks.h" />

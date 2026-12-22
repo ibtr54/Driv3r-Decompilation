@@ -97,6 +97,17 @@ struct DisableClock
     bool Disabled() const { return strand > 5.0f || side > 7.5f; }
 };
 
+// A mission's vehicle (section 138, scriptvehicles.h).
+struct ScriptedCar
+{
+    int actor = -1, vehicle = -1;
+    int colour = 0;               // the paint's index; -1: rgb
+    float rgb[3] = { 1, 1, 1 };
+    float pos[3] = {}, q[4] = { 0, 0, 0, 1 };   // the body's
+    float heading = 0;
+    bool posed = false;  // q counts; else upright by the heading
+};
+
 struct TrafficCar
 {
     const TrafficModel* model = nullptr;
@@ -133,6 +144,8 @@ struct TrafficCar
     float patience = 0;     // seconds of standing before it
     bool abandoned = false; // no longer one of the driving cars
     bool police = false;    // a patrol car sent by the police (police.h)
+    float rgb[3] = { 1, 1, 1 };  // the paint when colour is -1 (section 138)
+    int script = -1;        // a mission's vehicle: its actor (section 138); parked, never streamed here
     bool roadBlock = false; // one of a road block: parked, no officers in it (section 126)
     // Section 127: a number of its own (the police units' link to their car),
     // the stop on the target (0x4236b0 -> the chaser's +0x19 under 0.05 m/s;
@@ -300,6 +313,12 @@ public:
     const class ChaseGrid* grid = nullptr;  // the city's GEBR grid (chase.h), for the chase's paths
     float targetHeading_ = 0, targetSpeed_ = 0;
     int policeId = -1;
+    // Section 138: the mission's vehicles. extraModels before Init.
+    std::vector<int> extraModels;
+    bool HasModel(int vehicle) const;
+    TrafficCar* AddScripted(const ScriptedCar& s);  // nullptr: no such model
+    TrafficCar* FindScripted(int actor) const;
+    void RemoveScripted(int actor);
 
     // The frame of a driver who is getting out of a car with this matrix: the
     // axes, and the place of the hips.

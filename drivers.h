@@ -26,6 +26,7 @@ struct Driver
     float steer = 0.5f;    // the steering clip's phase: 0 full left, 1 full right
     int ticks = 0;
     bool dead = false;     // character state 2 (0x4c1d20)
+    bool safe = false;     // vulnerability 0 (+0x1838): cannot be killed
     int deadTicks = 0;     // since then: the slump plays once and stays
     int exit = -1;         // getting out: which clip of the sequence; -1: not
     bool right = false, door = true;  // by the right side; there is a door to shut

@@ -141,6 +141,11 @@ public:
     // An actor turned on / off (its vtbl+0x10 / +0x14); false: not ported
     // for that actor.
     std::function<bool(int actor, bool on)> activity;
+    // Section 137, type 0x81 (vtable 0x783f24, On 0x485480): a thing
+    // to be found: 0 pItem 100..109 (the mission's hidden characters), 1
+    // pItem 1..15 (vehicles), 2 pWeapon 1..9 (guns). set: found now
+    // (pAction bit 0; not for guns); else is it found? 0 / 1, -1 unknown.
+    std::function<int(int kind, int number, bool set)> found;
     void (*log)(const char*, ...) = nullptr;
 
     // An area actor's distance to a point (its object's interface 0xe,

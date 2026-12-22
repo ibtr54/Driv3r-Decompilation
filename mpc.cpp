@@ -405,6 +405,28 @@ void ScriptEngine::On(int i)
         if (s.uses == 2) s.uses = 3;
         return;
     }
+    case 0x81: {  // 0x485480: wires by 0x59efa0 / 0x59f030 only; never active
+        auto num = [&n](const char* name) {
+            const auto* p = MissionScript::Find(n.props, name);
+            return p ? p->Int() : 0;
+        };
+        const int item = num("pItem"), weapon = num("pWeapon"), action = num("pAction");
+        auto ask = [&](int kind, int number) {
+            if (action & 2) {
+                const int is = found ? found(kind, number, false) : -1;
+                Event("node %d (found?) on: %s %d: %s", i, kind == 2 ? "gun" : kind ? "vehicle" : "character", number,
+                      is < 0 ? "not known" : is ? "yes" : "no");
+                if (is >= 0) FireStart(i, is != 0);
+            } else if ((action & 1) && kind != 2) {
+                const bool done = found && found(kind, number, true) >= 0;
+                Event("node %d (found) on: %s %d%s", i, kind ? "vehicle" : "character", number, done ? "" : ", not kept");
+            }
+        };
+        if (item >= 100 && item <= 109) ask(0, item - 100);
+        if (item >= 1 && item <= 15) ask(1, item - 1);
+        if (weapon >= 1 && weapon <= 9) ask(2, weapon - 1);
+        return;
+    }
     case 0xc: {  // 0x4851d0
         if (s.where == 3) return;
         const bool fire = !s.active && s.first != 2;

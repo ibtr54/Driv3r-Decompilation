@@ -205,67 +205,47 @@ bool Traffic::Init(const RoadNetwork& roads, const std::vector<VehicleData>& veh
     density_ = density;
     random_.Seed(seed);
     if (!roads_.Ready() || !density.active) return false;
-    for (const auto& m : kMiami)
-        for (size_t k = 0; k < vehicles.size() && k < packages.size(); ++k) {
-            const VehicleData& v = vehicles[k];
-            if (v.id != m.id || packages[k] < 0 || v.collision.empty() || v.wheels.empty()) continue;
-            // the motorbikes (31, 44: class 0x115, physics of their own in the
-            // game) are not decoded
-            if (HandlingClass(v.id) == 0x115) continue;
-            auto t = std::make_unique<TrafficModel>();
-            if (!handling(v.id, t->table)) continue;
-            t->data = &v;
-            t->package = &all[size_t(packages[k])];
-            t->cls = HandlingClass(v.id);
-            t->offset = WheelOffset(t->table, t->cls);
-            t->lift = RestCompression(t->table) + t->offset;
-            t->weight = m.weight;
-            t->drive = DriveKindOf(m.id);
-            for (int h : kHeavy) t->heavy = t->heavy || h == v.id;
-            const float* size = v.collision[0].size;  // PDL z-up: x, along the car, up
-            t->half[0] = size[0], t->half[1] = size[2], t->half[2] = size[1];
-            t->radius = std::sqrt(Dot3(size, size));
-            for (int c = 0; c < 8; ++c) {
-                uint32_t rgba;
-                memcpy(&rgba, &t->table[142 + c], 4);
-                for (int j = 0; j < 4; ++j) t->colour[c][j] = float((rgba >> (24 - 8 * j)) & 0xff) * 0.00392156886f;
-            }
-            t->drawParts = v.body;
-            for (const VehicleWheel& w : v.wheels) t->drawParts.push_back(w.model);
-            if (v.rim >= 0) t->drawParts.insert(t->drawParts.end(), v.wheels.size(), v.rim);
-            t->beacon0 = t->drawParts.size();
-            for (const auto& b : v.beacons) t->drawParts.push_back(b.second);
-            models_.push_back(std::move(t));
-            break;
+    auto build = [&](const VehicleData& v, int package, float weight) {
+        auto t = std::make_unique<TrafficModel>();
+        if (!handling(v.id, t->table)) return false;
+        t->data = &v;
+        t->package = &all[size_t(package)];
+        t->cls = HandlingClass(v.id);
+        t->offset = WheelOffset(t->table, t->cls);
+        t->lift = RestCompression(t->table) + t->offset;
+        t->weight = weight;
+        t->drive = DriveKindOf(v.id);
+        for (int h : kHeavy) t->heavy = t->heavy || h == v.id;
+        const float* size = v.collision[0].size;  // PDL z-up: x, along the car, up
+        t->half[0] = size[0], t->half[1] = size[2], t->half[2] = size[1];
+        t->radius = std::sqrt(Dot3(size, size));
+        for (int c = 0; c < 8; ++c) {
+            uint32_t rgba;
+            memcpy(&rgba, &t->table[142 + c], 4);
+            for (int j = 0; j < 4; ++j) t->colour[c][j] = float((rgba >> (24 - 8 * j)) & 0xff) * 0.00392156886f;
         }
+        t->drawParts = v.body;
+        for (const VehicleWheel& w : v.wheels) t->drawParts.push_back(w.model);
+        if (v.rim >= 0) t->drawParts.insert(t->drawParts.end(), v.wheels.size(), v.rim);
+        t->beacon0 = t->drawParts.size();
+        for (const auto& b : v.beacons) t->drawParts.push_back(b.second);
+        models_.push_back(std::move(t));
+        return true;
+    };
+    // the motorbikes (31, 44: class 0x115, physics of their own in the
+    // game) are not decoded
+    auto usable = [&](size_t k) { return packages[k] >= 0 && !vehicles[k].collision.empty() && !vehicles[k].wheels.empty(); };
+    const size_t known = std::min(vehicles.size(), packages.size());
+    for (const auto& m : kMiami)
+        for (size_t k = 0; k < known; ++k)
+            if (vehicles[k].id == m.id && usable(k) && HandlingClass(m.id) != 0x115 && build(vehicles[k], packages[k], m.weight)) break;
     // the police model: loaded like the others, never picked (weight 0)
     if (policeId >= 0) {
         const size_t before = models_.size();
-        for (size_t k = 0; k < vehicles.size() && k < packages.size(); ++k) {
+        for (size_t k = 0; k < known; ++k) {
             const VehicleData& v = vehicles[k];
-            if (v.id != policeId || packages[k] < 0 || v.collision.empty() || v.wheels.empty()) continue;
-            auto t = std::make_unique<TrafficModel>();
-            if (!handling(v.id, t->table)) break;
-            t->data = &v;
-            t->package = &all[size_t(packages[k])];
-            t->cls = HandlingClass(v.id);
-            t->offset = WheelOffset(t->table, t->cls);
-            t->lift = RestCompression(t->table) + t->offset;
-            t->weight = 0;
-            t->drive = DriveKindOf(v.id);
-            const float* size = v.collision[0].size;
-            t->half[0] = size[0], t->half[1] = size[2], t->half[2] = size[1];
-            t->radius = std::sqrt(Dot3(size, size));
-            for (int c = 0; c < 8; ++c) {
-                uint32_t rgba;
-                memcpy(&rgba, &t->table[142 + c], 4);
-                for (int j = 0; j < 4; ++j) t->colour[c][j] = float((rgba >> (24 - 8 * j)) & 0xff) * 0.00392156886f;
-            }
-            t->drawParts = v.body;
-            for (const VehicleWheel& w : v.wheels) t->drawParts.push_back(w.model);
-            if (v.rim >= 0) t->drawParts.insert(t->drawParts.end(), v.wheels.size(), v.rim);
-            t->beacon0 = t->drawParts.size();
-            for (const auto& b : v.beacons) t->drawParts.push_back(b.second);
+            if (v.id != policeId || !usable(k)) continue;
+            if (!build(v, packages[k], 0)) break;
             if (log) {
                 std::string bar;
                 for (const auto& b : v.beacons) {
@@ -275,7 +255,6 @@ bool Traffic::Init(const RoadNetwork& roads, const std::vector<VehicleData>& veh
                 }
                 log("Traffic: police model %d, light bar:%s", v.id, bar.empty() ? " none" : bar.c_str());
             }
-            models_.push_back(std::move(t));
             break;
         }
         if (models_.size() == before && log) {
@@ -289,6 +268,11 @@ bool Traffic::Init(const RoadNetwork& roads, const std::vector<VehicleData>& veh
             log("Traffic: the police model %d is not in this city (or has no handling); the city's vehicles:%s",
                 policeId, ids.c_str());
         }
+    }
+    // the mission's own vehicles (section 138), never picked either; cars only
+    for (int id : extraModels) {
+        for (size_t k = 0; k < known && !HasModel(id); ++k)
+            if (vehicles[k].id == id && usable(k) && HandlingClass(id) == 0x11b) build(vehicles[k], packages[k], 0);
     }
     reserved_.assign(roads_.refs.size(), 0);
     for (size_t r = 0; r < roads_.entries.size(); ++r) {
@@ -534,6 +518,63 @@ TrafficCar* Traffic::Spawn(int index, const float pos[3], const float dir[3], fl
     cars.push_back(std::move(car));
     ++made;
     return c;
+}
+
+// Section 138: 0x47a310. With a pose (mode 0) the body stands as the file's
+// state says (0x515b40: place and quaternion; the springs' lengths after them
+// are not used, they settle at once); else upright on the ground (mode 1).
+// No space test, as there.
+TrafficCar* Traffic::AddScripted(const ScriptedCar& s)
+{
+    int model = -1;
+    for (size_t m = 0; m < models_.size(); ++m)
+        if (models_[m]->data->id == s.vehicle) model = int(m);
+    if (!active_ || model < 0) return nullptr;
+    RigidBody pose;
+    float heading = s.heading;
+    if (s.posed) {
+        memcpy(pose.q, s.q, sizeof(pose.q));
+        pose.UpdateDerived();
+        heading = std::atan2(pose.R[2][0], pose.R[2][2]);
+    }
+    const float dir[3] = { std::sin(heading), 0, std::cos(heading) };
+    TrafficCar* c = Spawn(model, s.pos, dir, 0);
+    RigidBody& b = c->world.body;
+    const float settled = b.pos[1];
+    if (s.posed) {
+        for (int k = 0; k < 3; ++k) b.pos[k] = s.pos[k];
+        memcpy(b.q, s.q, sizeof(b.q));
+        b.UpdateDerived();
+        b.UpdateMatrix();
+    }
+    c->script = s.actor;
+    c->parked = true;     // nobody drives it on the roads
+    c->handbrake = true;  // (stand-in: what holds it in the game is not traced)
+    c->colour = s.colour;
+    memcpy(c->rgb, s.rgb, sizeof(c->rgb));
+    if (log)
+        log("Script vehicles: actor %d, vehicle %d (colour %d) made at (%.1f %.2f %.1f), heading %.2f, up %.3f%s; resting on the ground: %.2f",
+            s.actor, s.vehicle, c->colour, b.pos[0], b.pos[1], b.pos[2], heading, b.matrix[1][1],
+            s.posed ? ", as in the file" : ", upright", settled);
+    return c;
+}
+
+bool Traffic::HasModel(int vehicle) const
+{
+    return std::any_of(models_.begin(), models_.end(), [&](const auto& m) { return m->data->id == vehicle; });
+}
+
+TrafficCar* Traffic::FindScripted(int actor) const
+{
+    for (const auto& c : cars)
+        if (actor >= 0 && c->script == actor) return c.get();
+    return nullptr;
+}
+
+void Traffic::RemoveScripted(int actor)
+{
+    for (size_t k = cars.size(); k-- > 0;)
+        if (actor >= 0 && cars[k]->script == actor) Remove(k);
 }
 
 bool Traffic::PlaceMoving(const float eye[3], const TrafficPlayer& player, bool first)
@@ -871,7 +912,7 @@ void Traffic::Place(const float eye[3], const TrafficPlayer& player, bool first)
 {
     int driving = 0, parked = 0;
     for (const auto& c : cars)
-        if (!c->abandoned && !c->police) ++(c->parked ? parked : driving);
+        if (!c->abandoned && !c->police && c->script < 0) ++(c->parked ? parked : driving);
     for (int fails = 0; driving < density_.moving && fails < (first ? 40 : 4);) {
         if (!PlaceMoving(eye, player, first)) { ++fails; continue; }
         if (!first) return;
@@ -2302,7 +2343,7 @@ TrafficCar* Traffic::DriverOnRay(const float from[3], const float dir[3], float&
 
 void Traffic::Kill(TrafficCar& c, const char* how)
 {
-    if (c.driver.character < 0 || c.driver.dead) return;
+    if (c.driver.character < 0 || c.driver.dead || c.driver.safe) return;
     c.driver.dead = true;
     if (log && moodLog_ < 100) {
         ++moodLog_;
@@ -2833,6 +2874,7 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
     if (tick_ % 480 == 0) roads_.TickLights(4.0f);
     for (size_t k = cars.size(); k-- > 0;) {
         const TrafficCar& c = *cars[k];
+        if (c.script >= 0) continue;  // its trigger's (scriptvehicles.cpp)
         // police cars: 430 m (+0x3fc, 0x4384e0; 0x43a0e0). A crewed one is
         // taken out of the world beyond 200 m (+0x414) and made again within
         // 180 m (+0x408) at its officers' place (0x43a3c0 / 0x43a2b0): not

@@ -55,6 +55,8 @@
 #include "screentext.h"
 #include "mpc.h"
 #include "pickups.h"
+#include "characters.h"
+#include "scriptvehicles.h"
 
 #pragma comment(lib, "winmm.lib")  // waveOut (menu sounds, music)
 #pragma comment(lib, "dinput8.lib")  // joystick (DirectInput8Create, c_dfDIJoystick2)
@@ -3340,6 +3342,7 @@ public:
                 const int c = mission >= 0x4d && mission <= 0x54 ? (mission - 0x4d) / 3 : -1;
                 traffic_.policeId = c >= 0 ? kPoliceModel[c] : -1;
             }
+            traffic_.extraModels = vehicles_.Ids();
             const bool haveTraffic = traffic_.Init(loader_.Roads(), loader_.Vehicles(), loader_.VehiclePackages(),
                                                    loader_.Packages(), density, RideHandling, seed);
             Log("Level 0x%02x: traffic %s: %d moving, %d parked, from %.1f m to %.1f m (%s); %zu models, seed %u", mission,
@@ -4216,6 +4219,7 @@ private:
         // around the game's camera, not the free one
         const float* eye = !free_ ? shownEye_ : carOn_ ? carCamera_ + 12 : startEye_;
         if (drawn_ == 0) eye = startEye_;
+        vehicles_.Step(eye, traffic_);
         traffic_.Step(eye, TrafficSees());
         StepPeople(eye);
         if (++trafficTicks_ % 1200 == 0 && trafficTicks_ <= 72000) {
@@ -4265,6 +4269,7 @@ private:
         }
         traffic_.left.clear();
         if (!peds_.Active()) return;
+        characters_.Step(eye, peds_);
         std::vector<PedVehicle> cars;
         if (carOn_) {
             cars.push_back(Meet(world_, !OnFootNow()));
@@ -4332,7 +4337,11 @@ private:
             t.hidden = &c->hidden;
             t.dents = &c->dent;
             t.glow = &c->glow;
-            memcpy(t.colour, c->model->colour[c->colour], sizeof(t.colour));
+            if (c->colour >= 0) {
+                memcpy(t.colour, c->model->colour[c->colour], sizeof(t.colour));
+            } else {
+                memcpy(t.colour, c->rgb, sizeof(t.colour));
+            }
             items.push_back(t);
             // a police car's second officer: DRIVE 10 (eADrive_Passenger_Sedan,
             // male_sedan_passenger_pose) at the passenger's seat point
@@ -4688,7 +4697,7 @@ private:
                 police_.ShotHit();
                 if (!bulletDriver_) police_.ShotFired();
             } else if (who >= 0) {
-                const bool officer = peds_.people[size_t(who)].officer != 0;
+                const bool officer = peds_.people[size_t(who)].category == 1;
                 peds_.Hurt(who, GunDamage(shot.gun, at), shot.from);
                 if (officer) peds_.PlayerHurtOfficer();  // 0x41a8f0 (section 128)
                 ++person;
@@ -4766,7 +4775,8 @@ private:
         }
         if (officerShotLog_ < 200) {
             ++officerShotLog_;
-            Log("Police: an officer fires gun %d (%d gestures before): %d on the player (health %.2f), %d on cars, %d on people, %d on the world",
+            Log("%s fires gun %d (%d gestures before): %d on the player (health %.2f), %d on cars, %d on people, %d on the world",
+                shot.shooter >= 0 && size_t(shot.shooter) < peds_.people.size() && peds_.people[size_t(shot.shooter)].category != 1 ? "Characters: one" : "Police: an officer",
                 shot.gun, gestures_, player, foot_.health, car, person, world);
             gestures_ = 0;
         }
@@ -4981,6 +4991,25 @@ private:
     // Sections 132 / 133: the mission script (mpc.h), loaded, logged and run.
     ScriptEngine engine_;
     Pickups pickups_;  // the script's pickups (pickups.h)
+    ScriptCharacters characters_;  // and its characters (characters.h)
+    ScriptVehicles vehicles_;      // and its vehicles (scriptvehicles.h)
+    // The found flags (settings +0x180 + 10 x the city, the hidden
+    // characters). The program reads them from the profile but keeps new
+    // ones until it closes only (the game writes them there, 0x548120).
+    static inline bool foundNow_[3][10] = {};
+    int Found(int kind, int number, bool set)
+    {
+        const int city = mission >= 0x53 ? 2 : mission >= 0x50 ? 1 : 0;
+        if (set) {
+            if (kind == 0 && number < 10) foundNow_[city][number] = true;
+            return kind == 0 ? 1 : -1;
+        }
+        if (kind == 0)  // 0x549d20
+            return g_profile.Flag(0x1a9) || g_profile.Flag(0x180 + 10 * city + number) || foundNow_[city][number];
+        if (kind == 1)  // 0x549d70: vehicle 13 (the 8th) is always open
+            return number == 7 || g_profile.Flag(0x1ab) || g_profile.Flag(0x1b2 + number);
+        return g_profile.Flag(0x1a1) || g_profile.Flag(0x1c1 + number);  // 0x48562f
+    }
     TextTable missionText_;
     bool missionEnd_ = false;
     // 0x47e4b2: once the level is loaded, node 0 on.
@@ -4997,7 +5026,11 @@ private:
         engine_.watch = [this](int actor, int kind, float value) {
             if (actor < 0 || size_t(actor) >= script_.actors.size()) return -1;
             const auto* role = MissionScript::Find(script_.actors[actor].props, "pRole");
-            if (!role || role->Int() != 1) return -1;
+            if (!role || role->Int() != 1) {  // section 137: the characters' health
+                float health;
+                if (kind == 1 && characters_.Health(actor, peds_, health)) return health <= value ? 1 : 0;
+                return -1;
+            }
             if (kind == 1) return foot_.health <= value ? 1 : 0;
             if (kind == 3) return busted_ ? 1 : 0;
             return -1;
@@ -5007,14 +5040,19 @@ private:
         engine_.position = [this](int actor, float pos[3]) {
             if (actor < 0 || size_t(actor) >= script_.actors.size()) return false;
             const auto* role = MissionScript::Find(script_.actors[actor].props, "pRole");
-            if (!role || role->Int() != 1) return false;
+            if (!role || role->Int() != 1) return characters_.Place(actor, peds_, pos);
             const TrafficPlayer p = TrafficSees();
             const bool inCar = !p.onFoot && carOn_;
             for (int k = 0; k < 3; ++k) pos[k] = inCar ? carBody_.pos[k] : p.foot[k];
             return true;
         };
-        // Actor activity (type 0x65): the pickups only (pickups.h).
-        engine_.activity = [this](int actor, bool on) { return pickups_.Activate(actor, on); };
+        // Actor activity (type 0x65): the pickups (pickups.h), the
+        // characters (characters.h) and the vehicles (scriptvehicles.h).
+        engine_.activity = [this](int actor, bool on) {
+            return pickups_.Activate(actor, on) || characters_.Activate(actor, on, peds_) ||
+                   vehicles_.Activate(actor, on, traffic_);
+        };
+        engine_.found = [this](int kind, int number, bool set) { return Found(kind, number, set); };
         // 0x45c770: "fail" / "complete" at once (the message bus 0x8ac268);
         // the message itself is shown by vtbl+0x1c (0x45c690, the screen
         // messages [0x8ac254]): see ScriptText.
@@ -5027,6 +5065,7 @@ private:
                 text.c_str(), delay);
             if (onMessage) onMessage(result == 1 ? "fail" : "complete");
         };
+        if (!script_.nodes.empty()) vehicles_.ActivateFirst(traffic_);  // made before the script starts
         if (!script_.nodes.empty()) engine_.Start(&script_);
     }
     void StepScript()
@@ -5056,12 +5095,34 @@ private:
     {
         failures_.clear();
         pickups_ = Pickups();
+        characters_ = ScriptCharacters();
+        vehicles_ = ScriptVehicles();
         if (!script_.Load(file)) {
             Log("Mission script %s: not read (%s)", path, script_.Error().c_str());
             return;
         }
         pickups_.Load(script_);
         Log("Mission script: %zu pickups", pickups_.Count());
+        {
+            char acp[60];
+            snprintf(acp, sizeof(acp), "\\Missions\\Personalities\\mission%.2d.acp", mission);
+            float radius = 120;  // EMMS +0x20
+            for (size_t o = 16; o + 16 <= file.size() && o < 16 + 16 * 8; o += 16)
+                if (memcmp(&file[o], "EMMS", 4) == 0) {
+                    uint32_t at;
+                    memcpy(&at, &file[o + 4], 4);
+                    if (at + 0x28 <= file.size()) memcpy(&radius, &file[at + 0x20], 4);
+                    break;
+                }
+            vehicles_.log = &::Log;
+            vehicles_.Load(script_, radius);
+            characters_.vehicles = &vehicles_;
+            characters_.traffic = &traffic_;
+            characters_.log = &::Log;
+            characters_.Load(script_, &foot_.File(), ReadFile(g.gameDir + "\\Missions\\Personalities\\DEFAULT.ACP"),
+                             ReadFile(g.gameDir + acp), radius);
+            Log("Mission script: %zu characters and %zu vehicles, made within %.0f m", characters_.Count(), vehicles_.Count(), radius);
+        }
         std::map<int, int> nodeTypes, actorTypes;
         for (const auto& n : script_.nodes) ++nodeTypes[n.type];
         for (const auto& a : script_.actors) ++actorTypes[a.type];

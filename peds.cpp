@@ -270,6 +270,7 @@ void Pedestrians::AddOfficer(const TrafficLeaver& l, int gun)
     p.character = l.character;
     p.driver = true;  // not one of the 8
     p.officer = l.officer;
+    p.category = 1;
     p.car = l.car;
     for (int k = 0; k < 3; ++k) p.pos[k] = p.before[k] = l.pos[k];
     p.heading = p.before[3] = l.heading;
@@ -294,6 +295,59 @@ void Pedestrians::AddOfficer(const TrafficLeaver& l, int gun)
     if (log)
         log("People: a police officer (character %d, personality %d%s, gun %d) stands at (%.1f %.2f %.1f)", l.character, l.officer,
             l.car >= 0 ? ", from his car" : ", at a road block", gun, p.pos[0], p.pos[1], p.pos[2]);
+}
+
+// 0x4766c0 -> 0x4ca670 (section 137): at the object's place, as he faces
+// there; the gun (vtbl+0x208) not in his hand yet, the personality's entry not
+// alert (0x418710: +0xc = 0.7): he sees only ahead until he finds a target or
+// hears a shot.
+bool Pedestrians::AddScripted(const ScriptPerson& s)
+{
+    if (!active_ || s.character < 0 || size_t(s.character) >= file_->characters.size()) return false;
+    Pedestrian p;
+    p.character = s.character;
+    p.driver = true;  // not one of the 8
+    p.category = s.category;
+    p.script = s;
+    for (int k = 0; k < 3; ++k) p.pos[k] = p.before[k] = s.pos[k];
+    p.heading = p.before[3] = s.heading;
+    p.look = true;
+    p.health = p.lastHealth = s.health;
+    p.gun = s.gun;
+    p.crouchOnHit = s.crouch, p.dive = s.dive;
+    p.burstLength = s.burst, p.pauseLength = s.pause;
+    float height;
+    if (Ground(p, height)) p.pos[1] = p.before[1] = height;
+    Play(p, kActIdleP, "Idle");
+    p.fade = 1;
+    if (p.health <= 1e-5f) Die(p, kActDie);  // 0x4c3650
+    people.push_back(p);
+    if (log)
+        log("Characters: actor %d (character %d, category %d, gun %d, health %.2f) at (%.1f %.2f %.1f), placed at height %.2f",
+            s.actor, s.character, s.category, s.gun, p.health, p.pos[0], p.pos[1], p.pos[2], s.pos[1]);
+    return true;
+}
+
+int Pedestrians::FindScripted(int actor) const
+{
+    for (size_t i = 0; i < people.size(); ++i)
+        if (actor >= 0 && people[i].script.actor == actor) return int(i);
+    return -1;
+}
+
+void Pedestrians::RemoveScripted(int actor)
+{
+    const int i = FindScripted(actor);
+    if (i < 0) return;
+    people.erase(people.begin() + i);
+    for (Pedestrian& p : people) p.seen.clear(), p.look = true;  // the indices moved
+}
+
+void Pedestrians::SetScriptedHealth(int actor, float health)
+{
+    const int i = FindScripted(actor);
+    if (i < 0 || people[size_t(i)].state == Pedestrian::State::Dead) return;
+    people[size_t(i)].health = people[size_t(i)].lastHealth = health;
 }
 
 void Pedestrians::Enter(size_t i, const float door[3], float heading)
@@ -607,6 +661,22 @@ void Pedestrians::Choose(const PedPlayer& player)
         for (int who : p.seen) sees = sees || who == -1;
         p.hasTarget = sees && player.felony >= 1e-5f && !player.dead;
     }
+    // Section 137: a mission's character whose row of 0x788c20 is hostile to
+    // the player (categories 1, 2, 4, 6, 8, 10; column 0) takes him when he
+    // sees him and is alert or has him in the aim's cone; from then he and
+    // those of his category he sees are alert (+0xc = -1).
+    for (Pedestrian& p : people) {
+        if (!p.script.fights || p.officer || p.state == Pedestrian::State::Dead) continue;
+        const int c = p.category;
+        bool sees = false;
+        for (int who : p.seen) sees = sees || who == -1;
+        p.hasTarget = sees && (c == 2 || c == 4 || c == 6 || c == 8 || c == 10) && (p.alert || p.aimHas) && !player.dead;
+        if (!p.hasTarget) continue;
+        if (!p.alert && log) log("Characters: actor %d has seen the player", p.script.actor);
+        p.alert = true;
+        for (int who : p.seen)
+            if (who >= 0 && size_t(who) < people.size() && people[size_t(who)].category == c) people[size_t(who)].alert = true;
+    }
 }
 
 // ------------------------------------------------------- the gun fight --
@@ -790,6 +860,11 @@ void Pedestrians::Shoot(Pedestrian& p, bool real)
 //     and the burst run, a burst over starts the pause (+0x58).
 int Pedestrians::Fight(Pedestrian& p, const PedPlayer& player)
 {
+    // section 137: not the police (category 1): no felony asked, no arrest
+    // (0x41c08c: always a bullet when the line of fire is free), the clocks
+    // run without a target too (0x41c1de), the gun drawn as soon as alert,
+    // and never answer 1
+    const bool police = p.category == 1;
     const bool armed = p.gun >= 0;
     const float x = std::fabs(p.speed);
     if (p.pause == 0 && p.burst == 0) p.burst = p.burstLength;
@@ -823,28 +898,28 @@ int Pedestrians::Fight(Pedestrian& p, const PedPlayer& player)
             }
         }
     }
-    if (!p.aimHas) return 0;
-    if (player.felony <= 1e-5f) return 0;  // the target is the player (category 0)
-    if (armed && !p.gunOut) {
+    if (police && !p.aimHas) return 0;
+    if (police && player.felony <= 1e-5f) return 0;  // the target is the player (category 0)
+    if (armed && p.alert && !p.gunOut) {
         p.gunOut = true;
         // the handler (0x4cd850): reach in, then pull out (section 130)
         p.drawStep = PlayOver(p, "ReachIn") ? 1 : PlayOver(p, "PullOut") ? 2 : 0;
         if (log)
-            log("Police: an officer draws gun %d at (%.1f %.1f), clip %s", p.gun, p.pos[0], p.pos[2],
+            log("%s draws gun %d at (%.1f %.1f), clip %s", police ? "Police: an officer" : "Characters: one", p.gun, p.pos[0], p.pos[2],
                 p.over.clip.clip && p.drawStep ? p.over.clip.clip->name.c_str() : "-");
     }
     bool near = false;
-    if (p.gunOut) {
+    if (p.gunOut && p.aimHas) {
         if (p.gun != p.gunType) p.gunType = p.gun, p.shotWait = 0;
         const float d[3] = { player.target[0] - p.pos[0], player.target[1] - (p.pos[1] + kCentre), player.target[2] - p.pos[2] };
         const float d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-        bool cl = ArrestOrShoot(p, d2, player);
+        bool cl = !police || ArrestOrShoot(p, d2, player);
         if (p.shotWait <= 0 && p.burst > 0 && armed) {
             if (cl) cl = LineOfFire(p, player);
             Shoot(p, cl);
             p.shotWait = int(60.0f / float(GunInfo(p.gun).maxAmmo) * 120.0f);
         }
-        near = p.burst > 0 && d2 < 400.0f;
+        near = police && p.burst > 0 && d2 < 400.0f;
     }
     if (p.pause > 0.01f) {
         p.pause -= kTick;
@@ -961,6 +1036,28 @@ void Pedestrians::OfficerWish(Pedestrian& p, const std::vector<PedVehicle>& cars
     Follow(p, out);
 }
 
+// Section 137: the personalities of MISSION77.ACP: {6, 2}, {0}: the gun
+// fight and the walls, then towards the target up to the record's stop (1024
+// m: he stays; 5 m), turned to it. Without a personality he only stands.
+void Pedestrians::ScriptedWish(Pedestrian& p, const std::vector<PedVehicle>& cars, const PedPlayer& player, float out[2])
+{
+    out[0] = out[1] = 0;
+    if (!p.script.fights) return;
+    // (type 0 asks +0x1790, his run speed (0x4bc910): still the constructor's
+    // 2 m/s, 0x4d408a; only 0x41a240, out of a car, makes it 5)
+    p.answer = Fight(p, player);
+    bool any = p.answer != 0;
+    Pedestrian::Clock& walls = p.clock[0];
+    if (walls.timer >= walls.interval) {
+        const int code = Walls(p, out);
+        Answer(walls, code);
+        any = any || code != 0;
+    }
+    if (++walls.timer >= walls.interval) Probe(p, cars);
+    if (any) return;
+    if (p.hasTarget && p.script.seeks) Seek(p, player.pos, p.script.stop, p.script.slow, p.script.face, out);
+}
+
 // 0x418c80: the groups in turn.
 void Pedestrians::Wish(Pedestrian& p, const std::vector<PedVehicle>& cars, const PedPlayer& player, float out[2])
 {
@@ -1002,7 +1099,7 @@ void Pedestrians::Move(Pedestrian& p, const float wish[2])
     const float h[2] = { std::sin(p.heading), std::cos(p.heading) };
     float a[2] = { wish[0], wish[1] };
     if (Length2(a[0], a[1]) < 1e-10f) {
-        a[0] = a[1] = 0;
+        a[0] = a[1] = p.accel[0] = p.accel[1] = 0;  // 0x4d4170
         p.speed -= std::min(p.maxAccel, p.speed * 12.0f) * kTick;
     } else if (p.speed <= p.maxSpeed * 0.2f) {  // 0x4d4b20
         const float l = std::sqrt(Length2(a[0], a[1])), c = (a[0] * h[0] + a[1] * h[1]) / l;
@@ -1109,6 +1206,7 @@ void Pedestrians::Step(const float eye[3], const std::vector<PedVehicle>& cars, 
     bool gone = false;
     for (size_t k = people.size(); k-- > 0;) {
         const Pedestrian& p = people[k];
+        if (p.script.actor >= 0) continue;  // his trigger's (characters.cpp)
         // officers: beyond 200 m (+0x414; 0x439d10 for those on foot, the
         // crew's swap 0x43a3c0 for a car's: a stand-in), or back in the car
         const float out = p.officer ? 200.0f : kOut - 1.0f;
@@ -1128,6 +1226,7 @@ void Pedestrians::Step(const float eye[3], const std::vector<PedVehicle>& cars, 
         p.before[0] = p.pos[0], p.before[1] = p.pos[1], p.before[2] = p.pos[2], p.before[3] = p.heading;
         if (p.state != Pedestrian::State::Walk) continue;
         if (p.officer) OfficerWish(p, cars, player, &wishes[2 * i]);
+        else if (p.script.actor >= 0) ScriptedWish(p, cars, player, &wishes[2 * i]);
         else Wish(p, cars, player, &wishes[2 * i]);
     }
     for (size_t i = 0; i < people.size(); ++i) {
@@ -1246,7 +1345,12 @@ void Pedestrians::Hurt(int i, float damage, const float from[3])
     if (i < 0 || size_t(i) >= people.size() || damage == 0) return;
     Pedestrian& p = people[size_t(i)];
     if (p.state == Pedestrian::State::Dead) return;
-    if (p.officer) damage *= 0.5f;  // category 1 (0x78e864); 2..11 x 0.6, the civilians (12) x 1
+    // category 1 x 0.5 (0x78e864), 2..11 x 0.6 (0x78e8e4), the civilians (12)
+    // x 1; with +0x183c a tenth of the whole instead (0x4c1dde: section 137);
+    // then the vulnerability (+0x1838)
+    damage *= p.script.tough ? 0.1f : p.category == 1 ? 0.5f : p.category >= 2 && p.category <= 11 ? 0.6f : 1.0f;
+    damage *= p.script.vulnerability;
+    if (damage == 0) return;
     p.health -= damage;
     if (p.health > 1e-5f) {
         const AnimLookup::Entry* e = lookup_->Find("male", "Default", "Default", "Default", "Shot");

@@ -63,6 +63,22 @@ struct PedShot
     bool real = false;
 };
 
+// A mission's character (section 137, characters.h): what his actor and
+// his personality say.
+struct ScriptPerson
+{
+    int actor = -1, character = -1, category = 12;
+    float pos[3] = {}, heading = 0;  // the feet
+    float health = 1, vulnerability = 1;
+    bool tough = false;              // +0x183c
+    int gun = -1;
+    bool fights = false, seeks = false;     // behaviours 6 and 0
+    bool crouch = false, dive = false;
+    float burst = 0, pause = 0;
+    float stop = 0, slow = 1;
+    bool face = false;
+};
+
 struct Pedestrian
 {
     // A behaviour's clock in 0x418c80: asked when timer reaches interval.
@@ -113,6 +129,10 @@ struct Pedestrian
     // -1 none); the target the choice gave him (0x41a510: the player, +0x3e8
     // / +0x3ec); type 5's errand back to the driver's door (0x41ec70).
     int officer = 0, car = -1;
+    // Section 137: the category (character +0x1c: 1 the police, 12 the
+    // civilians) and a mission's character (script.actor; -1 none).
+    int category = 12;
+    ScriptPerson script;
     bool hasTarget = false;
     bool entering = false;
     float door[3] = {}, doorHeading = 0;
@@ -180,6 +200,11 @@ public:
     // 0x439790 / 0x4396c0 (section 127): a police officer on foot, from his
     // car or at a road block.
     void AddOfficer(const TrafficLeaver& l, int gun);
+    // Section 137: a mission's character; one with no health lies dead.
+    bool AddScripted(const ScriptPerson& s);
+    void RemoveScripted(int actor);
+    int FindScripted(int actor) const;  // into people; -1: none
+    void SetScriptedHealth(int actor, float health);
     // The allocator's order back into the car (0x434dd0's tail): to the door.
     void Enter(size_t i, const float door[3], float heading);
     // Officers who reached their door this tick: the caller starts their
@@ -234,6 +259,7 @@ private:
     void Follow(Pedestrian& p, float out[2]);
     bool NearestPath(Pedestrian& p, float& distance);
     void OfficerWish(Pedestrian& p, const std::vector<PedVehicle>& cars, const PedPlayer& player, float out[2]);
+    void ScriptedWish(Pedestrian& p, const std::vector<PedVehicle>& cars, const PedPlayer& player, float out[2]);
     bool Seek(Pedestrian& p, const float at[3], float stop, float slow, bool face, float out[2]);
     bool ToDoor(Pedestrian& p, float out[2]);
     void Choose(const PedPlayer& player);
