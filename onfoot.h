@@ -59,8 +59,11 @@ enum FootAction
     kActCrouch = 0x24, kActStandUp = 0x25, kActRollStart = 0x26, kActRollContinue = 0x27,
     kActRollEnd = 0x28, kActRollAbort = 0x29,
     kActDieFall = 0x34, kActDieFallGetUp = 0x35, kActHitByCar = 0x36,
-    kActEnterReach = 0x39, kActEnterStart = 0x3c, kActEnterSeated = 0x3d,
+    kActEnterReach = 0x39, kActEnterOpen = 0x3a, kActEnterReady = 0x3b, kActEnterStart = 0x3c, kActEnterSeated = 0x3d,
+    kActPassReach = 0x3e, kActPassOpen = 0x3f, kActPassStart = 0x40, kActPassSeated = 0x41, kActPassShuffle = 0x42,
+    kActHijack = 0x4f, kActHijackDead = 0x50,
     kActExitStart = 0x43, kActExitSlam = 0x45,
+    kActForced1 = 0x46, kActForced4 = 0x49,  // Exit_Vehicle_Forced_One .. _Four (section 140)
     kActBale1 = 0x59, kActBale2 = 0x5a, kActBale3 = 0x5b, kActBale4 = 0x5c,
     kActExitRoof1 = 0x61, kActExitRoof3 = 0x63,  // ExitVehicleUpsideDown1..3
     kActReachIn = 0x84, kActPullOut = 0x85, kActReachIn2 = 0x86, kActPullOut2 = 0x87,
@@ -110,20 +113,37 @@ public:
     // In a vehicle. seat: the car's axes (rows) and the point on the car's
     // y axis kSeatRoot below the driver's seat point (part type 3, id 10:
     // 0x4ccd70), the frame of the sedan clips' root tracks.
+    // Section 139. kind: how one sits in this vehicle (drivers.h DriveKind,
+    // 0x44f310), for every clip below. right: by the passenger's side, then
+    // over to the driver's seat. victim: who sits there: 1 somebody alive, 2
+    // somebody dead. (0x46ce70 decides, 0x4cf720 makes the list.)
+    struct EnterWay { int kind = 2; bool right = false, open = false; int victim = 0; };
+    void SetKind(int kind);
+    int Kind() const { return way_.kind; }
+    const EnterWay& Way() const { return way_; }
+    // Getting in by the right: the seat frame is the passenger's.
+    bool ByTheRight() const { return where_ == Where::Entering && way_.right; }
+    // The height of the seated clip's root: the frame is this far below the seat.
+    float SeatRoot() const { return seatRoot_; }
     void SitIn();                                              // seated at once
-    // open: the door is missing or already open.
-    void BeginEnter(const float seat[16], bool open);          // the door, then in (0x4cf720: 0x39..0x3d, open 0x3c, 0x3d)
+    // way.open: the door is missing or already open. across: from the
+    // passenger's seat to the driver's, metres (the shuffle's way).
+    void BeginEnter(const float seat[16], const EnterWay& way, float across = 0);
     // 0x43..0x45, open 0x43, 0x9e; or out of a moving car 0x59..0x5c; roof:
     // crawling out of a car on its roof, 0x61..0x63 (0x4d2180; the caller
     // then gives a level seat frame on the ground, 0x4d2b00)
     void BeginExit(const float seat[16], const float vel[3], bool open, bool roof = false);
+    // Pulled out by another (section 140): 0x46..0x49, 0x4d2180 with 1.
+    void BeginForced(const float seat[16]);
+    bool Forced() const { return forced_; }
     bool Crawling() const { return roof_; }
     int VehicleStep() const { return step_; }  // the clip of getting in or out that runs, or the last one that did
-    void TickVehicle(const float seat[16]);
+    // right: the frame at the passenger's seat, for ByTheRight.
+    void TickVehicle(const float seat[16], const float right[16] = nullptr);
     enum class Where { Foot, Entering, Seated, Leaving };
     Where State() const { return where_; }
     // Where the entering clips start, in the world.
-    void DoorPoint(const float seat[16], float out[3], bool open = false) const;
+    void DoorPoint(const float seat[16], float out[3], const EnterWay& way);
     static constexpr float kSeatRoot = 0.57f;  // the seated clips' root height
 
     // Plays the clips of the character's lookup lines one after the other
@@ -178,6 +198,7 @@ private:
     bool PlayBody(int act, bool force = false);
     bool PlayOver(int act);
     void Start(const Play& p);
+    bool SeatClip(ClipBinding& clip) const;
     void BodyPose(Pose& out) const;
     void FullPose(Pose& out) const;
     void RootStep(float out[3]);
@@ -228,9 +249,17 @@ private:
 
     float seat_[16] = {};
     int step_ = 0;
+    EnterWay way_;
+    std::vector<int> steps_;   // the clips of getting in
+    size_t stepAt_ = 0;
+    float seatRoot_ = kSeatRoot, across_ = 0;
+    static std::vector<int> EnterSteps(const EnterWay& way);  // 0x4cf720
+    bool NextStep();           // the next one that has a clip; false: none left
     bool open_ = false;  // the door, while getting out
     bool bale_ = false;
     bool roof_ = false;  // 0x61..0x63
+    bool forced_ = false;  // 0x46..0x49
+    bool NextForced();
     float offset_[4] = {}, offsetLeft_ = 0;  // getting in: from where the player stood to the door (stand-in)
     float baleVel_[3] = {};
     size_t show_ = 0;

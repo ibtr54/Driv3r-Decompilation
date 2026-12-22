@@ -24,14 +24,16 @@
 // (0x4fd7a0), velocity = the body's (0x502940); the slot's special mode
 // (+0x17f0) is off in Take A Ride.
 //
-// Program stand-ins: the parameters (C+0x24, C+0x6c.., C+0x130..) are the
-// values traced at start point 0 with vehicle 6 (the camera template the
-// mode's factory fills them from was not decoded); no look-around input
+// C+0x6c.. come from the vehicle (Fit, section 139: 0x5e1fc0 -> 0x5e1390).
+//
+// Program stand-ins: C+0x24 is the value traced at start point 0 (the camera
+// template it comes from was not decoded); no look-around input
 // (the angle stays 0); the water lift of the eye (0x539740) is left out (it
 // moves the stored eye after the matrix is built).
 #pragma once
 
 #include "collision.h"
+#include "vehicle.h"
 
 // 0x52ad60 (camera.cpp): row 2 = normalise(eye - at), row 0 = normalise(up x
 // row 2), row 1 = normalise(row 2 x row 0), row 3 = eye; 4 floats each.
@@ -43,6 +45,11 @@ public:
     // The set-up (0x5e2370 -> 0x5e20a0, 0x5317f0): body = the car body's
     // matrix (row vectors, row 3 the position), vel = its velocity.
     void Init(const float body[16], const float vel[3], const CollisionWorld* world, const CityGround* ground);
+    // 0x5e1390, before Init: the distance is the length of the model's point
+    // 0x11 (all four parts, its w of 1 too), the height its y; out of range
+    // (0.5..100, 0..50) 100 and 50; the look height point 8's; the thin size
+    // 0.75 of the bounding box's smaller half side, at least 0.3 (0x5134d0).
+    void Fit(const VehicleData& v);
     // 0x5e19e0, once per 1/120 s step.
     void Tick(const float body[16], const float vel[3]);
     // The draw's matrix (0x531e40): the collision part's previous and
@@ -50,7 +57,7 @@ public:
     // y, z (the camera looks along -z), position.
     void Matrix(float f, float out[16]) const;
 
-    // The traced parameters (see above).
+    // The parameters: vehicle 6's, as traced, until Fit.
     float follow = 0.0328f;                     // C+0x24
     float distance = 6.15457f;                  // C+0x6c / C+0x130 (+0x80 of the chase matrix)
     float height = 1.28429f;                    // C+0x70 / C+0x134

@@ -73,6 +73,12 @@ bool ReadUpvh(const std::vector<uint8_t>& d, size_t up, size_t size, VehicleData
             for (int k = 0; k < 3; ++k) v.passenger[k] = F32(d, points + U16(d, r + 0x16) * 0x10 + k * 4);
             v.hasPassenger = true;
         }
+        if (type == 3 && U16(d, r + 2) == 0x11 && U16(d, r + 0x16) < npoints) {
+            for (int k = 0; k < 4; ++k) v.chase[k] = F32(d, points + U16(d, r + 0x16) * 0x10 + k * 4);
+            v.hasChase = true;
+        }
+        if (type == 3 && U16(d, r + 2) == 8 && U16(d, r + 0x16) < npoints)
+            v.chaseLook = F32(d, points + U16(d, r + 0x16) * 0x10 + 4);
         if (type == 8 && U16(d, r + 2) == 0x48 && !rimFound) {  // 0x5139f0: the first match
             rimFound = true;
             v.rim = unsigned(ref >> 10) == own ? ref & 0x3ff : -1;

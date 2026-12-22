@@ -45,8 +45,12 @@ const ActionName kNames[] = {
     { 0x2e, "RollEnd_Right" }, { 0x2f, "RollAbort_Right" }, { 0x34, "Die_Fall" }, { 0x35, "Die_Fall_Get_Up" },
     { 0x36, "Hit_By_Car" }, { 0x39, "Enter_Vehicle_ReachForDoor" }, { 0x3a, "Enter_Vehicle_OpenDoor" },
     { 0x3b, "Enter_Vehicle_ReadyToEnter" }, { 0x3c, "Enter_Vehicle_StartGettingIn" },
-    { 0x3d, "Enter_Vehicle_EndGettingIn" }, { 0x43, "Exit_Vehicle_StartExit" }, { 0x44, "Exit_Vehicle_ReachForDoor" },
-    { 0x9e, "Exit_Vehicle_NoDoor" },
+    { 0x3d, "Enter_Vehicle_EndGettingIn" }, { 0x3e, "Enter_Vehicle_Pass_ReachForDoor" },
+    { 0x3f, "Enter_Vehicle_Pass_OpenDoor" }, { 0x40, "Enter_Vehicle_Pass_StartGettingIn" },
+    { 0x41, "Enter_Vehicle_Pass_EndGettingIn" }, { 0x42, "Enter_Vehicle_Pass_Shuffle" }, { 0x4f, "Hijack" },
+    { 0x50, "Hijack_Dead" }, { 0x43, "Exit_Vehicle_StartExit" }, { 0x44, "Exit_Vehicle_ReachForDoor" },
+    { 0x9e, "Exit_Vehicle_NoDoor" }, { 0x46, "Exit_Vehicle_Forced_One" }, { 0x47, "Exit_Vehicle_Forced_Two" },
+    { 0x48, "Exit_Vehicle_Forced_Three" }, { 0x49, "Exit_Vehicle_Forced_Four" },
     { 0x45, "Exit_Vehicle_SlamDoorShut" }, { 0x59, "ExitVehicleBale1" }, { 0x5a, "ExitVehicleBale2" },
     { 0x5b, "ExitVehicleBale3" }, { 0x5c, "ExitVehicleBale4" }, { 0x61, "ExitVehicleUpsideDown1" },
     { 0x62, "ExitVehicleUpsideDown2" }, { 0x63, "ExitVehicleUpsideDown3" }, { 0x84, "ReachIn" }, { 0x85, "PullOut" },
@@ -156,14 +160,24 @@ const char* OnFoot::Carry() const
     }
 }
 
+static const char* KindName(int kind)  // 0x44f310, as drivers.cpp's
+{
+    static const char* const kKindNames[5] = { "Sedan", "SportsCar", "Sedan", "FWD", "Truck" };
+    return kKindNames[kind >= 1 && kind <= 4 ? kind : 0];
+}
+
 bool OnFoot::MakePlay(int act, Play& out) const
 {
     const bool vehicle = (act >= 0x39 && act <= 0x5c) || (act >= kActExitRoof1 && act <= kActExitRoof3) || act == kActExitNoDoor;
     const char* condition = vehicle ? "Default" : swim_ ? "Swimming" : jump_ ? "Jumping" : crouch_ ? "Crouch" : "Default";
-    // The sedan's clips for every car (stand-in: the game picks sports,
-    // truck .. by the vehicle); the tumble after a jump out is under Default.
+    // By the vehicle's seat kind (section 139). What a kind has not: jumping
+    // out and the roof as the sedan's (stand-in); the tumble after a jump
+    // out is under Default.
     const AnimLookup::Entry* e = nullptr;
-    if (vehicle) e = lookup_.Find(kSkeleton, condition, "Sedan", "Default", FootActionName(act));
+    if (vehicle) {
+        e = lookup_.Find(kSkeleton, condition, KindName(way_.kind), "Default", FootActionName(act));
+        if (!e && act >= kActBale1) e = lookup_.Find(kSkeleton, condition, "Sedan", "Default", FootActionName(act));
+    }
     if (!e) e = lookup_.Find(kSkeleton, condition, "Default", vehicle ? "Default" : Carry(), FootActionName(act));
     if (!e) return false;
     Play p;
@@ -815,38 +829,89 @@ void OnFoot::SitIn()
     jump_ = crouch_ = 0;
     swim_ = showing_ = false;
     Play p;
-    if (p.clip.Bind(bank_.Find("male_sedan_standard_pose"), *skeleton_)) Start(p);
+    if (SeatClip(p.clip)) Start(p);
 }
 
-void OnFoot::DoorPoint(const float seat[16], float out[3], bool open) const
+// The kind's eAct_Drive, the pose of who sits in it.
+bool OnFoot::SeatClip(ClipBinding& clip) const
 {
-    float local[2] = { 0.77f, -0.66f };
+    const AnimLookup::Entry* e = lookup_.Find(kSkeleton, "Default", KindName(way_.kind), "Default", "Drive");
+    return (e && clip.Bind(bank_.Find(e->clip), *skeleton_)) || clip.Bind(bank_.Find("male_sedan_standard_pose"), *skeleton_);
+}
+
+void OnFoot::SetKind(int kind)
+{
+    way_ = EnterWay();
+    way_.kind = kind;
+    seatRoot_ = kSeatRoot;
+    ClipBinding clip;
+    if (!ready_ || !SeatClip(clip)) return;
+    Pose q;
+    RestPose(*skeleton_, q);
+    SamplePose(clip, 0, q);
+    seatRoot_ = q.rootPos[1];
+}
+
+// 0x4cf720 (seats 0 and 1).
+std::vector<int> OnFoot::EnterSteps(const EnterWay& way)
+{
+    if (way.right) {
+        if (way.open) return { kActPassStart, kActPassSeated, kActPassShuffle };
+        return { kActPassReach, kActPassOpen, kActPassStart, kActPassSeated, kActPassShuffle };
+    }
+    if (way.victim == 1) return { kActEnterReach, kActEnterOpen, kActHijack, kActEnterReady, kActEnterStart, kActEnterSeated };
+    if (way.victim == 2) return { kActEnterReach, kActEnterOpen, kActHijackDead, kActEnterStart, kActEnterSeated };
+    if (way.open) return { kActEnterStart, kActEnterSeated };
+    return { kActEnterReach, kActEnterOpen, kActEnterReady, kActEnterStart, kActEnterSeated };
+}
+
+bool OnFoot::NextStep()
+{
+    while (stepAt_ < steps_.size()) {
+        step_ = steps_[stepAt_++];
+        if (PlayBody(step_, true)) return true;  // else a BLOCK: passed over
+    }
+    return false;
+}
+
+void OnFoot::DoorPoint(const float seat[16], float out[3], const EnterWay& way)
+{
+    float local[2] = { way.right ? -0.97f : 0.77f, -0.66f };
+    const EnterWay kept = way_;
+    way_.kind = way.kind;
     Play p;
-    if (ready_ && MakePlay(open ? kActEnterStart : kActEnterReach, p)) {
+    for (int act : EnterSteps(way)) {
+        if (!ready_ || !MakePlay(act, p)) continue;
         Pose q;
         RestPose(*skeleton_, q);
         SamplePose(p.clip, 0, q);
         local[0] = q.rootPos[0], local[1] = q.rootPos[2];
+        break;
     }
+    way_ = kept;
     for (int k = 0; k < 3; ++k) out[k] = seat[12 + k] + local[0] * seat[k] + local[1] * seat[8 + k];
 }
 
-void OnFoot::BeginEnter(const float seat[16], bool open)
+void OnFoot::BeginEnter(const float seat[16], const EnterWay& way, float across)
 {
     if (!ready_ || dead || jump_ || crouch_ || where_ != Where::Foot) return;
     DropGun();
     showing_ = swim_ = false;
     where_ = Where::Entering;
     memcpy(seat_, seat, sizeof(seat_));
-    // The game walks the character to the door; here the way is blended
-    // over the first 0.3 s.
+    // What is left of the way to the door (main.cpp leads him there) is
+    // blended over the first 0.3 s.
+    SetKind(way.kind);
+    way_ = way;
+    across_ = across;
+    steps_ = EnterSteps(way);
+    stepAt_ = 0;
     float door[3];
-    DoorPoint(seat, door, open);
+    DoorPoint(seat, door, way);
     for (int k = 0; k < 3; ++k) offset_[k] = pos[k] - door[k];
     offset_[3] = Wrap(heading - std::atan2(seat[8], seat[10]));
     offsetLeft_ = 1;
-    step_ = open ? kActEnterStart : kActEnterReach;
-    if (!PlayBody(step_, true)) SitIn();
+    if (!NextStep()) SitIn();
 }
 
 void OnFoot::BeginExit(const float seat[16], const float vel[3], bool open, bool roof)
@@ -862,11 +927,30 @@ void OnFoot::BeginExit(const float seat[16], const float vel[3], bool open, bool
     PlayBody(step_, true);
 }
 
+void OnFoot::BeginForced(const float seat[16])
+{
+    if (!ready_ || where_ != Where::Seated) return;
+    where_ = Where::Leaving;
+    forced_ = true;
+    roof_ = bale_ = open_ = false;
+    memcpy(seat_, seat, sizeof(seat_));
+    step_ = kActForced1 - 1;
+    NextForced();
+}
+
+bool OnFoot::NextForced()
+{
+    while (step_ < kActForced4)
+        if (PlayBody(++step_, true)) return true;  // else a BLOCK: passed over
+    return false;
+}
+
 // The clips' root track moves the character in the seat's frame.
-void OnFoot::TickVehicle(const float seat[16])
+void OnFoot::TickVehicle(const float seat[16], const float right[16])
 {
     if (!ready_ || where_ == Where::Foot) return;
-    memcpy(seat_, seat, sizeof(seat_));
+    auto frame = [&]() { memcpy(seat_, right && ByTheRight() ? right : seat, sizeof(seat_)); };
+    frame();
     if (where_ == Where::Seated) {
         fade_ = 1;
         Commit();
@@ -877,14 +961,26 @@ void OnFoot::TickVehicle(const float seat[16])
     offsetLeft_ = where_ == Where::Entering ? std::max(0.0f, offsetLeft_ - kTick / 0.3f) : 0.0f;
     if (body_.Done()) {
         if (where_ == Where::Entering) {
-            if (step_ >= kActEnterSeated || !PlayBody(++step_, true)) SitIn();
-        } else if (roof_ ? step_ >= kActExitRoof3 || !PlayBody(++step_, true)
+            if (!NextStep()) SitIn(), frame();
+        } else if (forced_ ? !NextForced() : roof_ ? step_ >= kActExitRoof3 || !PlayBody(++step_, true)
                          : bale_ || step_ >= kActExitSlam || !PlayBody(step_ = open_ ? kActExitNoDoor : step_ + 1, true)) {
             Pose p;
             RestPose(*skeleton_, p);
             SamplePose(body_.clip, body_.Time(), p);
             for (int k = 0; k < 3; ++k) pos[k] = seat[12 + k] + p.rootPos[0] * seat[k] + p.rootPos[2] * seat[8 + k];
             heading = std::atan2(seat[8], seat[10]);
+            Play idle;
+            if (forced_ && MakePlay(kActIdle, idle)) {  // the last clip turns him round
+                auto facing = [](const Pose& q) {
+                    float m[16];
+                    ClipQuatMatrix(q.rot[0], q.pos[0], m);
+                    return std::atan2(m[8], m[10]);
+                };
+                Pose q;
+                RestPose(*skeleton_, q);
+                SamplePose(idle.clip, 0, q);
+                heading = Wrap(heading + facing(p) - facing(q));
+            }
             pitch = 0;
             drop_ = 0;
             where_ = Where::Foot;
@@ -902,6 +998,7 @@ void OnFoot::TickVehicle(const float seat[16])
             }
             bale_ = false;
             roof_ = false;
+            forced_ = false;
         }
     }
     Commit();
@@ -937,6 +1034,13 @@ void OnFoot::Commit()
     before_ = now_;
     Pose p;
     FullPose(p);
+    if (where_ == Where::Entering && step_ == kActPassShuffle && across_ > 0 && body_.clip.clip) {
+        // the clip's own way is 0.95 m; here to where the seat is
+        Pose end;
+        RestPose(*skeleton_, end);
+        SamplePose(body_.clip, body_.clip.clip->duration, end);
+        if (end.rootPos[0] > 0.1f) p.rootPos[0] *= across_ / end.rootPos[0];
+    }
     float bones[kMaxBones * 16];
     PoseMatrices(*skeleton_, p, bones);
     if (swim_) {

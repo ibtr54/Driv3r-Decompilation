@@ -64,6 +64,9 @@ public:
               const std::vector<uint8_t>& missionAcp, float radius);
     // 0x46eee0 / 0x4cd380; false: not a character this can show.
     bool Activate(int actor, bool on, Pedestrians& peds);
+    // One of the script's drivers was put out of his vehicle by the player
+    // (section 139): from now on he is on foot there. False: not one of these.
+    bool GotOut(const TrafficLeaver& l, Pedestrians& peds);
     // The triggers, one 1/120 s update.
     void Step(const float eye[3], Pedestrians& peds);
     // The health (interface 2, 0x476ce0) and the place (interface 6) of one;

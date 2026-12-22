@@ -43,6 +43,7 @@ public:
     int AtSlot(int object) const;
     // Somebody of the script sits in it (character >= 0) or no longer (-1).
     void Sit(int actor, int character, bool safe, Traffic& traffic);
+    void Left(int actor);  // he is out of it; the car itself is as it was (section 139)
     bool Place(int actor, const Traffic& traffic, float pos[3]) const;
     size_t Count() const { return items_.size(); }
 

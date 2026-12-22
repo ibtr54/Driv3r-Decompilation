@@ -3,6 +3,7 @@
 // read from the listings.
 #include "camera.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -150,6 +151,16 @@ void ChaseCamera::Collide()
                               want[3] - t2 * row2[3] };
         LookAt(e2, look, kUp, cam_);
     }
+}
+
+void ChaseCamera::Fit(const VehicleData& v)
+{
+    if (!v.hasChase) return;
+    distance = Length4(v.chase);
+    height = v.chase[1];
+    lookHeight = v.chaseLook;
+    if (distance < 0.5f || distance > 100.0f || height < 0 || height > 50.0f) distance = 100.0f, height = 50.0f;
+    if (!v.collision.empty()) thin = std::max(0.3f, 0.75f * std::min(v.collision[0].size[0], v.collision[0].size[1]));
 }
 
 void ChaseCamera::Init(const float body[16], const float vel[3], const CollisionWorld* world, const CityGround* ground)

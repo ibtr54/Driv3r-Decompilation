@@ -135,6 +135,9 @@ struct Pedestrian
     ScriptPerson script;
     bool hasTarget = false;
     bool entering = false;
+    // Section 140: the armed special driver, out of his car (category 8,
+    // personality 7); at the door he waits while somebody gets in or out.
+    bool special = false, waits = false;
     float door[3] = {}, doorHeading = 0;
     float face = 0;
     bool facing = false;        // type 0 / 5 turn him this tick (0x41c890 param_2)
@@ -196,10 +199,15 @@ public:
     void Step(const float eye[3], const std::vector<PedVehicle>& cars, const PedPlayer& player, float push[2]);
     // 0x41a240, 0x4ca9f0: a driver who has got out runs along the nearest
     // footpath.
-    void Add(int character, const float feet[3], float heading, bool dead);
+    // lying: dead already, in this clip's last pose (section 139).
+    void Add(int character, const float feet[3], float heading, bool dead, const AnimClip* lying = nullptr);
     // 0x439790 / 0x4396c0 (section 127): a police officer on foot, from his
     // car or at a road block.
     void AddOfficer(const TrafficLeaver& l, int gun);
+    void Lie(Pedestrian& p, const AnimClip* clip);
+    // Section 140: the special driver. One the player threw out goes back
+    // to his car once, by chance 1/2 (0x418c80 -> 0x419370).
+    void AddSpecial(const TrafficLeaver& l);
     // Section 137: a mission's character; one with no health lies dead.
     bool AddScripted(const ScriptPerson& s);
     void RemoveScripted(int actor);
@@ -209,7 +217,7 @@ public:
     void Enter(size_t i, const float door[3], float heading);
     // Officers who reached their door this tick: the caller starts their
     // getting in (Traffic::CrewIn); they are gone from people.
-    struct Entered { int car, character; float pos[3], heading; };
+    struct Entered { int car, character; float pos[3], heading; bool special; };
     std::vector<Entered> entered;
     // Somebody (not dead) within this distance.
     bool Near(const float at[3], float distance) const;

@@ -155,6 +155,26 @@ bool ScriptCharacters::Activate(int actor, bool on, Pedestrians& peds)
     return true;
 }
 
+bool ScriptCharacters::GotOut(const TrafficLeaver& l, Pedestrians& peds)
+{
+    for (Item& it : items_) {
+        if (l.script < 0 || !it.linked || !it.on || it.vehicle != l.script) continue;
+        vehicles->Left(l.script);
+        it.linked = false;
+        for (int k = 0; k < 3; ++k) it.person.pos[k] = l.pos[k];
+        it.person.heading = l.heading;
+        if (l.dead) {  // a body like any other's
+            it.person.health = 0;
+            it.on = false;
+            return false;
+        }
+        it.made = peds.AddScripted(it.person);
+        if (log) log("Characters: actor %d is out of vehicle actor %d at (%.1f %.2f %.1f)", it.person.actor, l.script, l.pos[0], l.pos[1], l.pos[2]);
+        return true;
+    }
+    return false;
+}
+
 void ScriptCharacters::Step(const float eye[3], Pedestrians& peds)
 {
     for (Item& it : items_) {

@@ -37,6 +37,7 @@ void CarDoor::Clip(int action)
 {
     static const struct { int action; float seconds, from, to; } kMoves[] = {
         { 0x3a, 0.3f, 0, 0.8f },  { 0x3d, 0.38f, 0.8f, 0 },  // 0x4cfa70
+        { 0x3f, 0.3f, 0, 0.8f },  { 0x41, 0.4f, 0.8f, 0 },   // the other side's
         { 0x43, 0.21f, 0, 0.9f }, { 0x55, 0.21f, 0, 0.9f }, { 0x59, 0.21f, 0, 0.9f },  // 0x4d1370
         { 0x45, 0.3f, 0.9f, 0 },  { 0x57, 0.3f, 0.9f, 0 },  { kBaleEnd, 0.3f, 0.9f, 0 },
     };
@@ -44,8 +45,15 @@ void CarDoor::Clip(int action)
         if (part >= 0 && m.action == action) length = m.seconds, from = now = m.from, to = m.to, t = 0;
 }
 
+void CarDoor::OpenAndShut()
+{
+    Clip(0x3a);
+    if (part >= 0) shutIn = 1.0f;
+}
+
 void CarDoor::Tick()
 {
+    if (shutIn > 0 && (shutIn -= 1.0f / 120.0f) <= 0) from = now, to = 0, t = 0, length = 0.8f;
     if (length <= 0) return;
     t = std::min(length, t + 1.0f / 120.0f);
     now = from + (to - from) * t / length;

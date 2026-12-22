@@ -142,7 +142,11 @@ struct TrafficCar
     // Getting out (section 112)
     bool mayLeave = false;  // this driver is one who does
     float patience = 0;     // seconds of standing before it
+    // made with the special driver: he counts (manager +0x3a80) until the
+    // car goes (0x415b78, 0x415ee7), also while he is out of it (section 140)
+    bool special = false;
     bool abandoned = false; // no longer one of the driving cars
+    bool player = false;    // the player sits, or is getting, in it (section 139); abandoned then
     bool police = false;    // a patrol car sent by the police (police.h)
     float rgb[3] = { 1, 1, 1 };  // the paint when colour is -1 (section 138)
     int script = -1;        // a mission's vehicle: its actor (section 138); parked, never streamed here
@@ -222,16 +226,22 @@ struct TrafficLeaver
     int character = -1;
     float pos[3] = {}, heading = 0;  // the feet
     bool dead = false;               // shot on the way
+    const AnimClip* lying = nullptr; // dead, pulled out: the clip whose end he lies in (section 139)
+    int script = -1;                 // out of this mission's vehicle (its actor; section 139)
     // A police officer (section 127): his personality in DEFAULT.ACP (3 a
     // car's driver, 4 its second officer or one at a road block; 0x439430 /
     // 0x439790) and his car (TrafficCar::serial; -1 none).
     int officer = 0, car = -1;
+    // Section 140: the armed special driver (0x413e60), out of car; thrown,
+    // tried: as Driver's.
+    bool special = false, thrown = false, tried = false;
 };
 
 // What the traffic sees of the player.
 struct TrafficPlayer
 {
-    CarWorld* car = nullptr;  // the player's car, occupied or not
+    CarWorld* car = nullptr;  // the player's own car, occupied or not
+    bool driven = false;      // he is in one of the traffic's (TrafficCar::player)
     bool onFoot = false;
     float foot[3] = {}, footVel[3] = {};
     bool armed = false;       // on foot with a gun in hand
@@ -265,7 +275,8 @@ public:
     // One 1/120 s tick after the player's car's.
     void Step(const float eye[3], const TrafficPlayer& player);
     // The player's car against the traffic, in the pairs' phase of its step.
-    void PairsWith(CarWorld& car);
+    // playerIn: he drives it (else its contacts are no crimes of his).
+    void PairsWith(CarWorld& car, bool playerIn);
     // A contact of the player's car with a traffic car (the contact callback
     // 0x44a820 -> police vtbl+0xdc): J the impulse.
     std::function<void(const TrafficCar& car, const float J[3])> onPlayerHit;
@@ -296,11 +307,15 @@ public:
     // again. False: no car.
     bool CrewOut(TrafficCar& c, bool driver, const TrafficPlayer& player);
     bool CrewIn(int serial, int character, const float pos[3], float heading);
+    // Section 140: the special driver, at the door of the car he was thrown
+    // out of (0x419370); seated: the player sits in it and is pulled out.
+    bool BackIn(int serial, int character, const float pos[3], float heading, bool seated);
     TrafficCar* BySerial(int serial) const;
     // The driver's door (feet on the ground, facing the car): where an
     // officer goes to sit in again (0x41ec70's place and heading): where
     // the getting-in clips start.
-    bool DoorPoint(int serial, float at[3], float& heading) const;
+    // taken: also of the car the player is in (section 140).
+    bool DoorPoint(int serial, float at[3], float& heading, bool taken = false) const;
     // The seat's frame for those clips (the car's axes, the seat point less
     // OnFoot::kSeatRoot).
     void SeatFrame(const TrafficCar& c, const float car[16], float seat[16]) const;
@@ -320,6 +335,16 @@ public:
     TrafficCar* FindScripted(int actor) const;
     void RemoveScripted(int actor);
 
+    // Section 139: the player takes a car: out of the driving list (0x40be40)
+    // and the chase; his controls are the caller's from now on. Give: he is
+    // out of it; it stands there, nobody's.
+    void Take(TrafficCar& c);
+    void Give(TrafficCar& c);
+    // Its driver leaves because of him (0x4ca4d0, reason 2). pulled: by the
+    // clips 0x46..0x49 at once; else by himself through his own door
+    // (0x4cf8d0 at 0x41), pulled when he cannot.
+    void ThrowOut(TrafficCar& c, bool pulled, const TrafficPlayer& player);
+
     // The frame of a driver who is getting out of a car with this matrix: the
     // axes, and the place of the hips.
     // second: the second officer's (section 129).
@@ -329,6 +354,9 @@ public:
     std::vector<TrafficLeaver> left;   // since the caller last emptied it
     // A driver opens (false) or slams (true) the car's door: 0x4aec90 / 0x4aed20.
     std::function<void(const TrafficCar& car, bool slam)> doorSound;
+    // Section 140: Hijack (0x4f) begins on the player's car: he is put out.
+    // False: he sits there no more.
+    std::function<bool(TrafficCar& car)> onHijack;
     std::function<bool(const float at[3])> occupied;  // somebody on foot within 0.4 m
     int made = 0, removed = 0, hits = 0, gotOut = 0;
 
@@ -380,6 +408,7 @@ private:
     void StepExit(TrafficCar& c, bool second = false);
     void FinishExit(TrafficCar& c, bool second = false);
     void StepEnter(TrafficCar& c);
+    void SitAt(TrafficCar& c, int character, const float pos[3], float heading, bool victim);
 
     RoadNetwork roads_;
     struct Bound { float centre[2], radius; };

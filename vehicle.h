@@ -55,6 +55,12 @@ struct VehicleData
     bool hasSeat = false;
     float passenger[3] = {};  // without one: the driver's mirrored (stand-in)
     bool hasPassenger = false;
+    // The chase camera's points (section 139): the parts of type 3 with ids
+    // 0x11 (model +0x9b0, 0x512e35: behind and above the car) and 8 (+0x990,
+    // 0x512e77: only its height is used, the look-at point's).
+    float chase[4] = {};
+    float chaseLook = 0;
+    bool hasChase = false;
     // The burst tyre's rim (BOOT_TO_MENU.md section 67): the model of the
     // first part of type 8 and id 0x48 (0x5139f0, kept by the slot at
     // +0x17f4 by 0x503da7); -1: none. Vehicle 6: part 1, model 23, centred

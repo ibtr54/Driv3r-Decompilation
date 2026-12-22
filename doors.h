@@ -15,6 +15,7 @@ struct CarDoor
 
     int part = -1;  // VehicleData::parts; -1: none
     float now = 0, from = 0, to = 0, t = 0, length = 0;
+    float shutIn = 0;  // > 0: it shuts by itself after this (section 139)
 
     // The door with this id; part -1: the car has none, or without a hinge.
     static CarDoor Find(const VehicleData& v, int id);
@@ -25,6 +26,8 @@ struct CarDoor
     // 0x3d and 0x45 .. shut; kBaleEnd: after jumping out (0x4d1fa7).
     static constexpr int kBaleEnd = -1;
     void Clip(int action);
+    // 0x4cfa70, 0x41 with a dead driver: open in 0.3 s; after 1.0 s shut in 0.8 s.
+    void OpenAndShut();
     void Tick();  // 1/120 s; it stays as it is at the end
     // The turned place of a draw part in the car's space; false: not a part
     // of the door (what hangs on it counts).

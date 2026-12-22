@@ -3421,13 +3421,15 @@ public:
             // The car's physics (carsim.h): created at the start pose as the
             // game does (0x4b1470), stepped at 120 Hz from the first frame.
             carOn_ = false;
+            driven_ = nullptr;
+            going_ = Going();
             if (haveCar) InitCar(rideVehicle, pose, car);
             InitFoot(haveActor, pose, ground);
             traffic_.collision = &collision_;
             traffic_.ground = &loader_.City().ground;
             traffic_.props = &props_;
             traffic_.occupied = [this](const float at[3]) { return peds_.Near(at, 0.4f); };
-            world_.onPairs = [this] { traffic_.PairsWith(world_); };
+            world_.onPairs = [this] { traffic_.PairsWith(world_, !driven_); };
             trafficTicks_ = 0;
             police_.log = &::Log;
             police_.Reset(rideCops || mission < 0x4d || mission > 0x54);
@@ -3447,7 +3449,7 @@ public:
             };
             police_.lightState = [this](int group, int index) { return traffic_.Roads().LightState(group, index); };
             traffic_.onPlayerHit = [this](const TrafficCar& c, const float J[3]) {
-                police_.CarHit(J, std::sqrt(Dot3(carBody_.vel, carBody_.vel)),
+                police_.CarHit(J, std::sqrt(Dot3(Mine().body.vel, Mine().body.vel)),
                                std::sqrt(Dot3(c.world.body.vel, c.world.body.vel)),
                                c.police || c.model->data->id == traffic_.policeId, c.mode == 3);
             };
@@ -3466,6 +3468,16 @@ public:
                 return true;
             };
             carSounds_.Load(g.gameDir + "\\Sounds\\MIAMI.VSB");
+            // Section 140: the driver he threw out pulls him out in turn
+            // (0x4cf8d0 at 0x4f -> 0x4ca4d0 with 1, 2)
+            traffic_.onHijack = [this](TrafficCar& c) {
+                if (driven_ != &c || foot_.State() != OnFoot::Where::Seated) return false;
+                float seat[16];
+                SeatFrame(&c.world.body.matrix[0][0], c.model->data->seat, seat);
+                foot_.BeginForced(seat);
+                Log("On foot: pulled out of vehicle %d by its driver (%s)", c.model->data->id, foot_.lastClip.c_str());
+                return true;
+            };
             traffic_.doorSound = [this](const TrafficCar& c, bool slam) {
                 if (slam) carSounds_.DoorSlam(&c.world);
                 else carSounds_.DoorOpen(&c.world);
@@ -3505,7 +3517,7 @@ public:
         const float* eye = free_ ? freeEye_ : startEye_;
         float yaw = free_ ? freeYaw_ : startYaw_, pitch = free_ ? freePitch_ : startPitch_;
         float followEye[3];
-        if (!free_ && carOn_) {
+        if (!free_ && Riding()) {
             // The chase camera (camera.h): its matrix's position and -row 2.
             const float* m = carCamera_;
             for (int k = 0; k < 3; ++k) followEye[k] = m[12 + k];
@@ -3535,7 +3547,7 @@ public:
         Hud::Values bars;
         bars.health = foot_.health;
         bars.felony = police_.Felony();
-        bars.damage = std::max(0.0f, std::min(1.0f, damage_.total));
+        bars.damage = std::max(0.0f, std::min(1.0f, Mine().damage.total));
         bool ok = view_.Frame(D3DCOLOR_XRGB(0, 0, 0), [&](IDirect3DDevice9* device) {
             city_.Draw(vp, eye, back, fov, aspect);
             hud_.Draw(device, bars, dt);
@@ -3603,7 +3615,7 @@ public:
             Log("Level 0x%02x: free camera %s", mission, free_ ? "on" : "off");
             return;
         }
-        if (vk == 'B' && carOn_) {
+        if (vk == 'B' && carOn_ && !driven_) {
             DebugHit();
             return;
         }
@@ -3670,7 +3682,7 @@ private:
             auto own = world_.contacts.onImpulse;
             world_.contacts.onImpulse = [this, own](const BodyContact& c, const float J[3]) {
                 if (own) own(c, J);
-                police_.WorldHit(J);
+                if (!driven_) police_.WorldHit(J);
             };
         }
         world_.onPartBody = [this](const DamageRequest& q) { PartBodyDrawn(q); };
@@ -3680,7 +3692,7 @@ private:
             const CarWorld::PropDebris& d = world_.propDebris[k];
             if (!d.active && d.instance >= 0) city_.HideCityInstance(d.instance);
         };
-        world_.onEffects = [this](bool ran, const CarSmokeState& smoke) { CarEffects(ran, smoke); };
+        world_.onEffects = [this](bool ran, const CarSmokeState& smoke) { if (!driven_) CarEffects(ran, smoke); };
         smokeLog_ = 0;
         tyreSmoke_[0] = tyreSmoke_[1] = false;
         skidLog_ = 0;
@@ -3707,6 +3719,7 @@ private:
         carWorld_.assign(carLocal_.size(), 0.0f);
         carRest_ = carLocal_;
         carDoor_ = CarDoor::Find(*v, CarDoor::kLeft);
+        carDoor2_ = CarDoor::Find(*v, CarDoor::kRight);
         // The wheels (the draw's parts after the body's, in VehicleData::wheels
         // order) are turned and lifted by the slot's wheel block every frame.
         carWheels_ = v->wheels;
@@ -3714,6 +3727,9 @@ private:
         carRimPart0_ = v->rim >= 0 ? carWheelPart0_ + v->wheels.size() : 0;
         carPackage_ = draw.package;
         carClass_ = HandlingClass(id);
+        chase_.Fit(*v);
+        Log("Level 0x%02x: chase camera of vehicle %d: %.5f back, %.5f up, look %.5f, thin %.6f", mission, id, chase_.distance,
+            chase_.height, chase_.lookHeight, chase_.thin);
         chase_.Init(&carBody_.matrix[0][0], carBody_.vel, &collision_, &loader_.City().ground);
         chase_.Matrix(1.0f, carCamera_);
         Log("Level 0x%02x: chase camera at (%.3f, %.3f, %.3f), looking along (%.4f, %.4f, %.4f)", mission,
@@ -3750,7 +3766,8 @@ private:
         keys.brake = down(0x23);
         keys.handbrake = down(0x24);
         keys.control27 = down(0x27);
-        driver_.Update(keys, car_.vehicleId, car_.F(0x54c), controls_, handbrake_);
+        CarSim& mine = Mine().car;
+        driver_.Update(keys, mine.vehicleId, mine.F(0x54c), controls_, handbrake_);
     }
     // CarWorld::onPartBody: a damage record's part got a body of its own;
     // it is drawn with its body from now on: its place relative to the body
@@ -3791,7 +3808,7 @@ private:
                 if (on != sprayOn_[k] && sprayLog_ < 40) {
                     ++sprayLog_;
                     Log("Spray: wheel %d emitters %d%d%d on (surface %u, rear wheels %.2f) at (%.2f %.2f %.2f)",
-                        k ? 3 : 1, on & 1, (on >> 1) & 1, (on >> 2) & 1, car_.OU(0x78 + (k ? 3 : 1) * 0xd0),
+                        k ? 3 : 1, on & 1, (on >> 1) & 1, (on >> 2) & 1, Mine().car.OU(0x78 + (k ? 3 : 1) * 0xd0),
                         smoke.spraySpeed, smoke.tyrePos[k][0], smoke.tyrePos[k][1], smoke.tyrePos[k][2]);
                 }
                 sprayOn_[k] = on;
@@ -3802,7 +3819,7 @@ private:
                     if (skidLog_ < 40) {
                         ++skidLog_;
                         Log("Skid marks: wheel %d %s (slip %.3f, intensity %.3f)", k ? 3 : 1,
-                            skidOn_[k] ? "on" : "off", car_.slip, smoke.skidIntensity[k]);
+                            skidOn_[k] ? "on" : "off", Mine().car.slip, smoke.skidIntensity[k]);
                     }
                 }
         }
@@ -3812,7 +3829,7 @@ private:
                 if (smokeLog_ < 40) {
                     ++smokeLog_;
                     Log("Tyre smoke: wheel %d %s (slip %.3f, alpha %.4f) at (%.2f %.2f %.2f); %d particles so far",
-                        k ? 3 : 1, smoke.tyreOn[k] ? "on" : "off", car_.slip, smoke.tyreAlpha[k],
+                        k ? 3 : 1, smoke.tyreOn[k] ? "on" : "off", Mine().car.slip, smoke.tyreAlpha[k],
                         smoke.tyrePos[k][0], smoke.tyrePos[k][1], smoke.tyrePos[k][2], city_.SmokeSpawned());
                 }
             }
@@ -3891,13 +3908,16 @@ private:
         if (!carOn_) {
             while (carClock_ >= h) {
                 carClock_ -= h;
+                if (driven_) StepDriven();
                 StepTraffic();
+                if (driven_) chase_.Tick(&driven_->world.body.matrix[0][0], driven_->world.body.vel);
                 for (int inst : props_.TakeBroken()) city_.HideCityInstance(inst);
                 StepFoot();
                 StepSounds();
                 StepPolice();
                 StepScript();
             }
+            if (driven_) chase_.Matrix(float(carClock_ * 120.0), carCamera_);
             DrawFoot(float(carClock_ * 120.0));
             DrawTraffic(float(carClock_ * 120.0));
             std::vector<CityRenderer::MarkSet> sets;
@@ -3907,15 +3927,17 @@ private:
         }
         while (carClock_ >= h) {
             carClock_ -= h;
-            driverClock_ = driverClock_ + 0.00833333377f;
-            if (driverClock_ > 0.0399999991f) {
-                driverClock_ = driverClock_ - 0.0399999991f;
-                DriverControls();
-            }
+            if (driven_) StepDriven();
+            else DriverClock();
             // the car's tick (carworld.h): the slot's pre-tick, the car's
             // tick and controls, the contacts (and the damage they cause),
             // the free bodies, the integration or the group's solver
-            world_.Step(controls_, handbrake_);
+            if (driven_) {  // his own stands where he left it
+                static const float kNone[5] = {};
+                world_.Step(kNone, true);
+            } else {
+                world_.Step(controls_, handbrake_);
+            }
             StepTraffic();
             // props broken by this step's contacts disappear, unless they
             // became debris (BOOT_TO_MENU.md sections 81 and 104: drawn with
@@ -3933,7 +3955,7 @@ private:
                                   carBody_.vel[2] * carBody_.vel[2]));
                 }
             }
-            chase_.Tick(&carBody_.matrix[0][0], carBody_.vel);  // the chase camera (0x5e19e0)
+            chase_.Tick(&Mine().body.matrix[0][0], Mine().body.vel);  // the chase camera (0x5e19e0)
             StepFoot();
             StepSounds();
             StepPolice();
@@ -3971,7 +3993,8 @@ private:
         if (carVehicle_)  // the driver's door (doors.h)
             for (size_t i = 0; i < carVehicle_->bodyParts.size() && (i + 1) * 16 <= carLocal_.size(); ++i) {
                 float turn[16];
-                if (carDoor_.Local(*carVehicle_, carVehicle_->bodyParts[i], turn))
+                if (carDoor_.Local(*carVehicle_, carVehicle_->bodyParts[i], turn) ||
+                    carDoor2_.Local(*carVehicle_, carVehicle_->bodyParts[i], turn))
                     MatMul4(&carRest_[i * 16], turn, &carLocal_[i * 16]);
             }
         for (size_t i = 0; i * 16 < carLocal_.size(); ++i)
@@ -4043,22 +4066,27 @@ private:
         // through the drawn body, its contact velocity (record +0xa0) and
         // ground normal (+0x34, w 0); the colour row is the wheel's surface
         // (the game looks the ground up under the point, 0x4e9da0).
-        const float t = car_.OF(0xb7c) * 25.0f;
+        // The car he drives (section 139: any).
+        CarSim& mine = Mine().car;
+        const float* table = driven_ ? driven_->model->table : carTable_;
+        const int cls = driven_ ? driven_->model->cls : carClass_;
+        const float* drawnBody = driven_ ? driven_->drawn : carDrawBody_;
+        const float t = mine.OF(0xb7c) * 25.0f;
         for (int k = 0; k < 2; ++k) {
             SkidRibbon* r = city_.Skid(k);
             const int w = k ? 3 : 1;
-            if (!r || !(car_.OU(0x74 + w * 0xd0) & 0x40)) continue;
-            const float c = t * car_.OF(0x70 + w * 0xd0) + (1.0f - t) * car_.OF(0x6a0 + w * 0xb0);
-            const float local[3] = { car_.hardpoint[w][0] + car_.wheelOffset[w][0],
-                                     (car_.hardpoint[w][1] + car_.wheelOffset[w][1]) - car_.radius[w],
-                                     car_.hardpoint[w][2] + car_.wheelOffset[w][2] };
+            if (!r || !(mine.OU(0x74 + w * 0xd0) & 0x40)) continue;
+            const float c = t * mine.OF(0x70 + w * 0xd0) + (1.0f - t) * mine.OF(0x6a0 + w * 0xb0);
+            const float local[3] = { mine.hardpoint[w][0] + mine.wheelOffset[w][0],
+                                     (mine.hardpoint[w][1] + mine.wheelOffset[w][1]) - mine.radius[w],
+                                     mine.hardpoint[w][2] + mine.wheelOffset[w][2] };
             float point[4];
-            SkidPoint(local, WheelLift(carTable_, carClass_, c), carDrawBody_, r->width, w, car_.vehicleId, point);
+            SkidPoint(local, WheelLift(table, cls, c), drawnBody, r->width, w, mine.vehicleId, point);
             float vel[4], normal[4];
-            for (int j = 0; j < 4; ++j) vel[j] = car_.OF(0x110 + w * 0xd0 + 4 * j);
-            for (int j = 0; j < 3; ++j) normal[j] = car_.OF(0xa4 + w * 0xd0 + 4 * j);
+            for (int j = 0; j < 4; ++j) vel[j] = mine.OF(0x110 + w * 0xd0 + 4 * j);
+            for (int j = 0; j < 3; ++j) normal[j] = mine.OF(0xa4 + w * 0xd0 + 4 * j);
             normal[3] = 0;
-            r->Add(point, vel, normal, int(car_.OU(0x78 + w * 0xd0)), city_.MoodParticle());
+            r->Add(point, vel, normal, int(mine.OU(0x78 + w * 0xd0)), city_.MoodParticle());
         }
     }
 
@@ -4076,7 +4104,7 @@ private:
             const auto& c = traffic_.cars[i];
             // a road block's car has no officers in it; one whose driver is
             // out (or getting out) is no unit: he is (section 127)
-            if (!c->police || c->roadBlock || c->crewOut || c->driver.character < 0 || c->driver.exit >= 0 || c->driver.enter >= 0) continue;
+            if (!c->police || c->player || c->roadBlock || c->crewOut || c->driver.character < 0 || c->driver.exit >= 0 || c->driver.enter >= 0) continue;
             unitCar.push_back(i), unitPed.push_back(none);
             PoliceUnit u;
             for (int k = 0; k < 3; ++k) u.pos[k] = c->world.body.pos[k], u.front[k] = c->world.body.matrix[2][k];
@@ -4103,33 +4131,34 @@ private:
             u.onFoot = true;
             u.mayDrive = o.officer == 3;  // +8 clear: a car's driver
             const TrafficCar* car = o.car >= 0 ? traffic_.BySerial(o.car) : nullptr;
-            u.hasCar = car != nullptr;
+            u.hasCar = car && !car->player;
             u.carDisabled = car && car->disable.Disabled();
             u.gettingIn = o.entering;
             units.push_back(u);
         }
         const TrafficPlayer p = TrafficSees();
         float at[3], front[3];
-        const bool inCar = !p.onFoot && carOn_;
-        for (int k = 0; k < 3; ++k) at[k] = inCar ? carBody_.pos[k] : p.foot[k];
+        const bool inCar = !p.onFoot && Riding();
+        const RigidBody& mine = Mine().body;
+        for (int k = 0; k < 3; ++k) at[k] = inCar ? mine.pos[k] : p.foot[k];
         if (inCar) {
-            for (int k = 0; k < 3; ++k) front[k] = carBody_.matrix[2][k];
+            for (int k = 0; k < 3; ++k) front[k] = mine.matrix[2][k];
         } else {
             front[0] = std::sin(foot_.heading), front[1] = 0, front[2] = std::cos(foot_.heading);
         }
-        const float speed = inCar ? std::sqrt(Dot3(carBody_.vel, carBody_.vel)) : 0.0f;
+        const float speed = inCar ? std::sqrt(Dot3(mine.vel, mine.vel)) : 0.0f;
         // the view (the player here): its velocity, and the way to 100 m
         // ahead of him from it (0x435db0 0x436142: his place less the view's
         // plus his forward axis x 100), so his heading
-        const float vel[2] = { inCar ? carBody_.vel[0] : p.footVel[0], inCar ? carBody_.vel[2] : p.footVel[2] };
+        const float vel[2] = { inCar ? mine.vel[0] : p.footVel[0], inCar ? mine.vel[2] : p.footVel[2] };
         float ahead[2] = { front[0], front[2] };
         const float al = std::sqrt(ahead[0] * ahead[0] + ahead[1] * ahead[1]);
         if (al > 0) ahead[0] /= al, ahead[1] /= al;
         // the player's car out of action (0x4f6500's clocks, section 127)
-        if (carOn_) {
+        if (Riding()) {
             bool down = false;
-            for (float x : world_.wheelVis.compression) down = down || x > 0;
-            playerDisable_.Tick(carBody_.matrix[1][1], down, std::sqrt(Dot3(carBody_.vel, carBody_.vel)));
+            for (float x : Mine().wheelVis.compression) down = down || x > 0;
+            playerDisable_.Tick(mine.matrix[1][1], down, std::sqrt(Dot3(mine.vel, mine.vel)));
         }
         police_.TargetState(!inCar, inCar && !playerDisable_.Disabled());
         const int send = police_.Tick(at, inCar, p.armed, units, traffic_.PoliceCars(), speed, front, vel);
@@ -4158,7 +4187,7 @@ private:
         }
         // the target's heading and speed for the goal's sectors (0x42a2f0)
         const float targetHeading = std::atan2(front[0], front[2]);
-        const float targetSpeed = inCar ? carBody_.vel[0] * carBody_.matrix[2][0] + carBody_.vel[2] * carBody_.matrix[2][2] : 0.0f;
+        const float targetSpeed = inCar ? mine.vel[0] * mine.matrix[2][0] + mine.vel[2] * mine.matrix[2][2] : 0.0f;
         // the allocator's orders, by the cars' places in the traffic list (a
         // patrol car sent this tick is not a unit yet)
         std::vector<int> order(traffic_.cars.size(), 0);
@@ -4170,6 +4199,7 @@ private:
     {
         TrafficPlayer p;
         p.car = carOn_ ? &world_ : nullptr;
+        p.driven = driven_ != nullptr;
         p.onFoot = OnFootNow();
         p.armed = p.onFoot && foot_.gun >= 0 && !foot_.dead;
         for (int k = 0; k < 3; ++k) p.foot[k] = footOn_ ? foot_.pos[k] : startEye_[k], p.footVel[k] = foot_.velocity[k];
@@ -4185,7 +4215,7 @@ private:
         auto cat = [](int v) { return std::min(1.0f, std::max(0.0f, v * 0.01f)); };
         carSounds_.SetVolume(g.soundDriver < 0 ? 0.0f : cat(g.vol.overall), cat(g.vol.effects));
         float cam[16];
-        if (carOn_ && !OnFootNow()) {
+        if (Riding() && !OnFootNow()) {
             chase_.Matrix(1.0f, cam);
         } else {
             float eye[3] = { startEye_[0], startEye_[1], startEye_[2] }, yaw = startYaw_, pitch = startPitch_;
@@ -4264,20 +4294,39 @@ private:
     void StepPeople(const float* eye)
     {
         for (const TrafficLeaver& l : traffic_.left) {
+            if (characters_.GotOut(l, peds_)) continue;
             if (l.officer) peds_.AddOfficer(l, police_.OfficerGun());
-            else peds_.Add(l.character, l.pos, l.heading, l.dead);
+            else if (l.special) peds_.AddSpecial(l);
+            else peds_.Add(l.character, l.pos, l.heading, l.dead, l.lying);
         }
         traffic_.left.clear();
         if (!peds_.Active()) return;
         characters_.Step(eye, peds_);
+        // Section 140: the special driver on his way back: the door where it
+        // is now (0x4cc6b0 asks the car every tick; it never gives up)
+        for (size_t i = 0; i < peds_.people.size(); ++i) {
+            Pedestrian& p = peds_.people[i];
+            if (!p.special || !p.entering) continue;
+            float door[3], heading;
+            const TrafficCar* c = traffic_.BySerial(p.car);
+            if (!c || !traffic_.DoorPoint(p.car, door, heading, true)) {
+                p.entering = false, p.car = -1;
+                Log("People: the special driver's car is gone");
+                continue;
+            }
+            p.waits = c == driven_ && foot_.State() != OnFoot::Where::Seated;
+            peds_.Enter(i, door, heading);
+        }
         std::vector<PedVehicle> cars;
         if (carOn_) {
-            cars.push_back(Meet(world_, !OnFootNow()));
-            cars.back().player = !OnFootNow();
+            cars.push_back(Meet(world_, !OnFootNow() && !driven_));
+            cars.back().player = !OnFootNow() && !driven_;
         }
         for (const auto& c : traffic_.cars) {
             const float x = c->world.body.pos[0] - eye[0], z = c->world.body.pos[2] - eye[2];
-            if (x * x + z * z < 90.0f * 90.0f) cars.push_back(Meet(c->world, c->driver.character >= 0));
+            if (x * x + z * z >= 90.0f * 90.0f) continue;
+            cars.push_back(Meet(c->world, c->driver.character >= 0 || c->player));
+            cars.back().player = c->player;
         }
         PedPlayer who;
         who.onFoot = OnFootNow();
@@ -4288,12 +4337,12 @@ private:
         // section 128: the officers' target: the character's place (feet +
         // 1.0625, peds.cpp kCentre) on foot, the car's in it; to a bullet
         // the body, or the car (its half width: a stand-in for its box)
-        if (who.onFoot || !carOn_) {
+        if (who.onFoot || !Riding()) {
             for (int k = 0; k < 3; ++k) who.target[k] = who.body[k] = who.pos[k];
             who.target[1] += 1.0625f, who.body[1] += 0.9f;
             who.radius = 0.3f, who.halfHeight = 0.9f;
         } else {
-            for (int k = 0; k < 3; ++k) who.target[k] = who.body[k] = carBody_.pos[k];
+            for (int k = 0; k < 3; ++k) who.target[k] = who.body[k] = Mine().body.pos[k];
             who.radius = 1.0f, who.halfHeight = 0.8f;
         }
         who.busted = busted_;
@@ -4312,7 +4361,11 @@ private:
         }
         // officers at their door sit in again (section 127)
         for (const auto& e : peds_.entered)
-            if (!traffic_.CrewIn(e.car, e.character, e.pos, e.heading)) Log("Police: an officer finds his car (%d) gone", e.car);
+            if (e.special) {
+                const bool seated = driven_ && driven_->serial == e.car && foot_.State() == OnFoot::Where::Seated;
+                if (!traffic_.BackIn(e.car, e.character, e.pos, e.heading, seated))
+                    Log("People: the special driver finds his car (%d) taken", e.car);
+            } else if (!traffic_.CrewIn(e.car, e.character, e.pos, e.heading)) Log("Police: an officer finds his car (%d) gone", e.car);
         peds_.entered.clear();
         if (who.onFoot) foot_.pos[0] += push[0], foot_.pos[2] += push[1];
         if (trafficTicks_ % 1200 == 0 && trafficTicks_ <= 72000) {
@@ -4418,6 +4471,7 @@ private:
         const float feet[3] = { pose[0], ground, pose[2] };
         foot_.Place(feet, pose[3]);
         if (carOn_ && carVehicle_ && carVehicle_->hasSeat) {
+            foot_.SetKind(DriveKindOf(carVehicle_->id));
             foot_.SitIn();
             Log("On foot: in the car, driver's seat (%.2f, %.2f, %.2f); key %u gets out", carVehicle_->seat[0],
                 carVehicle_->seat[1], carVehicle_->seat[2], ControlVk(0x26));
@@ -4428,102 +4482,366 @@ private:
 
     // The frame of the clips' root tracks: the car's axes, the point under
     // the driver's seat.
-    void SeatFrame(const float body[16], float seat[16]) const
+    void SeatFrame(const float body[16], const float s[3], float seat[16]) const
     {
         memcpy(seat, body, 16 * sizeof(float));
-        const float* s = carVehicle_->seat;
-        const float y = s[1] - OnFoot::kSeatRoot;
+        const float y = s[1] - foot_.SeatRoot();
         for (int k = 0; k < 3; ++k) seat[12 + k] = body[12 + k] + s[0] * body[k] + y * body[4 + k] + s[2] * body[8 + k];
     }
 
     // The crawl's frame (0x4d2ba0 with param 4): level axes by the car's
     // heading, at the seat's x and z and the ground found below it.
-    void RoofFrame(float seat[16]) const
+    void RoofFrame(float seat[16])
     {
-        const float h = std::atan2(carBody_.matrix[2][0], carBody_.matrix[2][2]), sn = std::sin(h), cs = std::cos(h);
+        const RigidBody& mine = Mine().body;
+        const float h = std::atan2(mine.matrix[2][0], mine.matrix[2][2]), sn = std::sin(h), cs = std::cos(h);
         const float axes[12] = { cs, 0, -sn, 0, 0, 1, 0, 0, sn, 0, cs, 0 };
         memcpy(seat, axes, sizeof(axes));
-        const float* b = &carBody_.matrix[0][0];
-        const float* s = carVehicle_->seat;
+        const float* b = &mine.matrix[0][0];
+        const float* s = MineData()->seat;
         for (int k = 0; k < 3; k += 2) seat[12 + k] = b[12 + k] + s[0] * b[k] + s[1] * b[4 + k] + s[2] * b[8 + k];
         seat[13] = roofGround_;
         seat[15] = 1;
     }
 
-    void GetInOrOut()
+    // ---- the car he is in (section 139) ----
+    bool Riding() const { return carOn_ || driven_; }
+    CarWorld& Mine() { return driven_ ? driven_->world : world_; }
+    const VehicleData* MineData() const { return driven_ ? driven_->model->data : carVehicle_; }
+    CarDoor& MineDoor(bool right)
     {
-        if (!carOn_ || !carVehicle_ || !carVehicle_->hasSeat) return;
-        float seat[16];
-        SeatFrame(&carBody_.matrix[0][0], seat);
-        const float open = carDoor_.Open(*carVehicle_, damage_.records);
-        const bool useless = open > 0.3f;  // 0x78ea00
-        if (foot_.State() == OnFoot::Where::Seated) {
-            // 0x4d2180: on its roof (up axis y < 0.5) the way out is a
-            // crawl, 0x61..0x63, starting on the ground below the seat
-            // (0x4d2b00: a ray of 100 m; none: no way out, 0x4d25b0)
-            if (carBody_.matrix[1][1] < 0.5f) {
-                const float* b = &carBody_.matrix[0][0];
-                const float* s = carVehicle_->seat;
-                float at[3];
-                for (int k = 0; k < 3; ++k) at[k] = b[12 + k] + s[0] * b[k] + s[1] * b[4 + k] + s[2] * b[8 + k];
-                const float down[3] = { 0, -1, 0 };
-                CollisionWorld::Hit hit;
-                if (!collision_.Cast(&loader_.City().ground, at, down, 100.0f, hit)) {
-                    Log("On foot: the car is on its roof and there is no ground below the seat: no way out");
-                    return;
-                }
-                roofGround_ = at[1] - hit.distance;
-                // 0x4d25b0's roof branch: the shape beside the seat
-                float place[3];
-                if (!traffic_.RoofRoom(b, at, roofGround_, &world_, nullptr, place)) {
-                    Log("On foot: the car is on its roof and there is no room at (%.1f %.2f %.1f): no way out", place[0],
-                        place[1], place[2]);
-                    return;
-                }
-                RoofFrame(seat);
-                foot_.BeginExit(seat, carBody_.vel, useless, true);
-                Log("On foot: getting out of a car on its roof (%s), crawling from the ground at %.2f, room at (%.1f %.2f %.1f)",
-                    foot_.lastClip.c_str(), roofGround_, place[0], place[1], place[2]);
-                return;
-            }
-            foot_.BeginExit(seat, carBody_.vel, useless);
-            DoorClip(foot_.VehicleStep());
-            Log("On foot: getting out (%s), the door %.2f open", foot_.lastClip.c_str(), open);
-        } else if (foot_.State() == OnFoot::Where::Foot) {
-            // How near the player must be is a stand-in: 2.5 m of the door.
-            float door[3];
-            foot_.DoorPoint(seat, door, useless);
-            const float dx = door[0] - foot_.pos[0], dy = door[1] - foot_.pos[1], dz = door[2] - foot_.pos[2];
-            if (dx * dx + dz * dz > 2.5f * 2.5f || std::fabs(dy) > 1.5f) return;
-            foot_.BeginEnter(seat, useless);
-            Log("On foot: getting in (%s), the door %.2f open", foot_.lastClip.c_str(), open);
+        return driven_ ? (right ? driven_->door2 : driven_->door) : right ? carDoor2_ : carDoor_;
+    }
+    void DriverClock()
+    {
+        driverClock_ = driverClock_ + 0.00833333377f;
+        if (driverClock_ > 0.0399999991f) {
+            driverClock_ = driverClock_ - 0.0399999991f;
+            DriverControls();
         }
     }
-    // A clip of getting in or out begins: the driver's door moves with some
-    // of them, when there is one to move (0x4cfa70, 0x4d1370).
+    // Before the traffic's step: the player's controls for its car. Held
+    // while he is still getting in.
+    void StepDriven()
+    {
+        DriverClock();
+        const bool holds = foot_.State() == OnFoot::Where::Entering || foot_.Forced();
+        for (int k = 0; k < 5; ++k) driven_->controls[k] = holds ? 0.0f : controls_[k];
+        driven_->handbrake = holds || handbrake_;
+    }
+    void TakeCar(TrafficCar* c)
+    {
+        traffic_.Take(*c);
+        driven_ = c;
+        drivenImpulse_ = c->world.contacts.onImpulse;
+        c->world.contacts.onImpulse = [this](const BodyContact& b, const float J[3]) {
+            if (drivenImpulse_) drivenImpulse_(b, J);
+            police_.WorldHit(J);
+        };
+        c->world.onEffects = [this](bool ran, const CarSmokeState& smoke) { CarEffects(ran, smoke); };
+        ChangedCar();
+    }
+    void GiveCar()
+    {
+        TrafficCar& c = *driven_;
+        c.world.contacts.onImpulse = drivenImpulse_;
+        c.world.onEffects = nullptr;
+        drivenImpulse_ = nullptr;
+        traffic_.Give(c);
+        driven_ = nullptr;
+        ChangedCar();
+        Log("On foot: vehicle %d is left at (%.1f %.2f %.1f)", c.model->data->id, c.world.body.pos[0], c.world.body.pos[1],
+            c.world.body.pos[2]);
+    }
+    void ChangedCar()
+    {
+        driver_ = CarDriver();
+        memset(controls_, 0, sizeof(controls_));
+        handbrake_ = false;
+        playerDisable_ = DisableClock();
+        if (Riding() && MineData()) chase_.Fit(*MineData());
+        if (Riding()) chase_.Init(&Mine().body.matrix[0][0], Mine().body.vel, &collision_, &loader_.City().ground);
+    }
+
+    // A car as the choice sees it: his own (traffic nullptr) or another.
+    struct Choice
+    {
+        CarWorld* world = nullptr;
+        TrafficCar* traffic = nullptr;
+        const VehicleData* data = nullptr;
+    };
+    // 0x482e90 with 5 m: of all the vehicles, slower than 1 m/s, at most 1 m
+    // higher or lower than he, the nearest one (from place to place).
+    Choice NearestCar()
+    {
+        Choice best;
+        float least = 25.0f;
+        auto look = [&](CarWorld& w, TrafficCar* t, const VehicleData* v) {
+            const int kind = v ? DriveKindOf(v->id) : 0;
+            if (!v || !v->hasSeat || kind < 1 || kind > 4) return;  // (the others: not ported)
+            const float d[3] = { w.body.pos[0] - foot_.pos[0], w.body.pos[1] - (foot_.pos[1] + 1.0625f),
+                                 w.body.pos[2] - foot_.pos[2] };
+            const float d2 = Dot3(d, d);
+            if (std::fabs(d[1]) > 1.0f || d2 >= least || Dot3(w.body.vel, w.body.vel) >= 1.0f) return;
+            least = d2;
+            best = { &w, t, v };
+        };
+        if (carOn_) look(world_, nullptr, carVehicle_);
+        for (const auto& c : traffic_.cars) look(c->world, c.get(), c->model->data);
+        return best;
+    }
+    const CarDoor DoorOf(const Choice& c, bool right) const
+    {
+        const CarDoor& d = c.traffic ? (right ? c.traffic->door2 : c.traffic->door) : right ? carDoor2_ : carDoor_;
+        const CarDoor fresh = CarDoor::Find(*c.data, right ? CarDoor::kRight : CarDoor::kLeft);
+        return d.part == fresh.part ? d : fresh;
+    }
+    // vtbl+0x94 (0x50a4f0): the door's box, swung open, would hit something.
+    // Stand-in for the box: two rays from the seat out to the open door's
+    // end, and those points in the other cars' boxes.
+    bool DoorBlocked(const Choice& c, bool right)
+    {
+        if (c.world->shapes.empty()) return false;
+        const float* b = &c.world->body.matrix[0][0];
+        const float* s = right ? c.data->passenger : c.data->seat;
+        const float out = right ? -1.0f : 1.0f, side = c.world->shapes[0].size[0] + 0.6f - std::fabs(s[0]);
+        const float dir[3] = { b[0] * out, b[1] * out, b[2] * out };
+        for (float z : { 0.0f, 0.45f }) {
+            float from[3], end[3];
+            for (int k = 0; k < 3; ++k) {
+                from[k] = b[12 + k] + s[0] * b[k] + (s[1] + 0.1f) * b[4 + k] + (s[2] + z) * b[8 + k];
+                end[k] = from[k] + dir[k] * side;
+            }
+            CollisionWorld::Hit hit;
+            if (collision_.Ray(from, dir, side, hit)) return true;
+            auto inside = [&](const CarWorld& o) {
+                if (&o == c.world) return false;
+                for (const VehicleData::Shape& q : o.shapes) {
+                    if (q.type != 0) continue;
+                    float m[16];
+                    MatMul4(q.local, &o.body.matrix[0][0], m);
+                    const float d[3] = { end[0] - m[12], end[1] - m[13], end[2] - m[14] };
+                    if (std::fabs(Dot3(d, m)) < q.size[0] && std::fabs(Dot3(d, m + 4)) < q.size[1] &&
+                        std::fabs(Dot3(d, m + 8)) < q.size[2]) return true;
+                }
+                return false;
+            };
+            if (carOn_ && inside(world_)) return true;
+            for (const auto& o : traffic_.cars)
+                if (inside(o->world)) return true;
+        }
+        return false;
+    }
+    // 0x46ce70: by which seat, and whether; nullptr: he may.
+    const char* EnterRefused(const Choice& c, OnFoot::EnterWay& way)
+    {
+        way = OnFoot::EnterWay();
+        way.kind = DriveKindOf(c.data->id);
+        if (c.world->damage.total >= 1.0f) return "it is broken";  // vtbl+0x68: 2
+        const float* b = &c.world->body.matrix[0][0];
+        const float d[3] = { foot_.pos[0] - b[12], foot_.pos[1] + 1.0625f - b[13], foot_.pos[2] - b[14] };
+        way.right = Dot3(d, b) < 0;  // +x is the driver's side
+        const int id = c.data->id;
+        if (way.right) {
+            if (!c.data->hasPassenger || id == 0x27 || id == 0x49 || id == 0x3a) return "it has no way in on that side";
+            // vtbl+0x5c counts who else is in it (inferred: its list +0x26a0)
+            if (c.traffic && c.traffic->passenger.character >= 0) return "somebody sits on that side";
+        }
+        const float open = DoorOf(c, way.right).Open(*c.data, c.world->damage.records);
+        way.open = open > 0.3f || id == 0x2b || id == 0x36 || id == 0x4f;  // 0x78ea00
+        if (open <= 0.3f && DoorBlocked(c, way.right)) return "the door has no room";
+        if (c.traffic && c.traffic->driver.enter >= 0) return "somebody is getting in";  // (program addition)
+        if (c.traffic && c.traffic->driver.character >= 0 && c.traffic->driver.exit < 0)
+            way.victim = c.traffic->driver.dead ? 2 : 1;
+        return nullptr;
+    }
+    Choice GoingTo()
+    {
+        Choice c;
+        if (going_.serial < 0) {
+            if (carOn_) c = { &world_, nullptr, carVehicle_ };
+        } else if (TrafficCar* t = traffic_.BySerial(going_.serial)) {
+            c = { &t->world, t, t->model->data };
+        }
+        return c;
+    }
+    void DoorPlace(const Choice& c, const OnFoot::EnterWay& way, float door[3])
+    {
+        const int kind = foot_.Kind();
+        foot_.SetKind(way.kind);
+        float seat[16];
+        SeatFrame(&c.world->body.matrix[0][0], way.right ? c.data->passenger : c.data->seat, seat);
+        foot_.DoorPoint(seat, door, way);
+        foot_.SetKind(kind);
+    }
+    // The way to the door. The game's (the enter task's mover) is not
+    // decoded; a stand-in: he runs there, first clear of the car's corner,
+    // for 4 s at most; the car may drive off meanwhile.
+    void StepGoing(FootInput& in)
+    {
+        in = FootInput();
+        const Choice c = GoingTo();
+        const char* why = !c.world ? "it is gone" : Dot3(c.world->body.vel, c.world->body.vel) >= 1.0f ? "it drives off" : nullptr;
+        if (!why && foot_.dead) why = "he is dead";
+        if (!why && ++going_.ticks > 480) why = "he does not get there";
+        float door[3] = {};
+        if (!why) DoorPlace(c, going_.way, door);
+        const float dx = door[0] - foot_.pos[0], dz = door[2] - foot_.pos[2], left = std::sqrt(dx * dx + dz * dz);
+        if (!why && left > 8.0f) why = "it is too far";
+        if (why) {
+            Log("On foot: does not get into the car: %s", why);
+            going_.on = false;
+            return;
+        }
+        going_.slow = left > going_.left - 0.002f ? going_.slow + 1 : 0;
+        going_.left = left;
+        if (left < 0.4f || (left < 1.2f && going_.slow > 30)) {
+            going_.on = false;
+            EnterNow(c);
+            return;
+        }
+        float to[2] = { dx, dz };
+        if (!c.world->shapes.empty()) {
+            const float* b = &c.world->body.matrix[0][0];
+            const float p[3] = { foot_.pos[0] - b[12], 0, foot_.pos[2] - b[14] };
+            const float x = Dot3(p, b), z = Dot3(p, b + 8), half = c.world->shapes[0].size[0], out = going_.way.right ? -1.0f : 1.0f;
+            const float at = (door[0] - b[12]) * b[8] + (door[2] - b[14]) * b[10];
+            if (x * out < half + 0.35f && std::fabs(z - at) > 0.8f) {
+                const float go = out * (half + 0.7f) - x;
+                to[0] = b[0] * go, to[1] = b[2] * go;
+            }
+        }
+        float turn = std::atan2(to[0], to[1]) - foot_.heading;
+        while (turn > 3.14159265f) turn -= 6.28318531f;
+        while (turn < -3.14159265f) turn += 6.28318531f;
+        const float most = 12.0f / 120.0f;
+        foot_.heading += std::max(-most, std::min(most, turn));
+        if (std::fabs(turn) < 0.6f) in.move = left < 1.0f ? 0.5f : 1.0f;
+    }
+    // He is at the door: once more whether he may, then the clips.
+    void EnterNow(const Choice& c)
+    {
+        OnFoot::EnterWay way;
+        const bool right = going_.way.right;
+        const char* why = EnterRefused(c, way);
+        if (!why && way.right != right) why = "he is on the other side now";
+        if (why) {
+            Log("On foot: does not get into vehicle %d: %s", c.data->id, why);
+            return;
+        }
+        const CarDoor door = DoorOf(c, right), other = DoorOf(c, !right);
+        const float open = door.Open(*c.data, c.world->damage.records);
+        foot_.SetKind(way.kind);
+        float seat[16];
+        SeatFrame(&c.world->body.matrix[0][0], right ? c.data->passenger : c.data->seat, seat);
+        foot_.BeginEnter(seat, way, std::fabs(c.data->seat[0] - c.data->passenger[0]));
+        if (foot_.State() == OnFoot::Where::Foot) return;
+        if (c.traffic) {
+            TakeCar(c.traffic);
+            // the second officer leaves too (stand-in)
+            if (c.traffic->police && c.traffic->passenger.character >= 0) traffic_.CrewOut(*c.traffic, false, TrafficSees());
+        }
+        MineDoor(right) = door, MineDoor(!right) = other;
+        Log("On foot: getting into vehicle %d%s by the %s side (%s), the door %.2f open%s", c.data->id, c.traffic ? "" : " (his own)",
+            right ? "right" : "left", foot_.lastClip.c_str(), open,
+            way.victim == 1 ? ", its driver in it" : way.victim ? ", its dead driver in it" : "");
+        EnterClipBegins(foot_.VehicleStep());
+    }
+    // 0x4cf8d0: what a clip of getting in does besides the door.
+    void EnterClipBegins(int action)
+    {
+        if (!driven_ || driven_->driver.character < 0 || driven_->driver.exit >= 0) return;
+        if (action == kActHijack || action == kActHijackDead) {
+            traffic_.ThrowOut(*driven_, true, TrafficSees());
+        } else if (action == kActPassSeated) {
+            const bool dead = driven_->driver.dead;
+            traffic_.ThrowOut(*driven_, dead, TrafficSees());
+            if (dead) driven_->door.OpenAndShut();
+        }
+    }
+
+    void GetInOrOut()
+    {
+        if (foot_.State() == OnFoot::Where::Foot) {
+            if (going_.on) {  // again: he stays (program addition)
+                going_.on = false;
+                return;
+            }
+            if (foot_.dead || foot_.JumpState() || foot_.CrouchState()) return;  // +0x1660, +0x170c
+            const Choice c = NearestCar();
+            if (!c.world) return;
+            OnFoot::EnterWay way;
+            if (const char* why = EnterRefused(c, way)) {
+                Log("On foot: cannot get into vehicle %d: %s", c.data->id, why);
+                return;
+            }
+            going_ = Going();
+            going_.on = true;
+            going_.serial = c.traffic ? c.traffic->serial : -1;
+            going_.way = way;
+            going_.left = 1e9f;
+            return;
+        }
+        if (foot_.State() != OnFoot::Where::Seated || !Riding() || !MineData() || !MineData()->hasSeat) return;
+        const RigidBody& body = Mine().body;
+        const VehicleData& v = *MineData();
+        float seat[16];
+        SeatFrame(&body.matrix[0][0], v.seat, seat);
+        const float open = MineDoor(false).Open(v, Mine().damage.records);
+        const bool useless = open > 0.3f || v.id == 0x2b || v.id == 0x36 || v.id == 0x4f;  // 0x78ea00, 0x4d2180
+        // 0x4d2180: on its roof (up axis y < 0.5) the way out is a
+        // crawl, 0x61..0x63, starting on the ground below the seat
+        // (0x4d2b00: a ray of 100 m; none: no way out, 0x4d25b0)
+        if (body.matrix[1][1] < 0.5f) {
+            const float* b = &body.matrix[0][0];
+            const float* s = v.seat;
+            float at[3];
+            for (int k = 0; k < 3; ++k) at[k] = b[12 + k] + s[0] * b[k] + s[1] * b[4 + k] + s[2] * b[8 + k];
+            const float down[3] = { 0, -1, 0 };
+            CollisionWorld::Hit hit;
+            if (!collision_.Cast(&loader_.City().ground, at, down, 100.0f, hit)) {
+                Log("On foot: the car is on its roof and there is no ground below the seat: no way out");
+                return;
+            }
+            roofGround_ = at[1] - hit.distance;
+            // 0x4d25b0's roof branch: the shape beside the seat
+            float place[3];
+            if (!traffic_.RoofRoom(b, at, roofGround_, &Mine(), driven_ && carOn_ ? &world_ : nullptr, place)) {
+                Log("On foot: the car is on its roof and there is no room at (%.1f %.2f %.1f): no way out", place[0],
+                    place[1], place[2]);
+                return;
+            }
+            RoofFrame(seat);
+            foot_.BeginExit(seat, body.vel, useless, true);
+            Log("On foot: getting out of a car on its roof (%s), crawling from the ground at %.2f, room at (%.1f %.2f %.1f)",
+                foot_.lastClip.c_str(), roofGround_, place[0], place[1], place[2]);
+            return;
+        }
+        foot_.BeginExit(seat, body.vel, useless);
+        DoorClip(foot_.VehicleStep());
+        Log("On foot: getting out (%s), the door %.2f open", foot_.lastClip.c_str(), open);
+    }
+    // A clip of getting in or out begins: the door on his side moves with
+    // some of them, when there is one to move (0x4cfa70, 0x4d1370).
     void DoorClip(int action)
     {
+        if (!Riding() || !MineData()) return;
+        const VehicleData& v = *MineData();
+        const std::vector<DamageRecord>& records = Mine().damage.records;
+        CarDoor& door = MineDoor(action >= kActPassReach && action <= kActPassShuffle);
+        const int record = door.part >= 0 ? v.parts[size_t(door.part)].record : -1;
+        const bool loose = record >= 0 && size_t(record) < records.size() && records[size_t(record)].state >= 2;
         // The opening sound (0x4aec90): getting in with 0x3a / 0x3f
         // (0x4cfa70); getting out with 0x43 / 0x55 / 0x59 unless the door is
         // missing (+0x5d) or open (+0x5c; 0x4d1ddc).
-        if (carOn_ && carVehicle_ && (action == 0x3a || action == 0x3f)) carSounds_.DoorOpen(&world_);
-        if (carOn_ && carVehicle_ && (action == 0x43 || action == 0x55 || action == 0x59)) {
-            bool missing = carDoor_.part < 0;
-            if (!missing) {
-                const int record = carVehicle_->parts[size_t(carDoor_.part)].record;
-                missing = record >= 0 && size_t(record) < damage_.records.size() && damage_.records[size_t(record)].state >= 2;
-            }
-            if (!missing && carDoor_.Open(*carVehicle_, damage_.records) <= 0.3f) carSounds_.DoorOpen(&world_);
-        }
-        if (carVehicle_ && carDoor_.part >= 0) {
-            const int record = carVehicle_->parts[size_t(carDoor_.part)].record;
-            if (record >= 0 && size_t(record) < damage_.records.size() && damage_.records[size_t(record)].state >= 2) return;
-        }
-        const float before = carDoor_.length;
-        carDoor_.Clip(action);
-        if (carDoor_.length != before)
-            Log("Door: part %d from %.2f to %.2f in %.2f s (clip 0x%x)", carDoor_.part, carDoor_.from, carDoor_.to, carDoor_.length,
-                action);
+        if (action == 0x3a || action == 0x3f) carSounds_.DoorOpen(&Mine());
+        if ((action == 0x43 || action == 0x55 || action == 0x59) && door.part >= 0 && !loose && door.Open(v, records) <= 0.3f)
+            carSounds_.DoorOpen(&Mine());
+        if (door.part < 0 || loose) return;
+        const float before = door.length;
+        door.Clip(action);
+        if (door.length != before)
+            Log("Door: part %d from %.2f to %.2f in %.2f s (clip 0x%x)", door.part, door.from, door.to, door.length, action);
     }
 
     // The mouse turns the view on foot (controls 0x2e / 0x2f), while the
@@ -4584,21 +4902,30 @@ private:
         if (flash_ > 0) --flash_;
         StepGrenade();
         carDoor_.Tick();
+        carDoor2_.Tick();
+        if (driven_ && OnFootNow()) GiveCar();  // put on foot by something else
         if (!OnFootNow()) {
-            if (!carVehicle_) return;
-            float seat[16];
-            SeatFrame(&carBody_.matrix[0][0], seat);
+            const VehicleData* v = MineData();
+            if (!v) return;
+            float seat[16], right[16];
+            SeatFrame(&Mine().body.matrix[0][0], v->seat, seat);
+            SeatFrame(&Mine().body.matrix[0][0], v->passenger, right);
             if (foot_.Crawling()) RoofFrame(seat);
             const bool inside = foot_.State() == OnFoot::Where::Seated;
             const int step = foot_.VehicleStep();
-            foot_.TickVehicle(seat);
+            foot_.TickVehicle(seat, right);
             // The slam (0x4aed20) when 0x3d / 0x41 (0x4cfa13) or 0x45 / 0x57
             // (0x4d1f61) ends.
             const bool ended = foot_.VehicleStep() != step || foot_.State() == OnFoot::Where::Seated || OnFootNow();
-            if (!inside && ended && (step == 0x3d || step == 0x41 || step == 0x45 || step == 0x57) && carOn_)
-                carSounds_.DoorSlam(&world_);
-            if (!inside && foot_.VehicleStep() != step) DoorClip(foot_.VehicleStep());
+            // 0x4cf9fc: getting in, only when it was not open before
+            const bool shut = step == 0x3d || step == 0x41 ? !foot_.Way().open : step == 0x45 || step == 0x57;
+            if (!inside && ended && shut) carSounds_.DoorSlam(&Mine());
+            if (!inside && !foot_.Forced() && foot_.VehicleStep() != step) {
+                DoorClip(foot_.VehicleStep());
+                EnterClipBegins(foot_.VehicleStep());
+            }
             if (!inside && OnFootNow() && step == kActBale1) DoorClip(CarDoor::kBaleEnd);
+            if (OnFootNow() && driven_) GiveCar();
             return;
         }
         FootInput in;
@@ -4619,6 +4946,10 @@ private:
             in.mouseX = mouseX_, in.mouseY = mouseY_;
         }
         mouseX_ = mouseY_ = 0;
+        if (going_.on) {
+            StepGoing(in);
+            if (!OnFootNow()) return;
+        }
         std::vector<FootObstacle> boxes;
         auto carBoxes = [&boxes](const CarWorld& car) {
             for (const VehicleData::Shape& s : car.shapes) {
@@ -4984,7 +5315,19 @@ private:
     float driverClock_ = 0;
     float controls_[5] = {};
     bool handbrake_ = false;
-    CarDoor carDoor_;              // the driver's (doors.h)
+    CarDoor carDoor_, carDoor2_;   // the driver's and the passenger's (doors.h)
+    // Section 139: the traffic's or the script's car the player is in,
+    // nullptr: his own (world_), which then stands where he left it.
+    TrafficCar* driven_ = nullptr;
+    std::function<void(const BodyContact&, const float*)> drivenImpulse_;  // its contacts' own
+    struct Going  // on his way to a car's door
+    {
+        bool on = false;
+        int serial = -1;  // TrafficCar::serial; -1: his own
+        OnFoot::EnterWay way;
+        int ticks = 0, slow = 0;
+        float left = 0;   // metres to the door at the last tick
+    } going_;
     CarSounds carSounds_;          // door sounds (carsound.h)
     Police police_;                // felony and patrol cars (police.h)
     DisableClock playerDisable_;   // the player's car out of action (traffic.h, section 127)
@@ -5042,8 +5385,8 @@ private:
             const auto* role = MissionScript::Find(script_.actors[actor].props, "pRole");
             if (!role || role->Int() != 1) return characters_.Place(actor, peds_, pos);
             const TrafficPlayer p = TrafficSees();
-            const bool inCar = !p.onFoot && carOn_;
-            for (int k = 0; k < 3; ++k) pos[k] = inCar ? carBody_.pos[k] : p.foot[k];
+            const bool inCar = !p.onFoot && Riding();
+            for (int k = 0; k < 3; ++k) pos[k] = inCar ? Mine().body.pos[k] : p.foot[k];
             return true;
         };
         // Actor activity (type 0x65): the pickups (pickups.h), the
@@ -5075,8 +5418,8 @@ private:
         // areas', his health, his guns
         Pickups::Player pl;
         const TrafficPlayer tp = TrafficSees();
-        pl.inCar = !tp.onFoot && carOn_;
-        for (int k = 0; k < 3; ++k) pl.pos[k] = pl.inCar ? carBody_.pos[k] : tp.foot[k];
+        pl.inCar = !tp.onFoot && Riding();
+        for (int k = 0; k < 3; ++k) pl.pos[k] = pl.inCar ? Mine().body.pos[k] : tp.foot[k];
         pl.health = &foot_.health;
         pl.user = this;
         pl.give = [](void* user, int gun, int clips) {  // 0x4bcbd0 -> 0x4cdcc0

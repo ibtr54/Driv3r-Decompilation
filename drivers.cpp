@@ -129,16 +129,18 @@ bool Drivers::Init(const CharacterFile& file, const AnimBank& bank, const AnimLo
         if (d) passengerSlump_[s].Bind(bank.Find(d->clip), file.skeletons[s]);
     }
     // male_crawl twice and male_get_up_back in every seat kind
-    static const char* const kOut[2][8] = {
+    static const char* const kOut[2][13] = {
         { "", "Exit_Vehicle_StartExit", "Exit_Vehicle_ReachForDoor", "Exit_Vehicle_SlamDoorShut", "Exit_Vehicle_NoDoor",
-          "ExitVehicleUpsideDown1", "ExitVehicleUpsideDown2", "ExitVehicleUpsideDown3" },
+          "ExitVehicleUpsideDown1", "ExitVehicleUpsideDown2", "ExitVehicleUpsideDown3", "Exit_Vehicle_Forced_One",
+          "Exit_Vehicle_Forced_Two", "Exit_Vehicle_Forced_Three", "Exit_Vehicle_Forced_Four", "Exit_Vehicle_Forced_One" },
         { "ExitVehicle_Rhs_Shuffle", "ExitVehicle_Rhs_Start", "ExitVehicle_Rhs_Reach_Door", "ExitVehicle_Rhs_Close_Door",
-          "ExitVehicle_Rhs_No_Door", "ExitVehicleUpsideDown1", "ExitVehicleUpsideDown2", "ExitVehicleUpsideDown3" } };
+          "ExitVehicle_Rhs_No_Door", "ExitVehicleUpsideDown1", "ExitVehicleUpsideDown2", "ExitVehicleUpsideDown3",
+          "", "", "", "", "" } };  // pulled out: only by the driver's door
     for (int kind = 1; kind <= 4; ++kind)
         for (int right = 0; right < 2; ++right)
-            for (int k = 0; k < 8; ++k) {
+            for (int k = 0; k < 13; ++k) {
                 exit_[kind][right][k].assign(file.skeletons.size(), ExitPart());
-                const AnimLookup::Entry* e = lookup.Find("male", "Default", kNames[kind], "Default", kOut[right][k]);
+                const AnimLookup::Entry* e = lookup.Find("male", k == 12 ? "Dead" : "Default", kNames[kind], "Default", kOut[right][k]);
                 for (size_t s = 0; e && s < file.skeletons.size(); ++s) {
                     exit_[kind][right][k][s].clip.Bind(bank.Find(e->clip), file.skeletons[s]);
                     exit_[kind][right][k][s].reverse = (e->flags & kAnimReverse) != 0;
@@ -146,10 +148,10 @@ bool Drivers::Init(const CharacterFile& file, const AnimBank& bank, const AnimLo
             }
     // getting in (0x4cf720): eAct_Enter_Vehicle_ReachForDoor (0x39) ..
     // EndGettingIn (0x3d), the male's
-    static const char* const kIn[5] = { "Enter_Vehicle_ReachForDoor", "Enter_Vehicle_OpenDoor", "Enter_Vehicle_ReadyToEnter",
-                                        "Enter_Vehicle_StartGettingIn", "Enter_Vehicle_EndGettingIn" };
+    static const char* const kIn[6] = { "Enter_Vehicle_ReachForDoor", "Enter_Vehicle_OpenDoor", "Enter_Vehicle_ReadyToEnter",
+                                        "Enter_Vehicle_StartGettingIn", "Enter_Vehicle_EndGettingIn", "Hijack" };
     for (int kind = 1; kind <= 4; ++kind)
-        for (int k = 0; k < 5; ++k) {
+        for (int k = 0; k < 6; ++k) {
             enter_[kind][k].assign(file.skeletons.size(), ClipBinding());
             const AnimLookup::Entry* e = lookup.Find("male", "Default", kNames[kind], "Default", kIn[k]);
             for (size_t s = 0; e && s < file.skeletons.size(); ++s) enter_[kind][k][s].Bind(bank.Find(e->clip), file.skeletons[s]);
@@ -162,8 +164,9 @@ int Drivers::EnterClip(const Driver& d, int kind, int at) const
 {
     if (!file_ || kind < 1 || kind > 4 || d.character < 0) return -1;
     const size_t s = SkeletonOf(d);
-    for (int k = d.open ? 3 : 0; k < 5; ++k)
-        if (enter_[kind][k][s].clip && at-- == 0) return k;
+    static const int kPlain[] = { 0, 1, 2, 3, 4, -1 }, kPulls[] = { 0, 1, 5, 2, 3, 4, -1 };
+    for (const int* k = d.victim ? kPulls : kPlain + (d.open ? 3 : 0); *k >= 0; ++k)
+        if (enter_[kind][*k][s].clip && at-- == 0) return *k;
     return -1;
 }
 
@@ -246,6 +249,7 @@ int Drivers::ExitClip(const Driver& d, int at)
 {
     // 0x4d22e9 (not in water, 0x526290): the car's up axis y < 0.5 -> 0x61,
     // 0x62, 0x63, by no side, the door left as it is
+    if (d.forced) return at < 0 || at >= (d.dead ? 1 : 4) ? -1 : d.dead ? 12 : 8 + at;
     if (d.roof) return at >= 0 && at < 3 ? 5 + at : -1;
     if (d.right && !d.own && at-- == 0) return 0;
     if (at == 0) return 1;
@@ -301,6 +305,12 @@ float Drivers::ExitHeight(const Driver& d, int kind) const
     RestPose(file_->skeletons[SkeletonOf(d)], q);
     SamplePose(p->clip, p->clip.clip->duration, q);
     return q.rootPos[1];
+}
+
+const AnimClip* Drivers::Lying(const Driver& d, int kind) const
+{
+    const ExitPart* p = d.forced && d.dead ? PartOf(d, kind, 0) : nullptr;
+    return p ? p->clip.clip : nullptr;
 }
 
 bool Drivers::DrawExit(const Driver& d, int kind, const float frame[16], float world[16], std::vector<float>& skin) const

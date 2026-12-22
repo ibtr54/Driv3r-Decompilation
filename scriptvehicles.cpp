@@ -150,6 +150,11 @@ void ScriptVehicles::Sit(int actor, int character, bool safe, Traffic& traffic)
     if (character >= 0 && !it->keeps) it->car.posed = false;  // 0x479b20: mode 1
 }
 
+void ScriptVehicles::Left(int actor)
+{
+    if (Item* it = Find(actor)) it->seated = -1, it->safe = false;
+}
+
 bool ScriptVehicles::Place(int actor, const Traffic& traffic, float pos[3]) const
 {
     const Item* it = Find(actor);

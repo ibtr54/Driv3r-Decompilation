@@ -574,7 +574,10 @@ TrafficCar* Traffic::FindScripted(int actor) const
 void Traffic::RemoveScripted(int actor)
 {
     for (size_t k = cars.size(); k-- > 0;)
-        if (actor >= 0 && cars[k]->script == actor) Remove(k);
+        if (actor >= 0 && cars[k]->script == actor) {
+            if (cars[k]->player) cars[k]->script = -1;  // not from under the player (stand-in)
+            else Remove(k);
+        }
 }
 
 bool Traffic::PlaceMoving(const float eye[3], const TrafficPlayer& player, bool first)
@@ -605,7 +608,7 @@ bool Traffic::PlaceMoving(const float eye[3], const TrafficPlayer& player, bool 
         speed = bend == 0 ? 18.9f : 14.0f;
     }
     if (!first) {  // it must come towards the player
-        const float* who = player.onFoot || !player.car ? player.foot : player.car->body.pos;
+        const float* who = player.onFoot || player.driven || !player.car ? player.foot : player.car->body.pos;
         if (!((p.pos[0] - who[0]) * dir[0] + (p.pos[2] - who[2]) * dir[2] < 0)) return false;
     }
     if (!Clear(p.pos, dir, speed, m.radius * 1.5f, m.heavy ? 3.875f : random_.Float() + 2.0f, player)) return false;
@@ -613,8 +616,8 @@ bool Traffic::PlaceMoving(const float eye[3], const TrafficPlayer& player, bool 
     TrafficCar* car = Spawn(model, p.pos, dir, speed);
     if (drivers && drivers->Ready() && m.data->hasSeat) {
         // 0x413e60: now and then, while there is none, a special driver
-        const bool none = std::none_of(cars.begin(), cars.end(), [](const auto& x) { return x->driver.special; });
-        car->driver.special = none && random_.Float() <= 1.0f / 6.0f;
+        const bool none = std::none_of(cars.begin(), cars.end(), [](const auto& x) { return x->special; });
+        car->special = car->driver.special = none && random_.Float() <= 1.0f / 6.0f;
         car->driver.character = drivers->Pick(m.heavy, car->driver.special, random_.Next());
     }
     car->pace = random_.Float() * 0.15f + 0.9f;  // 0x409ddf
@@ -2291,7 +2294,7 @@ void Traffic::Pursue(TrafficCar& c, const TrafficPlayer& player, bool plan, bool
 
 // --------------------------------------------------------------- tick --
 
-void Traffic::PairsWith(CarWorld& car)
+void Traffic::PairsWith(CarWorld& car, bool playerIn)
 {
     const float r = car.shapes.empty() ? 3.0f : std::sqrt(Dot3(car.shapes[0].size, car.shapes[0].size));
     for (const auto& c : cars) {
@@ -2300,7 +2303,7 @@ void Traffic::PairsWith(CarWorld& car)
         const float reach = r + c->model->radius + 1.0f;
         float J[3] = {};
         if (Dot3(d, d) >= reach * reach || !car.PairWith(c->world, J)) continue;
-        if (onPlayerHit) onPlayerHit(*c, J);
+        if (onPlayerHit && playerIn) onPlayerHit(*c, J);
         const bool again = c->age - c->touched < 120;
         c->touched = c->age;
         if (!again && ++hits <= 60 && log)
@@ -2403,6 +2406,51 @@ void Traffic::Leave(TrafficCar& c, int reason, const TrafficPlayer& player)
             c.world.body.pos[0], c.world.body.pos[2], reason,
             reason == 3 ? "a gun ahead" : c.world.hardest > kStops ? "broken" : "off its way", c.model->drive);
     }
+}
+
+void Traffic::Take(TrafficCar& c)
+{
+    Block(c, -1);
+    c.player = true;
+    c.abandoned = true;
+    if (c.mode == 3) {  // the release's factors (0x424d50), as CrewOut
+        c.world.car.SetDriveScale(1.0f), c.world.car.SetGripScale(1.0f);
+        c.world.car.SetChaseMass(false);
+        c.world.car.SetChaseDrive(false);
+    }
+    if (c.police) c.mode = 5, c.crewOut = true;
+    for (float& x : c.controls) x = 0;
+    c.handbrake = true;
+}
+
+void Traffic::Give(TrafficCar& c)
+{
+    c.player = false;
+    // an officer may come back to his car: it waits for him as after CrewOut
+    if (c.police && !c.roadBlock) c.abandoned = false;
+    for (float& x : c.controls) x = 0;
+    c.handbrake = true;
+}
+
+void Traffic::ThrowOut(TrafficCar& c, bool pulled, const TrafficPlayer& player)
+{
+    Driver& d = c.driver;
+    if (d.character < 0 || d.exit >= 0 || !drivers) return;
+    d.enter = -1;
+    d.own = false;
+    d.thrown = true;
+    const char* how = pulled ? nullptr : ExitWay(c, player);
+    if (!how) {
+        d.forced = true;
+        d.right = d.roof = d.door = false;
+        Room(c, player);  // for the clips' height above the ground only
+    }
+    d.exit = 0;
+    d.exitTime = 0;
+    ++gotOut;
+    if (log)
+        log("Traffic: the %sdriver of vehicle %d is put out by the player at (%.1f %.1f), %s", d.dead ? "dead " : "", c.model->data->id,
+            c.world.body.pos[0], c.world.body.pos[2], how ? how : "pulled");
 }
 
 // 0x4d2180's way out: on the roof, else by the left side, else the right;
@@ -2519,15 +2567,43 @@ bool Traffic::CrewOut(TrafficCar& c, bool driver, const TrafficPlayer& player)
 bool Traffic::CrewIn(int serial, int character, const float pos[3], float heading)
 {
     TrafficCar* c = BySerial(serial);
-    if (!c || !c->crewOut || c->driver.character >= 0 || c->driver.exit >= 0) return false;
+    if (!c || c->player || !c->crewOut || c->driver.character >= 0 || c->driver.exit >= 0) return false;
+    SitAt(*c, character, pos, heading, false);
+    if (log)
+        log("Police: an officer gets into his car (vehicle %d)%s, %.2f m and %.2f rad off the clips' start", c->model->data->id,
+            c->driver.open ? " by the open door" : "", std::sqrt(Dot3(c->driver.enterFrom, c->driver.enterFrom)),
+            c->driver.enterFrom[3]);
+    return true;
+}
+
+bool Traffic::BackIn(int serial, int character, const float pos[3], float heading, bool seated)
+{
+    TrafficCar* c = BySerial(serial);
+    if (!c || c->driver.character >= 0 || c->driver.exit >= 0) return false;
+    SitAt(*c, character, pos, heading, seated);
+    c->driver.special = c->driver.tried = true;
+    if (log)
+        log("Traffic: the special driver gets back into vehicle %d%s, %.2f m and %.2f rad off the clips' start", c->model->data->id,
+            seated ? ", the player in it" : c->driver.open ? " by the open door" : "",
+            std::sqrt(Dot3(c->driver.enterFrom, c->driver.enterFrom)), c->driver.enterFrom[3]);
+    return true;
+}
+
+// The first clip of getting in by the left door.
+void Traffic::SitAt(TrafficCar& car, int character, const float pos[3], float heading, bool victim)
+{
+    TrafficCar* c = &car;
     const VehicleData& v = *c->model->data;
     c->driver = Driver();
     Driver& d = c->driver;
     d.character = character;
-    // 0x4cf720: the door hung open (beyond 0.3, 0x78ea00) or gone: from 0x3c
+    d.victim = victim;
+    // 0x4cf720: the door hung open (beyond 0.3, 0x78ea00) or gone: from
+    // 0x3c, but not when somebody sits there
     c->door = CarDoor::Find(v, CarDoor::kLeft);
     d.open = c->door.Open(v, c->world.damage.records) > kDoorGone;
     if (d.open) c->door = CarDoor();
+    d.open = d.open && !victim;
     d.enter = 0;
     d.enterTime = 0;
     // where he stood and his heading, less the clips' start (blended away)
@@ -2542,16 +2618,12 @@ bool Traffic::CrewIn(int serial, int character, const float pos[3], float headin
     d.enterFrom[3] = turn;
     d.enterLeft = 1;
     if (!drivers || drivers->EnterClip(d, c->model->drive, 0) < 0) d.enter = 99;  // no clips: in at once
-    if (log)
-        log("Police: an officer gets into his car (vehicle %d)%s, %.2f m and %.2f rad off the clips' start", v.id,
-            d.open ? " by the open door" : "", std::sqrt(Dot3(d.enterFrom, d.enterFrom)), turn);
-    return true;
 }
 
-bool Traffic::DoorPoint(int serial, float at[3], float& heading) const
+bool Traffic::DoorPoint(int serial, float at[3], float& heading, bool taken) const
 {
     const TrafficCar* c = BySerial(serial);
-    if (!c) return false;
+    if (!c || (c->player && !taken)) return false;
     // section 129: the getting-in clips' start in the seat's frame (as
     // OnFoot::DoorPoint), facing along the car as they begin
     const float* b = &c->world.body.matrix[0][0];
@@ -2559,7 +2631,8 @@ bool Traffic::DoorPoint(int serial, float at[3], float& heading) const
     SeatFrame(*c, b, seat);
     const VehicleData& v = *c->model->data;
     const CarDoor door = CarDoor::Find(v, CarDoor::kLeft);
-    if (drivers) drivers->EnterStart(c->model->drive, door.Open(v, c->world.damage.records) > kDoorGone, local, &yaw);
+    if (drivers)
+        drivers->EnterStart(c->model->drive, !c->player && door.Open(v, c->world.damage.records) > kDoorGone, local, &yaw);
     for (int k = 0; k < 3; ++k) at[k] = seat[12 + k] + local[0] * seat[k] + local[1] * seat[8 + k];
     const float start[3] = { at[0], at[1] + 2.0f, at[2] }, down[3] = { 0, -1, 0 };
     CollisionWorld::Hit hit;
@@ -2812,6 +2885,9 @@ void Traffic::FinishExit(TrafficCar& c, bool second)
     l.heading = std::atan2(frame[8], frame[10]);
     // section 127: the driver, personality 3; the second officer 4
     if (c.police) l.officer = second ? 4 : 3, l.car = c.serial;
+    if (!second) l.script = c.script;
+    if (!second && !c.police && d.special) l.special = true, l.thrown = d.thrown, l.tried = d.tried, l.car = c.serial;
+    l.lying = drivers->Lying(d, second ? int(kDriveSedan) : c.model->drive);
     left.push_back(l);
     if (log && second)
         log("Police: car (vehicle %d): the second officer is out at (%.1f %.2f %.1f)", c.model->data->id, l.pos[0], l.pos[1],
@@ -2831,6 +2907,10 @@ void Traffic::StepEnter(TrafficCar& c)
     if (d.enterTime == 0) {
         if (clip == 1 || clip == 4) c.door.Clip(0x39 + clip);
         if (clip == 1 && c.door.part >= 0 && doorSound) doorSound(c, false);
+        if (clip == 5 && !(onHijack && onHijack(c))) {  // the seat is free by now
+            ++d.enter;
+            return;
+        }
     }
     d.enterTime += 1.0f / 120.0f;
     d.enterLeft = std::max(0.0f, d.enterLeft - 1.0f / 120.0f / 0.3f);
@@ -2842,6 +2922,16 @@ void Traffic::StepEnter(TrafficCar& c)
         return;
     }
     d.enter = -1;
+    d.victim = false;
+    if (!c.police) {
+        // Section 140: he sits there and the car stands. 0x4123f0 took it
+        // off the driving cars when the player got in, and the one rule that
+        // would put it back (0x411119, the car of +0xbadc) is never armed.
+        c.handbrake = true;
+        if (log) log("Traffic: the special driver sits in vehicle %d again at (%.1f %.1f)", c.model->data->id, c.world.body.pos[0],
+                     c.world.body.pos[2]);
+        return;
+    }
     c.crewOut = false;
     c.handbrake = false;
     c.mode = 5;
@@ -2874,7 +2964,7 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
     if (tick_ % 480 == 0) roads_.TickLights(4.0f);
     for (size_t k = cars.size(); k-- > 0;) {
         const TrafficCar& c = *cars[k];
-        if (c.script >= 0) continue;  // its trigger's (scriptvehicles.cpp)
+        if (c.script >= 0 || c.player) continue;  // its trigger's (scriptvehicles.cpp); the player's
         // police cars: 430 m (+0x3fc, 0x4384e0; 0x43a0e0). A crewed one is
         // taken out of the world beyond 200 m (+0x414) and made again within
         // 180 m (+0x408) at its officers' place (0x43a3c0 / 0x43a2b0): not
@@ -2951,7 +3041,9 @@ void Traffic::Step(const float eye[3], const TrafficPlayer& player)
                 const float d[3] = { a.world.body.pos[0] - b.world.body.pos[0], a.world.body.pos[1] - b.world.body.pos[1],
                                      a.world.body.pos[2] - b.world.body.pos[2] };
                 const float reach = a.model->radius + b.model->radius + 1.0f;
-                if (Dot3(d, d) >= reach * reach || !a.world.PairWith(b.world)) continue;
+                float J[3] = {};
+                if (Dot3(d, d) >= reach * reach || !a.world.PairWith(b.world, J)) continue;
+                if (onPlayerHit && a.player != b.player) onPlayerHit(a.player ? b : a, J);
                 const bool again = b.age - b.touched < 120;
                 b.touched = b.age;
                 if (!again && ++hits <= 60 && log)

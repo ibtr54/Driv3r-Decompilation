@@ -35,6 +35,9 @@ struct Driver
     // one sat in, +0x10 == +0x12c): no shuffle. A police car's second
     // officer (section 129), whose clips are eADrive_Passenger_Sedan's.
     bool own = false;
+    // Pulled out by the player (section 139; 0x4d2180 with 1): 0x46..0x49,
+    // eAct_Exit_Vehicle_Forced_One .. _Four; dead only the first.
+    bool forced = false;
     float exitTime = 0;    // in that clip, seconds
     // Getting in (0x4cf720, section 129): which clip of 0x39..0x3d (0
     // Enter_Vehicle_ReachForDoor .. 4 EndGettingIn; an open door starts at
@@ -43,6 +46,11 @@ struct Driver
     int enter = -1;
     bool open = false;
     float enterTime = 0, enterFrom[4] = {}, enterLeft = 0;
+    // Section 140. thrown: put out by the player (0x41a240's reason 2);
+    // tried: this one has gone back to a car once (behaviour +0x420);
+    // victim: somebody sits there, whom he pulls out with 0x4f (Hijack)
+    // between the second and the third clip (0x4cf720).
+    bool thrown = false, tried = false, victim = false;
     // 0x4c8fe0, every 4th tick. angle: the car's steering in radians (right
     // +); speed along its nose; drive: the control (negative: reverse).
     void Tick(float angle, float speed, float drive, bool grounded);
@@ -72,7 +80,8 @@ public:
 
     // Getting out (0x4d2180). The clip at a place of the sequence (eAct_: 0
     // Shuffle, 1 Start, 2 Reach_Door, 3 Close_Door, 4 No_Door; on the roof
-    // 5, 6, 7 = ExitVehicleUpsideDown1..3), -1: the end.
+    // 5, 6, 7 = ExitVehicleUpsideDown1..3; pulled out 8..11 =
+    // Exit_Vehicle_Forced_One.._Four, a dead one 12), -1: the end.
     static int ExitClip(const Driver& d, int at);
     float ExitLength(const Driver& d, int kind, int at) const;  // seconds; < 0: no such clip
     // How far the hips have come since the seat, to the left, up and ahead:
@@ -80,6 +89,8 @@ public:
     // is across, the way between the two (0x4d2ba0).
     void ExitPath(const Driver& d, int kind, const float across[3], int at, float t, float out[3]) const;
     float ExitHeight(const Driver& d, int kind) const;  // of the hips above the feet, at the end
+    // A dead one pulled out ends lying: the clip whose end that is; else nullptr.
+    const AnimClip* Lying(const Driver& d, int kind) const;
     // frame: the axes, and the place of the hips.
     bool DrawExit(const Driver& d, int kind, const float frame[16], float world[16], std::vector<float>& skin) const;
 
@@ -101,8 +112,8 @@ private:
     struct ExitPart { ClipBinding clip; bool reverse = false; };
     const ExitPart* PartOf(const Driver& d, int kind, int at) const;
     size_t SkeletonOf(const Driver& d) const;
-    std::vector<ExitPart> exit_[5][2][8];  // [kind][right][clip], per skeleton
-    std::vector<ClipBinding> enter_[5][5];  // [kind][0x39 + clip], per skeleton
+    std::vector<ExitPart> exit_[5][2][13];  // [kind][right][clip], per skeleton
+    std::vector<ClipBinding> enter_[5][6];  // [kind][0x39 + clip; 5: 0x4f, Hijack], per skeleton
     struct Clips { ClipBinding pose, steer; };
     const CharacterFile* file_ = nullptr;
     std::vector<Clips> clips_[5][2];  // [kind][reverse], per skeleton
