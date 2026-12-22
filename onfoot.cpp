@@ -50,7 +50,7 @@ const ActionName kNames[] = {
     { 0x45, "Exit_Vehicle_SlamDoorShut" }, { 0x59, "ExitVehicleBale1" }, { 0x5a, "ExitVehicleBale2" },
     { 0x5b, "ExitVehicleBale3" }, { 0x5c, "ExitVehicleBale4" }, { 0x61, "ExitVehicleUpsideDown1" },
     { 0x62, "ExitVehicleUpsideDown2" }, { 0x63, "ExitVehicleUpsideDown3" }, { 0x84, "ReachIn" }, { 0x85, "PullOut" },
-    { 0x86, "ReachIn_TwoHander" }, { 0x87, "PullOut_TwoHander" }, { 0x8a, "Reload" },
+    { 0x86, "ReachIn_TwoHander" }, { 0x87, "PullOut_TwoHander" }, { 0x8a, "Reload" }, { 0xac, "GetArrested" },
 };
 
 // 0x7a1688 (the actions not listed have 0).
@@ -199,6 +199,16 @@ bool OnFoot::PlayBody(int act, bool force)
         p.t = std::max(0.0f, std::min(phase, 0.999f)) * p.clip.clip->duration;
     }
     Start(p);
+    return true;
+}
+
+bool OnFoot::Arrested()
+{
+    if (!ready_ || where_ != Where::Foot || dead) return false;
+    switch_ = 0;
+    reloading_ = false;
+    if (!PlayOver(0xac)) return false;
+    lastClip = over_.clip.clip->name;
     return true;
 }
 

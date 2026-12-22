@@ -1002,6 +1002,8 @@ bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first
     actorBody_ = actorShadow_ = actorPackage_ = gunsPackage_ = -1;
     people_.clear();
     peopleShown_ = 0;
+    pickups_.clear();
+    pickupsShown_ = 0;
     actorGuns_.clear();
     actorItems_.clear();
     actorVisible_ = false;
@@ -2165,6 +2167,7 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
         if (people_[i].hasShadow) submitNear(people_[i].shadow);
         if (people_[i].hasGun) submitNear(people_[i].gun);
     }
+    for (size_t i = 0; i < pickupsShown_; ++i) submitNear(pickups_[i].instance);
 
     // The scene's lists (0x5d2ca0): 0 = items, 1 = volumes, 2 = late. Each
     // submitted object draws the slots 0..4 whose mask shares a bit with
@@ -2442,6 +2445,8 @@ void CityRenderer::Release()
     actorBody_ = actorShadow_ = actorPackage_ = gunsPackage_ = -1;
     people_.clear();
     peopleShown_ = 0;
+    pickups_.clear();
+    pickupsShown_ = 0;
     actorGuns_.clear();
     actorItems_.clear();
     actorVisible_ = false;
@@ -2543,6 +2548,31 @@ void CityRenderer::SetPeople(const std::vector<PersonItem>& people)
             instances_[size_t(p.gun)].model = uint32_t(i.gun);
             memcpy(instances_[size_t(p.gun)].centre, p.gunWorld + 12, 3 * sizeof(float));
         }
+    }
+}
+
+void CityRenderer::SetPickups(const std::vector<ActorItem>& items)
+{
+    pickupsShown_ = 0;
+    if (gunsPackage_ < 0) return;
+    const size_t models = packages_[size_t(gunsPackage_)].data->models.size();
+    for (const ActorItem& i : items) {
+        if (i.model < 0 || size_t(i.model) >= models) continue;
+        if (pickupsShown_ == pickups_.size()) {
+            pickups_.emplace_back();
+            Pickup& made = pickups_.back();
+            made.instance = int(instances_.size());
+            instances_.emplace_back();
+            Instance& inst = instances_.back();
+            inst.package = gunsPackage_;
+            inst.world = made.world;
+            inst.submesh = true;
+        }
+        Pickup& p = pickups_[pickupsShown_++];
+        memcpy(p.world, i.world, sizeof(p.world));
+        Instance& inst = instances_[size_t(p.instance)];
+        inst.model = uint32_t(i.model);
+        memcpy(inst.centre, p.world + 12, 3 * sizeof(float));
     }
 }
 

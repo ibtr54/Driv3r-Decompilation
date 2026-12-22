@@ -52,6 +52,9 @@
 #include "carsound.h"
 #include "police.h"
 #include "hud.h"
+#include "screentext.h"
+#include "mpc.h"
+#include "pickups.h"
 
 #pragma comment(lib, "winmm.lib")  // waveOut (menu sounds, music)
 #pragma comment(lib, "dinput8.lib")  // joystick (DirectInput8Create, c_dfDIJoystick2)
@@ -3245,6 +3248,7 @@ public:
         carSounds_.Clear();
         carSounds_.SetDevice(nullptr);
         hud_.Release();
+        text_.Release();
         city_.Release();
         view_.Close();
         loader_.Wait();
@@ -3254,6 +3258,11 @@ public:
 
     void Update() override
     {
+        if (missionEnd_) {  // the script's "MissionEnd" (StepScript), outside the ride's own update
+            missionEnd_ = false;
+            if (onMessage) onMessage("missionend");
+            return;
+        }
         if (!loading_ || !loader_.Done()) return;
         loading_ = false;  // 0xB6 -> 0xB7 -> 0xB8
         std::string missing;
@@ -3310,7 +3319,9 @@ public:
             char mpc[40];
             snprintf(mpc, sizeof(mpc), "Missions\\Mission%.2d.mpc", mission);
             TrafficDensity density;
-            const bool haveDensity = density.Load(ReadFile(g.gameDir + "\\" + mpc));
+            const std::vector<uint8_t> mpcFile = ReadFile(g.gameDir + "\\" + mpc);
+            const bool haveDensity = density.Load(mpcFile);
+            LoadScript(mpc, mpcFile);
             const uint32_t seed = GetTickCount();
             traffic_.log = &::Log;
             traffic_.drivers = haveActor && drivers_.Init(foot_.File(), foot_.Bank(), foot_.Lookup()) ? &drivers_ : nullptr;
@@ -3418,6 +3429,7 @@ public:
             police_.log = &::Log;
             police_.Reset(rideCops || mission < 0x4d || mission > 0x54);
             busted_ = false, gestures_ = 0;
+            StartScript();
             // The crimes' sources (police.h, BOOT_TO_MENU.md section 120)
             police_.roadAt = [this](const float p[3]) {
                 const RoadNetwork& roads = traffic_.Roads();
@@ -3524,6 +3536,7 @@ public:
         bool ok = view_.Frame(D3DCOLOR_XRGB(0, 0, 0), [&](IDirect3DDevice9* device) {
             city_.Draw(vp, eye, back, fov, aspect);
             hud_.Draw(device, bars, dt);
+            text_.Draw(device, g.font, ScriptText());
             city_.ForgetStates();
         });
         if (!city_.treeBuild.empty()) {
@@ -3594,6 +3607,9 @@ public:
         const char* msg = vk == VK_RETURN ? "complete" : vk == 'F' ? "fail" : vk == 'R' ? "restart"
                         : vk == VK_ESCAPE ? "frontend" : nullptr;
         if (msg && onMessage) onMessage(msg);
+        // program addition: the keys end the level at once (the script's
+        // own result waits for its delay, StepScript)
+        if (msg && onMessage && (vk == VK_RETURN || vk == 'F')) onMessage("missionend");
     }
     void OnKeyUp(WPARAM vk) override
     {
@@ -3877,6 +3893,7 @@ private:
                 StepFoot();
                 StepSounds();
                 StepPolice();
+                StepScript();
             }
             DrawFoot(float(carClock_ * 120.0));
             DrawTraffic(float(carClock_ * 120.0));
@@ -3917,6 +3934,7 @@ private:
             StepFoot();
             StepSounds();
             StepPolice();
+            StepScript();
         }
         // The draw sees the state blended between the last two ticks by the
         // fraction of a tick left over (the fixed loop 0x54dc70's remainder):
@@ -4279,8 +4297,13 @@ private:
         for (const PedShot& s : peds_.shots) OfficerShot(s);
         peds_.shots.clear();
         if (peds_.busted && !busted_) {
-            busted_ = true;  // the arrest's course (the player's GetArrested, the mission) is not here
-            Log("Police: the player is arrested (felony %.2f)", police_.Felony());
+            // 0x41c320: the player's GetArrested (0x41a960 -> 0x41a9c0) and
+            // his +0x184f (vtbl+0x138). The mission's failure follows from
+            // its script (section 133: the watch's kind 3, StepScript).
+            busted_ = true;
+            const bool shown = foot_.Arrested();
+            Log("Police: the player is arrested (felony %.2f): GetArrested %s", police_.Felony(),
+                shown ? foot_.lastClip.c_str() : OnFootNow() ? "(no clip)" : "(in a car: not shown)");
         }
         // officers at their door sit in again (section 127)
         for (const auto& e : peds_.entered)
@@ -4350,6 +4373,16 @@ private:
             people.push_back(std::move(p));
         }
         city_.SetPeople(people);
+        {
+            std::vector<CityRenderer::ActorItem> shown;
+            for (const Pickups::Shown& s : pickups_.Drawn()) {
+                CityRenderer::ActorItem it;
+                it.model = s.model;
+                memcpy(it.world, s.world, sizeof(it.world));
+                shown.push_back(it);
+            }
+            city_.SetPickups(shown);
+        }
     }
 
     // --------------------------------------------------------- on foot --
@@ -4945,9 +4978,188 @@ private:
     CarSounds carSounds_;          // door sounds (carsound.h)
     Police police_;                // felony and patrol cars (police.h)
     DisableClock playerDisable_;   // the player's car out of action (traffic.h, section 127)
+    // Sections 132 / 133: the mission script (mpc.h), loaded, logged and run.
+    ScriptEngine engine_;
+    Pickups pickups_;  // the script's pickups (pickups.h)
+    TextTable missionText_;
+    bool missionEnd_ = false;
+    // 0x47e4b2: once the level is loaded, node 0 on.
+    void StartScript()
+    {
+        missionEnd_ = false;
+        engine_ = ScriptEngine();
+        engine_.log = &::Log;
+        // the watch (type 0x13) on the player: the actor with pRole 1
+        // (Mission77's actor 0). Kind 1 (0x487b80): 1 - the damage (the
+        // interface 2's vtbl+4) <= pValue, here the health. Kind 3
+        // (0x487c20): the actor's interface 1 slot +0x18, whose way to the
+        // busted flag (+0x184f, 0x4bc9a0) is not traced: here the flag.
+        engine_.watch = [this](int actor, int kind, float value) {
+            if (actor < 0 || size_t(actor) >= script_.actors.size()) return -1;
+            const auto* role = MissionScript::Find(script_.actors[actor].props, "pRole");
+            if (!role || role->Int() != 1) return -1;
+            if (kind == 1) return foot_.health <= value ? 1 : 0;
+            if (kind == 3) return busted_ ? 1 : 0;
+            return -1;
+        };
+        // An area's actor: the player (pRole 1) only, in his car or on foot
+        // (the car's body place stands in for the seated character's).
+        engine_.position = [this](int actor, float pos[3]) {
+            if (actor < 0 || size_t(actor) >= script_.actors.size()) return false;
+            const auto* role = MissionScript::Find(script_.actors[actor].props, "pRole");
+            if (!role || role->Int() != 1) return false;
+            const TrafficPlayer p = TrafficSees();
+            const bool inCar = !p.onFoot && carOn_;
+            for (int k = 0; k < 3; ++k) pos[k] = inCar ? carBody_.pos[k] : p.foot[k];
+            return true;
+        };
+        // Actor activity (type 0x65): the pickups only (pickups.h).
+        engine_.activity = [this](int actor, bool on) { return pickups_.Activate(actor, on); };
+        // 0x45c770: "fail" / "complete" at once (the message bus 0x8ac268);
+        // the message itself is shown by vtbl+0x1c (0x45c690, the screen
+        // messages [0x8ac254]): see ScriptText.
+        engine_.onResult = [this](int result, int message, float delay) {
+            auto t = missionText_.find(message);
+            std::string text = t == missionText_.end() ? "?" : "";
+            if (t != missionText_.end())
+                for (wchar_t c : t->second) text += c < 128 ? char(c) : '?';
+            Log("Mission script: %s, message %d \"%s\", the level ends in %.2f s", result == 1 ? "fail" : "complete", message,
+                text.c_str(), delay);
+            if (onMessage) onMessage(result == 1 ? "fail" : "complete");
+        };
+        if (!script_.nodes.empty()) engine_.Start(&script_);
+    }
+    void StepScript()
+    {
+        if (engine_.Tick()) missionEnd_ = true;
+        // the pickups' updates ([0x8ac2e4]): the player's place as the
+        // areas', his health, his guns
+        Pickups::Player pl;
+        const TrafficPlayer tp = TrafficSees();
+        pl.inCar = !tp.onFoot && carOn_;
+        for (int k = 0; k < 3; ++k) pl.pos[k] = pl.inCar ? carBody_.pos[k] : tp.foot[k];
+        pl.health = &foot_.health;
+        pl.user = this;
+        pl.give = [](void* user, int gun, int clips) {  // 0x4bcbd0 -> 0x4cdcc0
+            OnFoot::Gun& held = static_cast<MissionScreen*>(user)->foot_.guns[gun];
+            const int clip = GunInfo(gun).clip;
+            if (held.owned) held.ammo += clips * clip;  // 0x4d58b0
+            else held = { clip, clips * clip, 0, true };  // 0x4d5830: a full clip loaded
+        };
+        for (const Pickups::Event& e : pickups_.Tick(pl))
+            Log("Pickup: actor %d, kind %d taken (health %.2f)", e.actor, e.kind, foot_.health);
+    }
+    struct ScriptFailure { int node, message; float delay; int watchNode, watch, actor; };
+    MissionScript script_;
+    std::vector<ScriptFailure> failures_;
+    void LoadScript(const char* path, const std::vector<uint8_t>& file)
+    {
+        failures_.clear();
+        pickups_ = Pickups();
+        if (!script_.Load(file)) {
+            Log("Mission script %s: not read (%s)", path, script_.Error().c_str());
+            return;
+        }
+        pickups_.Load(script_);
+        Log("Mission script: %zu pickups", pickups_.Count());
+        std::map<int, int> nodeTypes, actorTypes;
+        for (const auto& n : script_.nodes) ++nodeTypes[n.type];
+        for (const auto& a : script_.actors) ++actorTypes[a.type];
+        auto list = [](const std::map<int, int>& m) {
+            std::string s;
+            char b[24];
+            for (const auto& kv : m) snprintf(b, sizeof(b), "%s%x:%d", s.empty() ? "" : " ", kv.first, kv.second), s += b;
+            return s;
+        };
+        char txt[48];
+        snprintf(txt, sizeof(txt), "Lang:Missions\\Mission%.2d.txt", mission);  // 0x781398
+        missionText_ = LoadTxt(g.gameDir + "\\" + g.Resolve(txt));
+        Log("Mission script %s: %zu nodes, %zu actors, %zu wires, %zu strings, %zu counters, %zu sound banks", path,
+            script_.nodes.size(), script_.actors.size(), script_.Wires(), script_.strings.size(), script_.counters.size(),
+            script_.soundBanks.size());
+        Log("Mission script: node types (hex type:count) %s", list(nodeTypes).c_str());
+        Log("Mission script: actor types %s", list(actorTypes).c_str());
+        {  // EMOB: the actors' objects; the area actors' shapes
+            int circles = 0, boxes = 0, cylinders = 0, other = 0;
+            for (const auto& a : script_.actors) {
+                if (a.type != 4 || a.object < 0) continue;
+                const auto& o = script_.objects[a.object];
+                uint32_t kind = 99;
+                if (o.data.size() >= 0x34) memcpy(&kind, &o.data[0x30], 4);
+                (o.id == 3 ? circles : o.id == 4 && kind == 1 ? boxes : o.id == 4 && kind == 0 ? cylinders : other)++;
+            }
+            Log("Mission script: %zu objects%s%s; areas: %d circles, %d boxes, %d cylinders, %d other", script_.objects.size(),
+                script_.objectsError.empty() ? "" : ", stopped: ", script_.objectsError.c_str(), circles, boxes, cylinders, other);
+        }
+        // Node type 1: the start (one per script); its wires start the rest.
+        for (size_t i = 0; i < script_.nodes.size(); ++i) {
+            const auto& n = script_.nodes[i];
+            if (n.type != 1) continue;
+            std::string s;
+            char b[40];
+            for (const auto& w : n.wires) snprintf(b, sizeof(b), " %d (kind %d, type %x)", w.target, w.kind, w.targetType), s += b;
+            Log("Mission script: start node %zu, wired to%s", i, s.c_str());
+        }
+        // Node type 6 (pFailDelay, pMessage): the mission's failure; the
+        // character watches (type 0x13: pCharacter, pWatchover, pValue)
+        // wired to one: watch 1 health at or below pValue (0x487b80), 3 the
+        // actor's interface 1 slot +0x18 (0x487c20).
+        for (size_t i = 0; i < script_.nodes.size(); ++i) {
+            const auto& n = script_.nodes[i];
+            if (n.type != 0x13) continue;
+            const auto* watch = MissionScript::Find(n.props, "pWatchover");
+            const auto* actor = MissionScript::Find(n.props, "pCharacter");
+            for (const auto& w : n.wires) {
+                if (w.target >= script_.nodes.size() || script_.nodes[w.target].type != 6) continue;
+                const auto& f = script_.nodes[w.target];
+                const auto* msg = MissionScript::Find(f.props, "pMessage");
+                const auto* delay = MissionScript::Find(f.props, "pFailDelay");
+                ScriptFailure s{ int(w.target), msg ? msg->Int() : -1, delay ? delay->Float() : 0, int(i),
+                                 watch ? watch->Int() : -1, actor ? actor->Int() : -1 };
+                failures_.push_back(s);
+                Log("Mission script: failure node %d (message %d after %.1f s) from node %d: watch %d on actor %d", s.node,
+                    s.message, s.delay, s.watchNode, s.watch, s.actor);
+            }
+        }
+    }
     bool busted_ = false;          // section 128: an officer arrested him (character +0x184f)
     int gestures_ = 0, officerShotLog_ = 0;
     Hud hud_;                      // the bars at the top left (hud.h)
+    ScreenText text_;              // the script's messages (screentext.h)
+
+    // What 0x45c690 (the result's message) and 0x471520 (the timed
+    // messages' draw, [0x8ac2c8] +4 vtbl+4) put on screen, as the blocks of
+    // 0x45c410 they fill: x / y / wrap width (fractions of the screen),
+    // scale, alignment (2 centred).
+    std::vector<ScreenText::Item> ScriptText() const
+    {
+        std::vector<ScreenText::Item> items;
+        auto text = [&](int message) {
+            auto t = missionText_.find(message);
+            return t == missionText_.end() ? std::wstring() : t->second;
+        };
+        auto fade = [](float t) { return t < 0.5f ? std::fabs(t + t) : 1.0f; };  // the last 0.5 s
+        const int result = engine_.ResultMessage();
+        if (result >= 0) {  // white, 0.1 / 0.25 / 0.8, scale 1
+            ScreenText::Item it;
+            it.text = text(result), it.x = 0.1f, it.y = 0.25f, it.width = 0.8f, it.scale = 1, it.align = 2;
+            if (!it.text.empty()) items.push_back(it);
+        }
+        const ScriptMessages& m = engine_.messages;
+        if (m.headlineTime > 0 && m.headline >= 0) {  // 0.225 / 0.3 / 0.55, scale 0.9
+            ScreenText::Item it;
+            it.text = text(m.headline), it.x = 0.225f, it.y = 0.3f, it.width = 0.55f, it.scale = 0.9f, it.align = 2;
+            it.alpha = fade(m.headlineTime);
+            if (!it.text.empty()) items.push_back(it);
+        }
+        if (!m.queue.empty()) {  // the oldest: 0.02 / 0.97 - its height / 0.45, scale 0.7, left
+            ScreenText::Item it;
+            it.text = text(m.queue.back().message), it.x = 0.02f, it.y = 0.97f, it.width = 0.45f, it.scale = 0.7f;
+            it.bottom = true, it.alpha = fade(m.queue.back().timer);
+            if (!it.text.empty()) items.push_back(it);
+        }
+        return items;
+    }
     int bulletDriver_ = 0;         // BulletCar: 1 a driver was hit, 2 a police car's
     float roofGround_ = 0;         // crawling out of a car on its roof: the ground's height
     std::vector<float> carRest_;   // carLocal_ with the door shut
@@ -4987,6 +5199,7 @@ private:
     void StartLoading()
     {
         hud_.Release();
+        text_.Release();
         city_.Release();
         view_.Close();
         loading_ = true;
@@ -6455,7 +6668,15 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmdLine, int showCmd)
     g.screens[ST_STORY] = &g_storyScreen;
     g.screens[ST_MISSION] = &g_mission;
     g_mission.onMessage = [](const char* msg) {
+        // "missionend" (0x551a25): state 0xBB, the level ends
+        if (_stricmp(msg, "missionend") == 0) {
+            EndOfPart();
+            return;
+        }
         g_story.OnMessage(msg);
+        // "fail" / "complete" only reach the story (0x557de0); the level
+        // goes on until "missionend"
+        if (_stricmp(msg, "fail") == 0 || _stricmp(msg, "complete") == 0) return;
         // "restart" only marks gameplay as running again (phase 3); the
         // level restarts inside gameplay, so the stand-in stays. Its own
         // handler (0x54d8e0) restarts the level from state 0xB6 in context

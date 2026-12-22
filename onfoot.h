@@ -148,6 +148,11 @@ public:
     // Every type with its full ammunition (program addition; the game gives
     // them through the missions and pickups).
     void GiveAllGuns();
+    // 0x41c320's arrest (section 131): the action GetArrested (0xac, queued
+    // by 0x41a960 for the target; eAct_GetArrested = male_arrested,
+    // eAnimFlag_Overlay; priority 0 in 0x7a1688) over the body; a draw or
+    // a reload under way gives way to it. False: not on foot, or no clip.
+    bool Arrested();
     int Action() const { return body_.action; }
     int JumpState() const { return jump_; }
     int CrouchState() const { return crouch_; }

@@ -179,6 +179,10 @@ public:
         float gunWorld[16] = {};
     };
     void SetPeople(const std::vector<PersonItem>& people);
+    // The mission's pickups in the next Draw (section 136, 0x477810): models
+    // of the guns' package (the pickup's kind: 0..8 the guns, 20 health)
+    // with their World (row vectors).
+    void SetPickups(const std::vector<ActorItem>& items);
     std::string actorInfo;  // the character's drawn groups per effect ("": none)
     // The player's vehicle moved: the parts' World (VehicleDraw::parts order,
     // 16 floats each), from the next Draw; hidden (optional, one per part):
@@ -549,6 +553,9 @@ private:
     int gunsPackage_ = -1;  // the guns' package (SetActor's), for the people's guns
     std::deque<Person> people_;
     size_t peopleShown_ = 0;
+    struct Pickup { float world[16]; int instance = -1; };
+    std::deque<Pickup> pickups_;  // SetPickups': one instance each, used again
+    size_t pickupsShown_ = 0;
     int actorPackage_ = -1;
     const std::vector<D3DMATRIX>* drawSkin_ = nullptr;  // the drawn object's bones (BindGroup)
     float drawDamage_ = 0;  // the drawn object's +0x70 (BindGroup)
