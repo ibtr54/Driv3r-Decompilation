@@ -175,6 +175,8 @@ public:
         int model = -1, shadowModel = -1;
         float world[16] = {};
         std::vector<float> skin;
+        int gun = -1;              // a model of the guns' package in his hand (section 130); -1: none
+        float gunWorld[16] = {};
     };
     void SetPeople(const std::vector<PersonItem>& people);
     std::string actorInfo;  // the character's drawn groups per effect ("": none)
@@ -543,7 +545,8 @@ private:
     std::vector<int> actorItems_;        // the gun models drawn
     std::vector<D3DMATRIX> actorSkin_;
     // SetPeople's: two instances each (body, shadow volume), used again.
-    struct Person { float world[16]; std::vector<D3DMATRIX> skin; int body = -1, shadow = -1; bool hasBody = false, hasShadow = false; };
+    struct Person { float world[16], gunWorld[16]; std::vector<D3DMATRIX> skin; int body = -1, shadow = -1, gun = -1; bool hasBody = false, hasShadow = false, hasGun = false; };
+    int gunsPackage_ = -1;  // the guns' package (SetActor's), for the people's guns
     std::deque<Person> people_;
     size_t peopleShown_ = 0;
     int actorPackage_ = -1;

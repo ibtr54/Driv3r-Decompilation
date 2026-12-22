@@ -4344,6 +4344,9 @@ private:
             if (!peds_.Draw(w, f, p.world, p.skin)) continue;
             p.model = peds_.Character(w).model;
             p.shadowModel = peds_.Character(w).shadowModel;
+            // an officer's gun in his hand (section 130)
+            p.gun = peds_.GunModel(w);
+            if (p.gun >= 0) peds_.GunWorld(w, p.world, p.skin, p.gunWorld);
             people.push_back(std::move(p));
         }
         city_.SetPeople(people);

@@ -125,6 +125,15 @@ struct Pedestrian
     // wanted target (0x41a990 0 -> 0x4c1290).
     int gun = -1, gunType = -1; // +0x24: the type the wait was counted for
     bool gunOut = false;        // +0x1634
+    // Section 130, as the player's (onfoot.cpp GunTick / FullPose): the
+    // gun handler +0x1644 (0x4cd850 from vtbl+0x1dc) reaches in and pulls
+    // out (the overlay, drawn = 2 when the gun is in hand); the shoot layer
+    // (eAct_Shoot 0x8b, Aiming) with the kick from each shot, up 240 ticks
+    // after the last (0x4be4b0).
+    Play over;
+    int drawStep = 0;           // 1 reaching in, 2 pulling out, 0 none
+    float overWeight = 0, aimWeight = 0, recoil = 1;
+    int armTicks = 0;
     bool crouchOnHit = false, dive = false;  // +0x3c, +0x3e
     float burstLength = 0, pauseLength = 0;  // +0x54, +0x58
     float burst = 0, pause = 0; // +0x4c, +0x50
@@ -201,6 +210,10 @@ public:
 
     // As Drivers::Draw.
     bool Draw(const Pedestrian& p, float f, float world[16], std::vector<float>& skin) const;
+    // His gun in his right hand (section 130): a model of the guns' package
+    // (GunType::model) and its World; -1: none.
+    int GunModel(const Pedestrian& p) const;
+    void GunWorld(const Pedestrian& p, const float world[16], const std::vector<float>& skin, float out[16]) const;
     const CharacterData& Character(const Pedestrian& p) const { return file_->characters[size_t(p.character)]; }
 
     std::vector<Pedestrian> people;
@@ -235,6 +248,9 @@ private:
     void Collide(Pedestrian& p, const std::vector<PedVehicle>& cars);
     bool Ground(const Pedestrian& p, float& height) const;
     bool Play(Pedestrian& p, int action, const char* name, const char* condition = "Default");
+    static const char* Carry(const Pedestrian& p);    // section 130
+    bool PlayOver(Pedestrian& p, const char* name);
+    void GunTick(Pedestrian& p);
     void Die(Pedestrian& p, int action);
     void Say(Pedestrian& p, int what, const char* text);
     bool Sample(const Pedestrian::Play& p, const Skeleton& s, Pose& pose) const;

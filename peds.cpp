@@ -768,6 +768,8 @@ void Pedestrians::Shoot(Pedestrian& p, bool real)
     for (int k = 0; k < 3; ++k) shot.dir[k] = d[k] / l;
     shot.gun = p.gun, shot.shooter = int(&p - people.data()), shot.real = real;
     shots.push_back(shot);
+    // the action Shoot (0x8b) either way: the arm up, the kick from the start
+    p.armTicks = 1, p.recoil = 0;
 }
 
 // Type 6 (0x41bd40) for an officer (category 1; +0x40, +0x41, +0x42 clear):
@@ -825,7 +827,11 @@ int Pedestrians::Fight(Pedestrian& p, const PedPlayer& player)
     if (player.felony <= 1e-5f) return 0;  // the target is the player (category 0)
     if (armed && !p.gunOut) {
         p.gunOut = true;
-        if (log) log("Police: an officer draws gun %d at (%.1f %.1f)", p.gun, p.pos[0], p.pos[2]);
+        // the handler (0x4cd850): reach in, then pull out (section 130)
+        p.drawStep = PlayOver(p, "ReachIn") ? 1 : PlayOver(p, "PullOut") ? 2 : 0;
+        if (log)
+            log("Police: an officer draws gun %d at (%.1f %.1f), clip %s", p.gun, p.pos[0], p.pos[2],
+                p.over.clip.clip && p.drawStep ? p.over.clip.clip->name.c_str() : "-");
     }
     bool near = false;
     if (p.gunOut) {
@@ -1183,6 +1189,7 @@ void Pedestrians::Step(const float eye[3], const std::vector<PedVehicle>& cars, 
             }
         }
         p.fade = std::min(1.0f, p.fade + kTick / kFade);
+        GunTick(p);
         // 0x4c9d60: who stands closer than 0.8 m moves the player aside
         const float d[3] = { p.pos[0] - player.pos[0], p.pos[1] - player.pos[1], p.pos[2] - player.pos[2] };
         const float l2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
@@ -1280,14 +1287,87 @@ size_t Pedestrians::SkeletonOf(const Pedestrian& p) const
     return std::min(size_t(std::max(0, int(Character(p).skeleton))), file_->skeletons.size() - 1);
 }
 
+// The overlay and the shoot layer, each tick (onfoot.cpp GunTick's part
+// for them: the fades 0.1 s (kOverFade), the arm up in 0.05 s).
+void Pedestrians::GunTick(Pedestrian& p)
+{
+    const float overFade = 0.1f;
+    if (p.drawStep) {
+        p.over.t += kTick;
+        if (!p.over.clip.clip || p.over.t >= p.over.clip.clip->duration) {
+            if (p.drawStep == 1 && PlayOver(p, "PullOut")) {
+                p.drawStep = 2;
+                p.body.action = -1;  // the stance with the gun (Play again)
+            } else {
+                p.drawStep = 0;
+                if (p.body.action == kActIdleP) p.body.action = -1;
+            }
+        }
+    }
+    if (p.armTicks && ++p.armTicks > 0xf0) p.armTicks = 0;  // 0x4be4b0
+    if (p.drawStep || p.state == Pedestrian::State::Dead || p.busy || p.crouched) p.armTicks = 0;
+    p.aimWeight += std::max(-kTick / overFade, std::min(kTick / 0.05f, (p.armTicks ? 1.0f : 0.0f) - p.aimWeight));
+    p.recoil += kTick / (p.gun >= 0 && GunInfo(p.gun).carry != 3 ? 0.5f : 0.297f);  // the shoot clips' lengths
+    p.overWeight += std::max(-kTick / overFade, std::min(kTick / overFade, (p.drawStep ? 1.0f : 0.0f) - p.overWeight));
+}
+
+// OnFoot::Carry's names for the gun in hand (GunType +0x18).
+const char* Pedestrians::Carry(const Pedestrian& p)
+{
+    if (!p.gunOut || p.gun < 0 || p.drawStep == 1) return "Default";
+    switch (GunInfo(p.gun).carry) {
+    case 3: return "Single_Right";
+    case 5: return "TwoHander";
+    case 6: return "Rifle";
+    case 8: return "GLauncher";
+    default: return "Default";
+    }
+}
+
+// An overlay clip of the gun's carry (ReachIn / PullOut, or _TwoHander).
+bool Pedestrians::PlayOver(Pedestrian& p, const char* name)
+{
+    const Skeleton& s = file_->skeletons[SkeletonOf(p)];
+    const bool two = p.gun >= 0 && GunInfo(p.gun).carry != 3;
+    const char* carry = p.gun < 0 ? "Default" : two ? "TwoHander" : "Single_Right";
+    const std::string full = std::string(name) + (two ? "_TwoHander" : "");
+    const AnimLookup::Entry* e = lookup_->Find("male", "Default", "Default", carry, full);
+    Pedestrian::Play n;
+    if (!e || !n.clip.Bind(bank_->Find(e->clip), s)) return false;
+    n.flags = e->flags;
+    p.over = n;
+    return true;
+}
+
+int Pedestrians::GunModel(const Pedestrian& p) const
+{
+    // in hand once pulled out (the player's: gun set when the reach ends)
+    return p.gunOut && p.gun >= 0 && p.drawStep != 1 && p.state != Pedestrian::State::Dead ? GunInfo(p.gun).model : -1;
+}
+
+void Pedestrians::GunWorld(const Pedestrian& p, const float world[16], const std::vector<float>& skin, float out[16]) const
+{
+    const CharacterData::Hand& hand = Character(p).hands[1];
+    if (hand.bone < 0 || size_t(hand.bone + 1) * 16 > skin.size()) {
+        memcpy(out, world, 16 * sizeof(float));
+        return;
+    }
+    float m[16];  // (Mul here does not take out as an input)
+    Mul(hand.matrix, &skin[size_t(hand.bone) * 16], m);
+    Mul(m, world, out);
+}
+
 // The character's own skeleton's line first, then the male one's (0x4ba530).
 bool Pedestrians::Play(Pedestrian& p, int action, const char* name, const char* condition)
 {
     if (p.body.action == action) return true;
     const Skeleton& s = file_->skeletons[SkeletonOf(p)];
     const AnimLookup::Entry* e = nullptr;
-    if (s.name.compare(0, 6, "female") == 0) e = lookup_->Find("female", condition, "Default", "Default", name);
-    if (!e) e = lookup_->Find("male", condition, "Default", "Default", name);
+    // the gun in hand: its carry's line (section 130; the lookup falls back
+    // to Default's)
+    const char* carry = Carry(p);
+    if (s.name.compare(0, 6, "female") == 0) e = lookup_->Find("female", condition, "Default", carry, name);
+    if (!e) e = lookup_->Find("male", condition, "Default", carry, name);
     Pedestrian::Play n;
     if (!e || !n.clip.Bind(bank_->Find(e->clip), s)) return false;
     n.flags = e->flags;
@@ -1317,6 +1397,25 @@ bool Pedestrians::Draw(const Pedestrian& p, float f, float world[16], std::vecto
         pose = old;
     }
     if (p.hit.clip.clip) AddPose(p.hit.clip, p.hit.t, 1.0f, pose);
+    if (p.state != Pedestrian::State::Dead) {
+        // section 130: the draw's overlay, then the shoot layer (as
+        // OnFoot::FullPose; level: the facing is the barrel's way, so the
+        // _ahead clip alone)
+        if (p.over.clip.clip && p.overWeight > 0) {
+            Pose q = pose;
+            const float d = p.over.clip.clip->duration, t = std::min(p.over.t, d);
+            SamplePose(p.over.clip, p.over.flags & kAnimReverse ? d - t : t, q);
+            BlendPose(s, pose, q, p.overWeight, &p.over.clip, false);
+        }
+        ClipBinding ahead;
+        const bool two = p.gun >= 0 && GunInfo(p.gun).carry != 3;
+        if (p.gunOut && p.aimWeight > 0 &&
+            ahead.Bind(bank_->Find(two ? "male_two_handed_shoot_forwards_ahead" : "male_pistol_shoot_forwards_ahead"), s)) {
+            Pose q = pose;
+            SamplePose(ahead, std::min(p.recoil, 1.0f) * ahead.clip->duration, q);
+            BlendPose(s, pose, q, p.aimWeight, &ahead, false);
+        }
+    }
     float bones[kMaxBones * 16];
     PoseMatrices(s, pose, bones);
     const float turn = std::remainder(p.heading - p.before[3], 6.28318531f);

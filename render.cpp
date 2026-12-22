@@ -999,7 +999,7 @@ bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first
         }
     // The player on foot: the character's package and the guns', each with
     // its own materials.
-    actorBody_ = actorShadow_ = actorPackage_ = -1;
+    actorBody_ = actorShadow_ = actorPackage_ = gunsPackage_ = -1;
     people_.clear();
     peopleShown_ = 0;
     actorGuns_.clear();
@@ -1036,6 +1036,7 @@ bool CityRenderer::Upload(const std::vector<MdpcPackage>& packages, size_t first
             int guns = int(packages_.size());
             AddPackage(*actor->guns);
             ResolveGroups(packages_.back(), { { actor->guns->uid, guns } }, guns);
+            gunsPackage_ = guns;
             actorGunWorlds_.assign(actor->guns->models.size() * 16, 0.0f);  // the instances point into it
             for (int g = 0; g < int(actor->guns->models.size()); ++g)
                 actorGuns_.push_back(add(guns, g, &actorGunWorlds_[size_t(g) * 16], true));
@@ -2162,6 +2163,7 @@ void CityRenderer::Draw(const float viewProj[16], const float eye[3], const floa
     for (size_t i = 0; i < peopleShown_; ++i) {
         if (people_[i].hasBody) submitNear(people_[i].body);
         if (people_[i].hasShadow) submitNear(people_[i].shadow);
+        if (people_[i].hasGun) submitNear(people_[i].gun);
     }
 
     // The scene's lists (0x5d2ca0): 0 = items, 1 = volumes, 2 = late. Each
@@ -2437,7 +2439,7 @@ void CityRenderer::Release()
     decl5_ = nullptr;
     if (decl6_) decl6_->Release();
     decl6_ = nullptr;
-    actorBody_ = actorShadow_ = actorPackage_ = -1;
+    actorBody_ = actorShadow_ = actorPackage_ = gunsPackage_ = -1;
     people_.clear();
     peopleShown_ = 0;
     actorGuns_.clear();
@@ -2517,6 +2519,14 @@ void CityRenderer::SetPeople(const std::vector<PersonItem>& people)
                 inst.world = made.world;
                 inst.skin = &made.skin;
             }
+            if (gunsPackage_ >= 0) {  // his gun (section 130): a whole model, as the player's
+                made.gun = int(instances_.size());
+                instances_.emplace_back();
+                Instance& inst = instances_.back();
+                inst.package = gunsPackage_;
+                inst.world = made.gunWorld;
+                inst.submesh = true;
+            }
         }
         Person& p = people_[peopleShown_++];
         memcpy(p.world, i.world, sizeof(p.world));
@@ -2527,6 +2537,12 @@ void CityRenderer::SetPeople(const std::vector<PersonItem>& people)
         if (p.hasBody) instances_[size_t(p.body)].model = uint32_t(i.model);
         if (p.hasShadow) instances_[size_t(p.shadow)].model = uint32_t(i.shadowModel);
         for (int slot : { p.body, p.shadow }) memcpy(instances_[size_t(slot)].centre, p.world + 12, 3 * sizeof(float));
+        p.hasGun = p.gun >= 0 && i.gun >= 0 && size_t(i.gun) < packages_[size_t(gunsPackage_)].data->models.size();
+        if (p.hasGun) {
+            memcpy(p.gunWorld, i.gunWorld, sizeof(p.gunWorld));
+            instances_[size_t(p.gun)].model = uint32_t(i.gun);
+            memcpy(instances_[size_t(p.gun)].centre, p.gunWorld + 12, 3 * sizeof(float));
+        }
     }
 }
 
