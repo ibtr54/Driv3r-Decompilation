@@ -91,6 +91,10 @@ public:
     void PickupGun();     // 0x4ab8c0
     void PickupHealth();  // 0x4a81d0
 
+    // The pause (section 147): 0x596b90 holds every sound, 0x596ca0 lets
+    // them go on where they were.
+    void Hold(bool on);
+
     int started = 0, dropped = 0;  // for the log
 
     ~CarSounds() { Clear(); SetDevice(nullptr); }
@@ -101,6 +105,7 @@ private:
     {
         IDirectSoundBuffer* buffer = nullptr;
         IDirectSound3DBuffer* spatial = nullptr;
+        DWORD held = 0;  // Hold: 1 + the flags to play it with again
         void Stop();
     };
     struct Slot

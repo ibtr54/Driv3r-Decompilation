@@ -18,7 +18,12 @@
 //
 // Not here: the objectives' marks ([0x8ac3f4], types 3..5 with their cones
 // 0x53f210), which no actor of Take A Ride asks for, the second police group
-// (type 4) and the full-screen map of the pause (HUD +0x1a58).
+// (type 4).
+//
+// The pause (section 147) shows the same map over the whole screen: its
+// place, shape, height, the land's alpha and its camera (entry 1; the
+// player's mark is entry 0) are a View, blended by 0x53c1c0 while the game's
+// picture shrinks into the map's corner.
 #include <d3d9.h>
 #include <string>
 #include <vector>
@@ -42,11 +47,31 @@ public:
     // fraction: of a tick, since the last. After the scene, like the HUD's
     // bars; the caller's state caches must forget.
     void Draw(IDirect3DDevice9* device, float fraction);
+
+    // The pause: what 0x53ad70 (the place, +0xc..+0x18, the shape +0x1c,
+    // the height +0x20, the land's alpha +0x204) and 0x53dee0 (the camera's
+    // entry: a place in the world and a heading) set.
+    struct View { float x, y, w, h, aspect, height, land, atX, atZ, heading; };
+    View Corner() const;       // its own, over the player as last ticked
+    View Full(float aspect) const;  // the whole screen (0x53bee0)
+    void Clamp(View& v) const;  // 0x53f130: inside the city's bounds
+    static View Blend(const View& a, const View& b, float f);  // 0x53c510, 0x53c5c0
+    // The frame shown when the pause began: the back buffer, scaled into a
+    // 256 x 256 texture (0x5e0770).
+    bool TakePicture(IDirect3DDevice9* device);
+    void DropPicture();  // also before a device reset
+    // The map with the picture in a rectangle x, y, w, h under it (a copy of
+    // texture type 0x21) and over it (type 0x30) with the alpha `over`.
+    void DrawPaused(IDirect3DDevice9* device, const View& v, const float picture[4], float over);
     std::string report;
 
 private:
     struct Item { int model; float x, y, angle, alpha; };
     void Flash();
+    void States(IDirect3DDevice9* device);        // the models'
+    void SpriteStates(IDirect3DDevice9* device);  // the sprites'
+    void DrawModels(IDirect3DDevice9* device, const View& v, const D3DVIEWPORT9& vp);
+    void DrawFrame(IDirect3DDevice9* device, const D3DVIEWPORT9& vp);
 
     const MdpcPackage* map_ = nullptr;
     int city_ = 0;
@@ -54,6 +79,7 @@ private:
     IDirect3DIndexBuffer9* ib_ = nullptr;
     std::vector<IDirect3DTexture9*> textures_;
     IDirect3DTexture9 *frame_ = nullptr, *white_ = nullptr;
+    IDirect3DTexture9* picture_ = nullptr;
     float x_ = 0, y_ = 0, w_ = 0, h_ = 0;   // +0xc..+0x18, fractions of the screen
     bool started_ = false;
     float at_[2] = {};                      // +0x41c / +0x424

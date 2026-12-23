@@ -631,6 +631,8 @@ public:
     virtual void OnKey(WPARAM) {}
     // Key released (WM_KEYUP); 0: every key (the window lost the focus).
     virtual void OnKeyUp(WPARAM) {}
+    // The same as a DirectInput code, like OnKeyPress.
+    virtual void OnKeyRelease(int) {}
     // Keyboard key newly pressed (no auto-repeat), as a DirectInput code
     // (DIK_*), like the poll 0x551f50 used for the cheat codes.
     virtual void OnKeyPress(int) {}
@@ -3212,6 +3214,263 @@ static void RideCamera(const float pose[4], bool boat, float ground, float eye[3
     eye[2] = pose[2] - back * std::cos(yaw);
 }
 
+// ================================================ pause in the ride ========
+// The pause (BOOT_TO_MENU.md section 147), read with REA. The driving state
+// (vtbl 0x78a2e0) has the children 0xBD (the game runs; control 0, Escape,
+// leaves it), 0xBF (the picture of the frame is taken) and 0xBE, the pause:
+//   opening (0x550800 / 0x550860): the sounds are held; 32 updates in which
+//     the picture shrinks into the map's corner while the map grows over the
+//     whole screen (0x53c1c0), and 10 more;
+//   the menu (0x54e860 / 0x54f4e0): GUI\Pause over the map, which the
+//     keypad moves (0x54eac0);
+//   closing (0x5506a0 / 0x550720): 10 updates, then the 32 backwards.
+// The game stands still, and nothing but the map is drawn, over black.
+// Not here: the controller's half of the map keys and the screen NoContr.
+// View Replay and Film Director have no program counterpart: a "Yes" to
+// them is only logged.
+class RidePause
+{
+public:
+    enum Phase { OFF, PICTURE, OPENING, MENU, CLOSING };
+    Phase phase = OFF;
+    std::string message;  // for the level: "restart", "frontend"
+
+    void Reset() { phase = OFF, message.clear(); }
+    void Ask()
+    {
+        if (phase == OFF) phase = PICTURE;
+    }
+    // The picture is taken: from the map's own place to the whole screen.
+    void Open(const MiniMap& map)
+    {
+        phase = OPENING;
+        time_ = 0, clock_ = 0;
+        message.clear();
+        corner_ = home_ = map.Corner();
+        full_ = map.Full(g.aspect == 2 ? 16.0f / 9.0f : 4.0f / 3.0f);
+        memset(keys_, 0, sizeof(keys_));
+        edge_ = question_ = 0;
+        menu_.onAction = [this](const std::string& a) { Action(a); };
+        menu_.onStatus = [this](const std::string& s, int st) { return Status(s, st); };
+        menu_.dynamicText = [](const std::string& fn, std::wstring& out) {
+            if (!StartsWithI(fn, "txt_pm_map_")) return false;
+            out.clear();  // the screen's edges, see OnMouse
+            return true;
+        };
+        menu_.valueText = [](const std::string& fn, int& v) {
+            if (_stricmp(fn.c_str(), "val_volume") == 0) { v = g.vol.effects; return true; }
+            if (_stricmp(fn.c_str(), "val_music") == 0) { v = g.vol.music; return true; }
+            if (_stricmp(fn.c_str(), "val_tc_motionblur") == 0) {
+                v = int(double(g.motionBlur) * double(10.05f));
+                return true;
+            }
+            return false;
+        };
+        menu_.Load("GUI\\Pause");
+    }
+    // Updates of 1/120 s; false: the game goes on.
+    bool Step(float dt, const MiniMap& map)
+    {
+        clock_ += dt > 0.25f ? 0.25f : dt;
+        for (const double h = 1.0 / 120; clock_ >= h && phase != OFF; clock_ -= h) {
+            if (phase == OPENING) {
+                if (++time_ >= kSwap + kWait) {
+                    phase = MENU;
+                    menu_.stack.clear();
+                    menu_.PushByName("Main");
+                    changed_ = true;
+                }
+            } else if (phase == CLOSING) {
+                if (--time_ <= 0) phase = OFF;
+            } else if (phase == MENU) {
+                Control(map, 0);
+            }
+        }
+        if (phase == MENU && edge_) Control(map, edge_);  // the edges' text functions, once a frame
+        return phase != OFF;
+    }
+    // The menu's mouse, at every turn of the main loop like the front end's
+    void Update()
+    {
+        MecScreen* s = phase == MENU ? menu_.Top() : nullptr;
+        if (!s) return;
+        const int focus = s->focus;
+        menu_.Update();
+        if (menu_.Top() != s || s->focus != focus) changed_ = true;
+    }
+    void Draw(IDirect3DDevice9* device, MiniMap& map, ScreenText& text)
+    {
+        const float f = std::min(1.0f, float(time_) / kSwap);
+        const MiniMap::View v = phase == MENU ? full_ : MiniMap::Blend(corner_, full_, f);
+        // The HUD's view (+0x1a10..+0x1a1c) goes the other way (0x53c780)
+        const float n = phase == MENU ? 1.0f : f;
+        const float picture[4] = { corner_.x * n, corner_.y * n, 1 + (corner_.w - 1) * n, 1 + (corner_.h - 1) * n };
+        map.DrawPaused(device, v, picture, 0.8f * n);
+        if (phase != MENU) return;
+        text.DrawMenu(device, [this](Canvas& cv) {
+            cv.filter = g.canvas.filter;
+            menu_.Render(nullptr, cv);
+        }, changed_);
+        changed_ = false;
+    }
+
+    void OnDik(int dik, bool down)
+    {
+        if (dik < 0 || dik > 255) return;
+        dik_[dik] = down;
+        if (down) last_ = dik;
+    }
+    void ReleaseKeys() { memset(dik_, 0, sizeof(dik_)); }
+    void OnKey(WPARAM vk)
+    {
+        // Without Num Lock the keypad sends the arrows' virtual keys
+        if (phase != MENU || (last_ >= 0x47 && last_ <= 0x53 && dik_[last_])) return;
+        changed_ = true;
+        menu_.OnKey(vk);
+    }
+    void OnMouse(int code, float x, float y)
+    {
+        if (phase != MENU) return;
+        // Items 14..17 of "Main": the text functions txt_pm_map_down, _right,
+        // _left, _up move the map while the item has the focus, and
+        // txt_pm_map_leave ends that. Here by the pointer itself.
+        MecScreen* s = menu_.Top();
+        const bool main = s && _stricmp(s->name.c_str(), "Main") == 0;
+        edge_ = !main ? 0 : y < 0.05f ? 1 : y > 0.95f ? 2 : x < 0.0375f ? 3 : x > 0.9625f ? 4 : 0;
+        if (edge_) return;
+        changed_ = true;
+        menu_.OnMouse(code, x, y);
+    }
+
+private:
+    static constexpr int kSwap = 32, kWait = 10;
+
+    void Leave()
+    {
+        if (phase != MENU) return;
+        phase = CLOSING;  // from where the map is now (0x53bee0)
+        time_ = kSwap + kWait;
+        edge_ = 0;
+    }
+
+    // The value of a control's key of the profile's key map.
+    float Key(int id) const
+    {
+        for (const KeyRecord& r : g.keymap)
+            if (r.id == id && r.axis == 0) return !(r.bind[0].key & 0xf000) && dik_[r.bind[0].key & 0xff] ? 1.0f : 0.0f;
+        return 0;
+    }
+
+    // 0x54eac0: the controls 0xa / 0xb the height, 0x10 / 0x11 the heading,
+    // 0xc..0xf left, right, up, down, all rising and falling by 0.04 an
+    // update; 9 back to the player, 0x12 the next mark. way 1..4: up, down,
+    // left, right at once (the mouse).
+    void Control(const MiniMap& map, int way)
+    {
+        static const int kIds[8] = { 0xa, 0xb, 0x10, 0x11, 0xc, 0xd, 0xe, 0xf };
+        enum { OUTWARD, INWARD, TURN, BACK, LEFT, RIGHT, UP, DOWN };
+        const float kLeast = 0.01f;
+        auto square = [&](float v) { return v < kLeast ? 0.0f : v * v; };
+        MiniMap::View& v = full_;
+        v.height += square(keys_[OUTWARD]) * 0.1f;
+        v.height -= square(keys_[INWARD]) * 0.1f;
+        v.height = std::max(1.0f, std::min(20.0f, v.height));
+        const float kTwoPi = 6.2831853f;
+        if (Key(9) > 0) {
+            v.atX = home_.atX, v.atZ = home_.atZ, v.heading = home_.heading;
+        } else {
+            v.heading += square(keys_[TURN]) * 0.0174533f;
+            if (v.heading > kTwoPi) v.heading -= kTwoPi;
+            v.heading -= square(keys_[BACK]) * 0.0174533f;
+            if (v.heading < 0) v.heading += kTwoPi;
+        }
+        const bool next = Key(0x12) > 0;
+        if (next) {
+            // 0x53c480: the next mark of type 2 (the player) or 5 (an
+            // objective, none here)
+            if (!nextBefore_) v.atX = home_.atX, v.atZ = home_.atZ;
+        } else {
+            float k[4] = { keys_[LEFT], keys_[RIGHT], keys_[UP], keys_[DOWN] };
+            if (way) k[way == 1 ? 2 : way == 2 ? 3 : way == 3 ? 0 : 1] = 1;
+            const float step = 150.0f / (25.0f - v.height);
+            const float x = (square(k[0]) - square(k[1])) * step, z = (square(k[2]) - square(k[3])) * step;
+            const float c = std::cos(v.heading), s = std::sin(v.heading);
+            v.atX += x * c + z * s;
+            v.atZ += z * c - x * s;
+        }
+        nextBefore_ = next;
+        map.Clamp(v);
+        for (int i = 0; i < 8; ++i) {
+            const float to = Key(kIds[i]);
+            keys_[i] = keys_[i] < to ? std::min(to, keys_[i] + 0.04f) : std::max(to, keys_[i] - 0.04f);
+        }
+    }
+
+    // 0x54f580; the settings' own events as on the front end's screens
+    void Action(const std::string& name)
+    {
+        std::string a = name;
+        for (char& c : a) c = char(tolower(static_cast<unsigned char>(c)));
+        auto click = [] { g_sounds.Play(MenuSounds::MOVE); };
+        auto volume = [&](int& v, bool up) { v = std::max(0, std::min(100, v + (up ? 5 : -5))), click(); };
+        if (a == "play" || a == "exitmenu") return Leave();
+        if (a == "pm_enter_fd") question_ = 1;
+        else if (a == "pm_enter_friends") question_ = 2;
+        else if (a == "pm_enter_quit") question_ = 3;
+        else if (a == "pm_enter_restart") question_ = 4;
+        else if (a == "pm_enter_rply") question_ = 5;
+        else if (a == "pm_dropback") menu_.Pop();
+        else if (a == "pm_yes") {
+            if (question_ == 3) message = "frontend";
+            else if (question_ == 4) message = "restart";
+            else {
+                Log("Pause: %s is not implemented", question_ == 5 ? "View Replay" : "Film Director");
+                menu_.Pop();
+            }
+        }
+        else if (a == "volup" || a == "voldown") volume(g.vol.effects, a == "volup");
+        else if (a == "musicup" || a == "musicdown") volume(g.vol.music, a == "musicup");
+        else if (a == "tc_motionblur_up") g.motionBlur = std::min(0.8f, g.motionBlur + 0.1f), click();
+        else if (a == "tc_motionblur_down") g.motionBlur = std::max(0.0f, g.motionBlur - 0.1f), click();
+        else if (StartsWithI(a, "settings_accept")) SaveProfile();
+        else if (StartsWithI(a, "settings_restore")) ApplyProfile();
+        else if (a.size() > 7 && a.compare(a.size() - 7, 7, "_toggle") == 0) {
+            const std::string key = a.substr(0, a.size() - 7);
+            g.toggles[key] = !g.Toggle(key);
+            click();
+        }
+    }
+
+    int Status(const std::string& name, int st) const
+    {
+        std::string s = name;
+        for (char& c : s) c = char(tolower(static_cast<unsigned char>(c)));
+        const int q = question_;
+        if (s == "stat_dev" || s == "stat_pm_friends" || s == "stat_pmq_friends") return 2;
+        if (s == "stat_pmq_title1") return q == 5 ? 0 : q == 1 ? 1 : 2;
+        if (s == "stat_pmq_title2") return q == 4 ? 0 : q == 3 ? 1 : 2;
+        if (s == "stat_pmq_title3") return q == 2 ? 0 : 2;
+        if (s == "stat_pmq_fd") return q == 1 ? 0 : 1;
+        if (s == "stat_pmq_quit") return q == 3 ? 0 : 1;
+        if (s == "stat_pmq_rply") return q == 5 ? 0 : 1;
+        if (s == "stat_pmq_restart") return q == 4 ? 0 : 1;
+        if (StartsWithI(s, "stat_") && g.toggles.count(s.substr(5))) return g.Toggle(s.substr(5)) ? 0 : 1;
+        return st;
+    }
+
+    MecMenu menu_;
+    bool changed_ = false;
+    int question_ = 0;  // +0x110
+    int time_ = 0;      // +0x10, in updates
+    double clock_ = 0;
+    MiniMap::View corner_ = {}, full_ = {}, home_ = {};
+    float keys_[8] = {};
+    bool nextBefore_ = false;
+    int edge_ = 0;
+    bool dik_[256] = {};
+    int last_ = 0;
+};
+
 // Gameplay is not implemented. This screen stands for one level (a story
 // mission is played in parts, see StoryNextPart). It starts like the
 // original: state 0xB4 Enter (0x54d680) selects sub-state 0xB6, which shows
@@ -3248,6 +3507,7 @@ public:
     void Enter() override { StartLoading(); }
     void Leave() override
     {
+        pause_.Reset();
         MouseLook(false);
         carSounds_.Clear();
         carSounds_.SetDevice(nullptr);
@@ -3268,6 +3528,11 @@ public:
         if (missionEnd_) {  // the script's "MissionEnd" (StepScript), outside the ride's own update
             missionEnd_ = false;
             if (onMessage) onMessage("missionend");
+            return;
+        }
+        if (pause_.phase != RidePause::OFF) {
+            pause_.Update();
+            PauseMessage();
             return;
         }
         if (!loading_ || !loader_.Done()) return;
@@ -3298,7 +3563,7 @@ public:
             Log("Level 0x%02x: start point %d, vehicle %d (class %d): pose (%.2f, %.2f, %.2f) heading %.4f; "
                 "%s; camera (%.2f, %.3f, %.2f)", mission, rideStart, rideVehicle, VehicleClass(rideVehicle), pose[0],
                 pose[1], pose[2], pose[3], rest, startEye_[0], startEye_[1], startEye_[2]);
-            view_.onLost = [this] { city_.OnLostDevice(); };
+            view_.onLost = [this] { city_.OnLostDevice(), map_.DropPicture(); };
             view_.onReset = [this] { city_.OnResetDevice(); };
             city_.SetMood(mood_);
             city_.SetShadows(g.Toggle("shadows"));  // settings +0xc8c -> render context +0x148 (0x5483ee)
@@ -3520,9 +3785,13 @@ public:
         QueryPerformanceFrequency(&freq);
         float dt = lastFrame_ ? float(double(now.QuadPart - lastFrame_) / double(freq.QuadPart)) : 0.0f;
         lastFrame_ = now.QuadPart;
-        levelTime_ += dt;
-        city_.SetTime(float(levelTime_));
-        StepCar(dt);
+        const bool picture = pause_.phase == RidePause::PICTURE;  // the game already stands
+        if (pause_.phase != RidePause::OFF && !picture) return PresentPaused(dt);
+        if (!picture) {
+            levelTime_ += dt;
+            city_.SetTime(float(levelTime_));
+            StepCar(dt);
+        }
         if (free_) MoveFreeCamera(dt < 0.1f ? dt : 0.1f);
         const float* eye = free_ ? freeEye_ : startEye_;
         float yaw = free_ ? freeYaw_ : startYaw_, pitch = free_ ? freePitch_ : startPitch_;
@@ -3560,11 +3829,24 @@ public:
         bars.damage = std::max(0.0f, std::min(1.0f, Mine().damage.total));
         bool ok = view_.Frame(D3DCOLOR_XRGB(0, 0, 0), [&](IDirect3DDevice9* device) {
             city_.Draw(vp, eye, back, fov, aspect);
-            hud_.Draw(device, bars, dt);
-            map_.Draw(device, float(carClock_ * 120.0));
-            text_.Draw(device, g.font, ScriptText());
+            hud_.Draw(device, bars, picture ? 0.0f : dt);
+            if (picture) {  // 0xBF: the frame without the map
+                text_.Draw(device, g.font, ScriptText());
+                if (!map_.TakePicture(device)) Log("Pause: no picture of the frame");
+                map_.Draw(device, float(carClock_ * 120.0));
+            } else {
+                map_.Draw(device, float(carClock_ * 120.0));
+                text_.Draw(device, g.font, ScriptText());
+            }
             city_.ForgetStates();
         });
+        if (picture) {
+            MouseLook(false);
+            carSounds_.Hold(true);
+            music_.Pause(true);
+            pause_.Open(map_);
+            Log("Level 0x%02x: paused", mission);
+        }
         if (!city_.treeBuild.empty()) {
             Log("Level 0x%02x: tree shadows rebuilt %s", mission, city_.treeBuild.c_str());
             city_.treeBuild.clear();
@@ -3577,6 +3859,33 @@ public:
                 city_.frameShadowDraws, city_.frameRedraws, city_.frameWater, city_.frameShore,
                 city_.frameFar ? "drawn" : "not drawn");
         return ok;
+    }
+
+    // The pause's frame: the map alone (RidePause), over black.
+    bool PresentPaused(float dt)
+    {
+        const bool on = pause_.Step(dt, map_);
+        const bool ok = view_.Frame(D3DCOLOR_XRGB(0, 0, 0), [&](IDirect3DDevice9* device) {
+            pause_.Draw(device, map_, text_);
+            city_.ForgetStates();
+        });
+        if (!on) {
+            map_.DropPicture();
+            carSounds_.Hold(false);
+            music_.Pause(false);
+            Log("Level 0x%02x: the ride goes on", mission);
+        }
+        PauseMessage();
+        return ok;
+    }
+    // Restart or Quit Game, once the menu's own code is done.
+    void PauseMessage()
+    {
+        if (pause_.message.empty()) return;
+        const std::string msg = pause_.message;
+        pause_.Reset();
+        Log("Pause: %s", msg.c_str());
+        if (onMessage) onMessage(msg.c_str());
     }
 
     void Render(HDC, Canvas& cv) override
@@ -3602,6 +3911,15 @@ public:
         if (loading_) return;
         const bool repeat = vk < 256 && held_[vk];
         if (vk < 256) held_[vk] = true;
+        if (pause_.phase != RidePause::OFF) {
+            pause_.OnKey(vk);
+            PauseMessage();
+            return;
+        }
+        if (vk == VK_ESCAPE && view_.IsOpen()) {  // control 0 (0x54ff50)
+            if (!repeat) pause_.Ask();
+            return;
+        }
         // Controls 0x26 (get out) and 0x2b (get in); the keys of the player's
         // other controls do nothing else while on foot.
         if (!free_ && footOn_ && vk == ControlVk(OnFootNow() ? 0x2b : 0x26)) {
@@ -3639,9 +3957,12 @@ public:
     }
     void OnKeyUp(WPARAM vk) override
     {
-        if (vk == 0) memset(held_, 0, sizeof(held_));
+        if (vk == 0) memset(held_, 0, sizeof(held_)), pause_.ReleaseKeys();
         else if (vk < 256) held_[vk] = false;
     }
+    void OnKeyPress(int dik) override { pause_.OnDik(dik, true); }
+    void OnKeyRelease(int dik) override { pause_.OnDik(dik, false); }
+    void OnMouse(int code, float x, float y) override { pause_.OnMouse(code, x, y); }
 
 private:
     // Free camera (program addition): 20 units / s, 100 with Shift; turns
@@ -5687,6 +6008,7 @@ private:
     LevelLoader loader_;
     D3DView view_;
     CityRenderer city_;
+    RidePause pause_;
     Mood mood_;
     unsigned drawn_ = 0;
     OverlayGfx gfx_;
@@ -5698,6 +6020,7 @@ private:
     void StartLoading()
     {
         music_.Reset();  // 0x4aacf0, from "restart" (0x54d908)
+        pause_.Reset();
         hud_.Release();
         map_.Release();
         text_.Release();
@@ -6891,6 +7214,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_KEYUP: {
         int i = GuiRepeat::Index(wp);
         if (i >= 0) g_repeat.key[i] = false;
+        if (g.cur) g.cur->OnKeyRelease(int((lp >> 16) & 0x7f) | (lp & (1 << 24) ? 0x80 : 0));
         if (g.cur) g.cur->OnKeyUp(wp);
         return 0;
     }

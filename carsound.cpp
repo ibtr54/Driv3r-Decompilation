@@ -95,6 +95,24 @@ void CarSounds::Voice::Stop()
     }
     spatial = nullptr;
     buffer = nullptr;
+    held = 0;
+}
+
+void CarSounds::Hold(bool on)
+{
+    auto one = [on](Voice& v) {
+        DWORD status = 0;
+        if (!v.buffer) return;
+        if (on && !v.held && SUCCEEDED(v.buffer->GetStatus(&status)) && (status & DSBSTATUS_PLAYING)) {
+            v.held = 1 + (status & DSBSTATUS_LOOPING ? DSBPLAY_LOOPING : 0);
+            v.buffer->Stop();  // keeps its place
+        } else if (!on && v.held) {
+            v.buffer->Play(0, 0, v.held - 1);
+            v.held = 0;
+        }
+    };
+    for (Slot& s : slots_) one(s.door), one(s.siren);
+    one(gun_.voice), one(health_.voice);
 }
 
 void CarSounds::Clear()

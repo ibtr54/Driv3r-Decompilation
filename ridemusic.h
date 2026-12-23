@@ -26,8 +26,8 @@
 // Request 3 (a cutscene's own sound, AUDIO:MUSIC\IGCSnn.XA) stops the music;
 // those files are not in the PC game, so nothing is heard.
 // Not here: the user's own music (setting "juke", [0x8ac490]): its data
-// pointer is only ever set to 0. The pause (0x550800 / 0x5506d0 hold and
-// resume the stream): the ride has no pause.
+// pointer is only ever set to 0.
+// The pause (section 147): 0x550800 holds the stream, 0x5506d0 lets it go on.
 #pragma once
 
 #include <mmsystem.h>
@@ -48,6 +48,7 @@ public:
     void Load(const std::string& path);    // the level's file; the state is reset
     void Reset();                          // 0x4abe90: silent, nothing asked
     void Request(int type);                // 0x4abd90
+    void Pause(bool on);                   // 0x550800 / 0x5506d0
     void Tick();                           // 0x4abc20 and the stream's service
 
     // Decodes one song of a file (whole, 16-bit interleaved).
@@ -74,6 +75,7 @@ private:
     int track_ = 0;         // +0x85c
     bool started_ = false;  // +0x85d
     bool held_ = false;     // +0x85e
+    bool paused_ = false;   // held by the pause
     bool change_ = false;   // +0x85f: another song
     bool restart_ = false;  // +0x860
     int playing_ = 0;       // the buffer in use

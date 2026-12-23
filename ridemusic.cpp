@@ -169,6 +169,20 @@ void RideMusic::Reset()
     open_ = asked_ = cutscene_ = false;
     now_ = want_ = wait_ = 0;
     level_ = target_ = 0, up_ = 1, down_ = 1.0f / 480;
+    paused_ = false;
+}
+
+void RideMusic::Pause(bool on)
+{
+    if (on) {
+        if (!open_ || !started_ || held_) return;
+        Hold();
+        paused_ = true;
+    } else if (paused_) {
+        paused_ = false;
+        held_ = false;
+        Play();
+    }
 }
 
 void RideMusic::Request(int type)

@@ -54,9 +54,16 @@ void ScreenText::Release()
     for (auto& c : cache_)
         if (c.tex) c.tex->Release();
     cache_.clear();
+    if (menu_) menu_->Release();
+    menu_ = nullptr;
 }
 
 IDirect3DTexture9* ScreenText::Make(IDirect3DDevice9* device, const Font& font, const Item& it)
+{
+    return Paint(device, [&](Canvas& cv) { Layout(font, it, cv); });
+}
+
+IDirect3DTexture9* ScreenText::Paint(IDirect3DDevice9* device, const std::function<void(Canvas&)>& paint)
 {
     // Drawn twice, on black and on white: the pair gives each pixel's alpha
     // and colour (the canvas itself is opaque).
@@ -64,8 +71,8 @@ IDirect3DTexture9* ScreenText::Make(IDirect3DDevice9* device, const Font& font, 
     Canvas cb, cw;
     cb.px = black.data(), cb.w = kW, cb.h = kH;
     cw.px = white.data(), cw.w = kW, cw.h = kH;
-    Layout(font, it, cb);
-    Layout(font, it, cw);
+    paint(cb);
+    paint(cw);
     IDirect3DTexture9* tex = nullptr;
     if (FAILED(device->CreateTexture(kTexW, kTexH, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr))) return nullptr;
     D3DLOCKED_RECT lr;
@@ -91,12 +98,8 @@ IDirect3DTexture9* ScreenText::Make(IDirect3DDevice9* device, const Font& font, 
     return tex;
 }
 
-void ScreenText::Draw(IDirect3DDevice9* device, const Font& font, const std::vector<Item>& items)
+void ScreenText::States(IDirect3DDevice9* device)
 {
-    ++frame_;
-    if (items.empty() || !font.Loaded()) return;
-    D3DVIEWPORT9 vp;
-    device->GetViewport(&vp);
     device->SetRenderState(D3DRS_ZENABLE, FALSE);
     device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
     device->SetRenderState(D3DRS_LIGHTING, FALSE);
@@ -121,7 +124,28 @@ void ScreenText::Draw(IDirect3DDevice9* device, const Font& font, const std::vec
     device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
     device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
     device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+}
+
+// A 640 x 480 canvas over the whole viewport.
+void ScreenText::Whole(IDirect3DDevice9* device, IDirect3DTexture9* tex, float alpha)
+{
     struct V { float x, y, z, w; DWORD c; float u, v; };
+    D3DVIEWPORT9 vp;
+    device->GetViewport(&vp);
+    const DWORD col = D3DCOLOR_ARGB(int((std::max)(0.0f, (std::min)(1.0f, alpha)) * 255), 255, 255, 255);
+    const float x0 = float(vp.X) - 0.5f, y0 = float(vp.Y) - 0.5f, x1 = x0 + vp.Width, y1 = y0 + vp.Height;
+    const float u1 = float(kW) / kTexW, v1 = float(kH) / kTexH;
+    const V q[4] = { { x0, y0, 0, 1, col, 0, 0 }, { x1, y0, 0, 1, col, u1, 0 },
+                     { x0, y1, 0, 1, col, 0, v1 }, { x1, y1, 0, 1, col, u1, v1 } };
+    device->SetTexture(0, tex);
+    device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(V));
+}
+
+void ScreenText::Draw(IDirect3DDevice9* device, const Font& font, const std::vector<Item>& items)
+{
+    ++frame_;
+    if (items.empty() || !font.Loaded()) return;
+    States(device);
     for (const Item& it : items) {
         wchar_t key[96];
         swprintf(key, 96, L"|%.3f|%.3f|%.3f|%.3f|%d|%d", it.x, it.y, it.width, it.scale, it.align, int(it.bottom));
@@ -141,13 +165,19 @@ void ScreenText::Draw(IDirect3DDevice9* device, const Font& font, const std::vec
         }
         c->used = frame_;
         if (!c->tex) continue;
-        const DWORD col = D3DCOLOR_ARGB(int((std::max)(0.0f, (std::min)(1.0f, it.alpha)) * 255), 255, 255, 255);
-        const float x0 = float(vp.X) - 0.5f, y0 = float(vp.Y) - 0.5f, x1 = x0 + vp.Width, y1 = y0 + vp.Height;
-        const float u1 = float(kW) / kTexW, v1 = float(kH) / kTexH;
-        const V q[4] = { { x0, y0, 0, 1, col, 0, 0 }, { x1, y0, 0, 1, col, u1, 0 },
-                         { x0, y1, 0, 1, col, 0, v1 }, { x1, y1, 0, 1, col, u1, v1 } };
-        device->SetTexture(0, c->tex);
-        device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(V));
+        Whole(device, c->tex, it.alpha);
     }
+    device->SetTexture(0, nullptr);
+}
+
+void ScreenText::DrawMenu(IDirect3DDevice9* device, const std::function<void(Canvas&)>& paint, bool changed)
+{
+    if (changed || !menu_) {
+        if (menu_) menu_->Release();
+        menu_ = Paint(device, paint);
+    }
+    if (!menu_) return;
+    States(device);
+    Whole(device, menu_, 1.0f);
     device->SetTexture(0, nullptr);
 }

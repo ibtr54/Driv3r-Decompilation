@@ -112,6 +112,7 @@ void MiniMap::Release()
     if (ib_) ib_->Release();
     if (frame_) frame_->Release();
     if (white_) white_->Release();
+    DropPicture();
     vbs_.clear();
     textures_.clear();
     ib_ = nullptr;
@@ -166,16 +167,27 @@ void MiniMap::Flash()
     chasedBefore_ = chased_;
 }
 
-void MiniMap::Draw(IDirect3DDevice9* device, float fraction)
+namespace
 {
-    if (!map_ || !started_) return;
-    D3DVIEWPORT9 whole, vp;
-    device->GetViewport(&whole);
-    vp = whole;
-    vp.X = whole.X + DWORD(x_ * whole.Width), vp.Y = whole.Y + DWORD(y_ * whole.Height);
-    vp.Width = DWORD(w_ * whole.Width), vp.Height = DWORD(h_ * whole.Height);
-    if (!vp.Width || !vp.Height || FAILED(device->SetViewport(&vp))) return;
+// A part of the screen, x, y, w, h in fractions.
+D3DVIEWPORT9 Part(const D3DVIEWPORT9& whole, const float r[4])
+{
+    D3DVIEWPORT9 vp = whole;
+    vp.X = whole.X + DWORD(r[0] * whole.Width), vp.Y = whole.Y + DWORD(r[1] * whole.Height);
+    vp.Width = DWORD(r[2] * whole.Width), vp.Height = DWORD(r[3] * whole.Height);
+    return vp;
+}
 
+void Quad(IDirect3DDevice9* device, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, D3DCOLOR c)
+{
+    const Vertex q[4] = { { x0, y0, 0, 1, c, u0, v0 }, { x1, y0, 0, 1, c, u1, v0 },
+                          { x0, y1, 0, 1, c, u0, v1 }, { x1, y1, 0, 1, c, u1, v1 } };
+    device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vertex));
+}
+}  // namespace
+
+void MiniMap::States(IDirect3DDevice9* device)
+{
     // Preset 0x19 over the default states (render.cpp)
     static const DWORD kStates[][2] = {
         { D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_STENCILENABLE, FALSE },
@@ -201,27 +213,30 @@ void MiniMap::Draw(IDirect3DDevice9* device, float fraction)
     device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
     device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
     device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT);
+}
 
-    // The camera: over the player, its heading blended over the last tick
-    // the short way round (0x53f0a0), his place not. Rows (cos a, sin a, 0),
-    // (-sin a, cos a, 0), (0, 0, 1): it looks along -z.
-    float turn = heading_ - before_;
-    if (turn > kPi) turn -= 2 * kPi;
-    else if (turn < -kPi) turn += 2 * kPi;
-    const float a = before_ + turn * fraction, ca = std::cos(a), sa = std::sin(a);
-    const float px = -kScale * at_[0], py = kScale * at_[1];
+// The scene of a view, in its part of the screen (0x53e140).
+void MiniMap::DrawModels(IDirect3DDevice9* device, const View& v, const D3DVIEWPORT9& vp)
+{
+    if (!vp.Width || !vp.Height || FAILED(device->SetViewport(&vp))) return;
+    States(device);
+    // The camera's rows (cos a, sin a, 0), (-sin a, cos a, 0), (0, 0, 1): it
+    // looks along -z.
+    const float ca = std::cos(v.heading), sa = std::sin(v.heading);
+    const float cx = -kScale * v.atX, cy = kScale * v.atZ;
     D3DMATRIX view = {}, proj = {};
-    view._11 = ca, view._21 = sa, view._41 = -(px * ca + py * sa);
-    view._12 = -sa, view._22 = ca, view._42 = -(-px * sa + py * ca);
-    view._33 = 1, view._43 = -kHeight, view._44 = 1;
-    // 0x57ce50: pi / 4 wide, aspect 1, 0.25 to about 8013
+    view._11 = ca, view._21 = sa, view._41 = -(cx * ca + cy * sa);
+    view._12 = -sa, view._22 = ca, view._42 = -(-cx * sa + cy * ca);
+    view._33 = 1, view._43 = -v.height, view._44 = 1;
+    // 0x57ce50: pi / 4 wide, the height by the aspect, 0.25 to about 8013
     const float zn = 0.25f, zf = 8013.0f;
-    proj._11 = proj._22 = 1.0f / std::tan(kPi / 8);
+    proj._11 = 1.0f / std::tan(kPi / 8), proj._22 = proj._11 * v.aspect;
     proj._33 = zf / (zn - zf), proj._34 = -1, proj._43 = zn * zf / (zn - zf);
     device->SetTransform(D3DTS_VIEW, &view);
     device->SetTransform(D3DTS_PROJECTION, &proj);
 
-    std::vector<Item> items = { { 0, 0, 0, 0, 1 }, { 1, 0, 0, 0, kLandAlpha }, { 2, 0, 0, 0, 1 }, { 7, px, py, heading_, 1 } };
+    const float px = -kScale * at_[0], py = kScale * at_[1];  // the player
+    std::vector<Item> items = { { 0, 0, 0, 0, 1 }, { 1, 0, 0, 0, v.land }, { 2, 0, 0, 0, 1 }, { 7, px, py, heading_, 1 } };
     // A unit: model 8, or 9 and 4 in turn while somebody is wanted
     const int unit = !wanted_ ? 8 : (counter_ & 0x3f) >= 0x20 ? 9 : 4;
     for (const Mark& m : marks_) items.push_back({ unit, -kScale * m.x, kScale * m.z, m.heading, m.onFoot ? 0.5f : 1.0f });
@@ -259,8 +274,10 @@ void MiniMap::Draw(IDirect3DDevice9* device, float fraction)
         device->DrawIndexedPrimitive(D3DPRIMITIVETYPE(p.group->type), p.group->baseVertex, p.group->minIndex,
                                      p.group->numVertices, p.group->startIndex, p.group->primitives);
     }
+}
 
-    // The frame: eight quads 4 pixels wide of the 16 x 16 sprite's quarters
+void MiniMap::SpriteStates(IDirect3DDevice9* device)
+{
     device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
     device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
@@ -268,25 +285,134 @@ void MiniMap::Draw(IDirect3DDevice9* device, float fraction)
     device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
     device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
     device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-    auto quad = [&](float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, D3DCOLOR c) {
-        const Vertex q[4] = { { x0, y0, 0, 1, c, u0, v0 }, { x1, y0, 0, 1, c, u1, v0 },
-                              { x0, y1, 0, 1, c, u0, v1 }, { x1, y1, 0, 1, c, u1, v1 } };
-        device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vertex));
-    };
+}
+
+// The frame: eight quads 4 pixels wide of the 16 x 16 sprite's quarters
+void MiniMap::DrawFrame(IDirect3DDevice9* device, const D3DVIEWPORT9& vp)
+{
+    if (!frame_) return;
     const float X = float(vp.X), Y = float(vp.Y), W = float(vp.Width), H = float(vp.Height);
-    if (frame_) {
-        device->SetTexture(0, frame_);
-        const float xs[4] = { X, X + 4, X + W - 4, X + W }, ys[4] = { Y, Y + 4, Y + H - 4, Y + H };
-        const float uv[4] = { 0, 0.25f, 0.75f, 1 };
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 3; ++c)
-                if (r != 1 || c != 1)
-                    quad(xs[c], ys[r], xs[c + 1], ys[r + 1], uv[c], uv[r], uv[c + 1], uv[r + 1], 0xffffffff);
-    }
+    device->SetTexture(0, frame_);
+    const float xs[4] = { X, X + 4, X + W - 4, X + W }, ys[4] = { Y, Y + 4, Y + H - 4, Y + H };
+    const float uv[4] = { 0, 0.25f, 0.75f, 1 };
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            if (r != 1 || c != 1)
+                Quad(device, xs[c], ys[r], xs[c + 1], ys[r + 1], uv[c], uv[r], uv[c + 1], uv[r + 1], 0xffffffff);
+}
+
+void MiniMap::Draw(IDirect3DDevice9* device, float fraction)
+{
+    if (!map_ || !started_) return;
+    D3DVIEWPORT9 whole;
+    device->GetViewport(&whole);
+    // Over the player, the heading blended over the last tick the short way
+    // round (0x53f0a0), his place not.
+    View v = Corner();
+    float turn = heading_ - before_;
+    if (turn > kPi) turn -= 2 * kPi;
+    else if (turn < -kPi) turn += 2 * kPi;
+    v.heading = before_ + turn * fraction;
+    const D3DVIEWPORT9 vp = Part(whole, &v.x);
+    if (!vp.Width || !vp.Height) return;
+    DrawModels(device, v, vp);
+    SpriteStates(device);
+    DrawFrame(device, vp);
     if (white_ && (chased_ || fade_ > 0)) {
         device->SetTexture(0, white_);
-        quad(X, Y, X + W, Y + H, 0, 0, 1, 1, Pack(flash_));
+        Quad(device, float(vp.X), float(vp.Y), float(vp.X + vp.Width), float(vp.Y + vp.Height), 0, 0, 1, 1, Pack(flash_));
     }
+    device->SetTexture(0, nullptr);
+    device->SetStreamSource(0, nullptr, 0, 0);
+    device->SetIndices(nullptr);
+    device->SetViewport(&whole);
+}
+
+MiniMap::View MiniMap::Corner() const
+{
+    return { x_, y_, w_, h_, 1.0f, kHeight, kLandAlpha, at_[0], at_[1], heading_ };
+}
+
+// 0x53bee0: over the whole screen as far above as the map gets wider.
+MiniMap::View MiniMap::Full(float aspect) const
+{
+    View v = Corner();
+    v.x = v.y = 0, v.w = v.h = 1;
+    v.aspect = aspect, v.land = 1.0f;
+    if (w_ > 0) v.height = kHeight * (1.0f / w_);
+    return v;
+}
+
+void MiniMap::Clamp(View& v) const
+{
+    const float* b = kBounds[city_];
+    v.atX = std::max(b[0], std::min(b[2], v.atX));
+    v.atZ = std::max(b[1], std::min(b[3], v.atZ));
+}
+
+MiniMap::View MiniMap::Blend(const View& a, const View& b, float f)
+{
+    f = std::max(0.0f, std::min(1.0f, f));
+    auto mix = [f](float p, float q) { return p + (q - p) * f; };
+    View v = { mix(a.x, b.x), mix(a.y, b.y), mix(a.w, b.w), mix(a.h, b.h), mix(a.aspect, b.aspect), mix(a.height, b.height),
+               mix(a.land, b.land), mix(a.atX, b.atX), mix(a.atZ, b.atZ), 0 };
+    float turn = b.heading - a.heading;  // the short way round
+    if (turn > kPi) turn -= 2 * kPi;
+    else if (turn < -kPi) turn += 2 * kPi;
+    v.heading = a.heading + turn * f;
+    return v;
+}
+
+bool MiniMap::TakePicture(IDirect3DDevice9* device)
+{
+    DropPicture();
+    IDirect3DSurface9 *back = nullptr, *to = nullptr;
+    D3DSURFACE_DESC d;
+    bool ok = SUCCEEDED(device->GetRenderTarget(0, &back)) && SUCCEEDED(back->GetDesc(&d)) &&
+              SUCCEEDED(device->CreateTexture(256, 256, 1, D3DUSAGE_RENDERTARGET, d.Format, D3DPOOL_DEFAULT, &picture_, nullptr)) &&
+              SUCCEEDED(picture_->GetSurfaceLevel(0, &to)) &&
+              SUCCEEDED(device->StretchRect(back, nullptr, to, nullptr, D3DTEXF_NONE));
+    if (to) to->Release();
+    if (back) back->Release();
+    if (!ok) DropPicture();
+    return ok;
+}
+
+void MiniMap::DropPicture()
+{
+    if (picture_) picture_->Release();
+    picture_ = nullptr;
+}
+
+// The HUD's draw 0x53bc50 while +0x1a58, in the order of the types: the
+// picture (0x21), the map (0x22..0x2d), the picture again (0x30), the frames.
+void MiniMap::DrawPaused(IDirect3DDevice9* device, const View& v, const float picture[4], float over)
+{
+    if (!map_) return;
+    D3DVIEWPORT9 whole;
+    device->GetViewport(&whole);
+    const D3DVIEWPORT9 pic = Part(whole, picture), vp = Part(whole, &v.x);
+    auto copy = [&](float alpha) {
+        device->SetViewport(&whole);
+        SpriteStates(device);
+        // The back buffer's alpha holds the shadows' strength: not used
+        device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+        if (!picture_) device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);  // lost with the device
+        device->SetTexture(0, picture_);
+        const float c[4] = { picture_ ? 1.0f : 0.0f, picture_ ? 1.0f : 0.0f, picture_ ? 1.0f : 0.0f, alpha };
+        Quad(device, float(pic.X) - 0.5f, float(pic.Y) - 0.5f, float(pic.X + pic.Width) - 0.5f,
+             float(pic.Y + pic.Height) - 0.5f, 0, 0, 1, 1, Pack(c));
+        device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    };
+    States(device);
+    copy(1.0f);
+    DrawModels(device, v, vp);
+    if (over > 0) copy(over);
+    device->SetViewport(&whole);
+    SpriteStates(device);
+    DrawFrame(device, vp);
+    DrawFrame(device, pic);
     device->SetTexture(0, nullptr);
     device->SetStreamSource(0, nullptr, 0, 0);
     device->SetIndices(nullptr);

@@ -9,10 +9,12 @@
 // (mec.h Font) on a 640 x 480 frame, greedy word wrap in the box, the font's
 // line pitch times the scale.
 #include <d3d9.h>
+#include <functional>
 #include <string>
 #include <vector>
 
 class Font;
+struct Canvas;
 
 class ScreenText
 {
@@ -28,10 +30,17 @@ public:
     };
     // After the scene, inside BeginScene / EndScene; changes render states.
     void Draw(IDirect3DDevice9* device, const Font& font, const std::vector<Item>& items);
+    // A menu over the view (section 147): what `paint` draws on a 640 x 480
+    // canvas, over the whole viewport. It is painted again only if `changed`.
+    void DrawMenu(IDirect3DDevice9* device, const std::function<void(Canvas&)>& paint, bool changed);
 
 private:
     struct Cached { std::wstring key; IDirect3DTexture9* tex = nullptr; int used = 0; };
     std::vector<Cached> cache_;
     int frame_ = 0;
     IDirect3DTexture9* Make(IDirect3DDevice9* device, const Font& font, const Item& it);
+    static IDirect3DTexture9* Paint(IDirect3DDevice9* device, const std::function<void(Canvas&)>& paint);
+    static void States(IDirect3DDevice9* device);
+    static void Whole(IDirect3DDevice9* device, IDirect3DTexture9* tex, float alpha);
+    IDirect3DTexture9* menu_ = nullptr;
 };
