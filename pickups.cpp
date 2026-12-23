@@ -60,7 +60,10 @@ std::vector<Pickups::Event> Pickups::Tick(const Player& p)
             it.wait = std::min(n, 120) - 1;
             continue;
         }
-        if (p.inCar) continue;  // stand-in for the untraced player test: 1
+        if (p.inVehicle) {  // 0x477655 -> 0x477683: past the taking, not past the sound
+            if (unsigned(it.kind) < 10) taken.push_back({ it.actor, it.kind, false });
+            continue;
+        }
         if (it.kind >= 0 && it.kind <= 8) {
             if (p.give) p.give(p.user, it.kind, it.clips);
         } else if (it.kind == 20) {
@@ -68,7 +71,7 @@ std::vector<Pickups::Event> Pickups::Tick(const Player& p)
             *p.health = std::max(0.0f, std::min(1.0f, *p.health + 0.25f));
         }
         it.taken = true;
-        taken.push_back({ it.actor, it.kind });
+        taken.push_back({ it.actor, it.kind, true });
     }
     return taken;
 }

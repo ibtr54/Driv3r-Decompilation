@@ -52,6 +52,7 @@
 #include "carsound.h"
 #include "police.h"
 #include "hud.h"
+#include "minimap.h"
 #include "screentext.h"
 #include "mpc.h"
 #include "pickups.h"
@@ -3253,6 +3254,7 @@ public:
         music_.Reset();
         music_.SetDevice(nullptr);
         hud_.Release();
+        map_.Release();
         text_.Release();
         city_.Release();
         view_.Close();
@@ -3368,6 +3370,10 @@ public:
                 const bool hudOk = hud_.Load(view_.Device(), g.gameDir);
                 Log("Level 0x%02x: the HUD (OVERLAYS\\TAKE_A_RIDE.BIN, OVERLAYS.GFX): %s%s", mission,
                     hudOk ? "" : "not loaded: ", hud_.report.c_str());
+                const int mapCity = mission >= 0x4d && mission <= 0x54 ? (mission - 0x4d) / 3 : 0;
+                const bool mapOk = map_.Load(view_.Device(), g.gameDir, loader_.FirstPackageOf(kMapFile[mapCity]), mapCity);
+                Log("Level 0x%02x: the map (%s): %s%s", mission, kMapFile[mapCity], mapOk ? "" : "not loaded: ",
+                    map_.report.c_str());
             }
             if (city_.effects) {
                 Log("Level 0x%02x: %zu textures created, %zu not, %zu drawn groups without a texture", mission,
@@ -3471,6 +3477,7 @@ public:
                 return true;
             };
             carSounds_.Load(g.gameDir + "\\Sounds\\MIAMI.VSB");
+            carSounds_.LoadGameData(g.gameDir + "\\Sounds\\GAMEDATA.DAT");
             // Section 140: the driver he threw out pulls him out in turn
             // (0x4cf8d0 at 0x4f -> 0x4ca4d0 with 1, 2)
             traffic_.onHijack = [this](TrafficCar& c) {
@@ -3554,6 +3561,7 @@ public:
         bool ok = view_.Frame(D3DCOLOR_XRGB(0, 0, 0), [&](IDirect3DDevice9* device) {
             city_.Draw(vp, eye, back, fov, aspect);
             hud_.Draw(device, bars, dt);
+            map_.Draw(device, float(carClock_ * 120.0));
             text_.Draw(device, g.font, ScriptText());
             city_.ForgetStates();
         });
@@ -3918,6 +3926,7 @@ private:
                 StepFoot();
                 StepSounds();
                 StepPolice();
+                StepMap();
                 StepScript();
             }
             if (driven_) chase_.Matrix(float(carClock_ * 120.0), carCamera_);
@@ -3962,6 +3971,7 @@ private:
             StepFoot();
             StepSounds();
             StepPolice();
+            StepMap();
             StepScript();
         }
         // The draw sees the state blended between the last two ticks by the
@@ -4099,6 +4109,7 @@ private:
     // cars; a patrol car is sent when the dispatcher says so.
     void StepPolice()
     {
+        mapMarks_.clear();
         if (!traffic_.Active()) return;
         std::vector<PoliceUnit> units;
         const size_t none = size_t(-1);
@@ -4120,6 +4131,8 @@ private:
             u.carDisabled = c->disable.Disabled();
             u.carSlow = std::sqrt(Dot3(c->world.body.vel, c->world.body.vel)) < 0.1f;  // 0x78e9ac
             u.arrived = c->arrived;
+            const auto& z = c->world.body.matrix[2];
+            if (u.available) mapMarks_.push_back({ u.pos[0], u.pos[2], std::atan2(z[0], z[2]), false });
             u.passenger = u.twoOfficers && c->passenger.exit < 0;  // (section 129: not while getting out)
             units.push_back(u);
         }
@@ -4137,6 +4150,8 @@ private:
             u.hasCar = car && !car->player;
             u.carDisabled = car && car->disable.Disabled();
             u.gettingIn = o.entering;
+            // not the officers at a road block (0x43a4f0: +0x15)
+            if (o.car >= 0) mapMarks_.push_back({ o.pos[0], o.pos[2], o.heading, true });
             units.push_back(u);
         }
         const TrafficPlayer p = TrafficSees();
@@ -4197,6 +4212,15 @@ private:
         for (size_t u = 0; u < units.size(); ++u)
             if (unitCar[u] != none && unitCar[u] < order.size()) order[unitCar[u]] = units[u].order;
         traffic_.Pursuit(at, targetHeading, targetSpeed, order);
+    }
+    // One world tick of the map (0x539ec0, minimap.h): the player's place
+    // (0x539f19: the vehicle's when he sits in one) and heading.
+    void StepMap()
+    {
+        float pos[3];
+        PlayerPlace(pos);
+        const auto& z = Mine().body.matrix[2];
+        map_.Tick(pos, InCar() ? std::atan2(z[0], z[2]) : foot_.heading, police_.Chased(), police_.Wanted(), mapMarks_);
     }
     TrafficPlayer TrafficSees()
     {
@@ -5423,9 +5447,7 @@ private:
             if (actor < 0 || size_t(actor) >= script_.actors.size()) return false;
             const auto* role = MissionScript::Find(script_.actors[actor].props, "pRole");
             if (!role || role->Int() != 1) return characters_.Place(actor, peds_, pos);
-            const TrafficPlayer p = TrafficSees();
-            const bool inCar = !p.onFoot && Riding();
-            for (int k = 0; k < 3; ++k) pos[k] = inCar ? Mine().body.pos[k] : p.foot[k];
+            PlayerPlace(pos);
             return true;
         };
         // Actor activity (type 0x65): the pickups (pickups.h), the
@@ -5469,15 +5491,24 @@ private:
         if (!script_.nodes.empty()) vehicles_.ActivateFirst(traffic_);  // made before the script starts
         if (!script_.nodes.empty()) engine_.Start(&script_);
     }
+    // The player's place for the script (the actor's interface 6, 0x475f20 ->
+    // the brain's 0x4d8440): his own on foot and while getting in, the
+    // vehicle's from the seat until he is out (events 4 and 5 of 0x4d6c50).
+    void PlayerPlace(float pos[3])
+    {
+        const TrafficPlayer p = TrafficSees();
+        const bool car = Riding() && !p.onFoot && !(footOn_ && foot_.State() == OnFoot::Where::Entering);
+        for (int k = 0; k < 3; ++k) pos[k] = car ? Mine().body.pos[k] : p.foot[k];
+    }
     void StepScript()
     {
         if (engine_.Tick()) missionEnd_ = true;
         // the pickups' updates ([0x8ac2e4]): the player's place as the
-        // areas', his health, his guns
+        // areas', whether he is in the vehicle (getting in or out he is not:
+        // the clips of the way out begin at once here), his health, his guns
         Pickups::Player pl;
-        const TrafficPlayer tp = TrafficSees();
-        pl.inCar = !tp.onFoot && Riding();
-        for (int k = 0; k < 3; ++k) pl.pos[k] = pl.inCar ? Mine().body.pos[k] : tp.foot[k];
+        pl.inVehicle = InCar();
+        PlayerPlace(pl.pos);
         pl.health = &foot_.health;
         pl.user = this;
         pl.give = [](void* user, int gun, int clips) {  // 0x4bcbd0 -> 0x4cdcc0
@@ -5486,8 +5517,11 @@ private:
             if (held.owned) held.ammo += clips * clip;  // 0x4d58b0
             else held = { clip, clips * clip, 0, true };  // 0x4d5830: a full clip loaded
         };
-        for (const Pickups::Event& e : pickups_.Tick(pl))
-            Log("Pickup: actor %d, kind %d taken (health %.2f)", e.actor, e.kind, foot_.health);
+        for (const Pickups::Event& e : pickups_.Tick(pl)) {
+            if (e.kind == 20) carSounds_.PickupHealth();
+            else if (unsigned(e.kind) < 10) carSounds_.PickupGun();
+            if (e.taken) Log("Pickup: actor %d, kind %d taken (health %.2f)", e.actor, e.kind, foot_.health);
+        }
     }
     struct ScriptFailure { int node, message; float delay; int watchNode, watch, actor; };
     MissionScript script_;
@@ -5587,6 +5621,9 @@ private:
     bool busted_ = false;          // section 128: an officer arrested him (character +0x184f)
     int gestures_ = 0, officerShotLog_ = 0;
     Hud hud_;                      // the bars at the top left (hud.h)
+    MiniMap map_;                  // the map at the bottom right (minimap.h)
+    std::vector<MiniMap::Mark> mapMarks_;  // the police units (0x43a4f0), by StepPolice
+    static constexpr const char* kMapFile[3] = { "OVERLAYS\\Miami.MAP", "OVERLAYS\\Nice.MAP", "OVERLAYS\\Istanbul.MAP" };
     ScreenText text_;              // the script's messages (screentext.h)
 
     // What 0x45c690 (the result's message) and 0x471520 (the timed
@@ -5662,6 +5699,7 @@ private:
     {
         music_.Reset();  // 0x4aacf0, from "restart" (0x54d908)
         hud_.Release();
+        map_.Release();
         text_.Release();
         city_.Release();
         view_.Close();

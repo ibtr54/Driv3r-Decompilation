@@ -129,6 +129,9 @@ struct ActorDraw
     int model = 0, shadowModel = -1;
 };
 
+// A texture from a DDS file (a PCMP entry); null: not a format it knows.
+IDirect3DTexture9* CreateDds(IDirect3DDevice9* device, const std::vector<uint8_t>& dds);
+
 class CityRenderer
 {
 public:

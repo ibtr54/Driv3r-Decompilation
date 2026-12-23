@@ -1,5 +1,5 @@
 // The cars' sounds (BOOT_TO_MENU.md sections 115, 119): the doors and the
-// police siren.
+// police siren; and the pickups' (section 145).
 //
 // Data: SOUNDS\<city>.VSB (loaded by 0x4aa100 into [0x8ac494], vtbl
 // 0x7850ac, parser 0x4af000): "81SV", u32 records offset, u32 count, u32
@@ -35,6 +35,14 @@
 // 0x596a60): the camera's matrix, front = -row 2, top = -row 1, velocity =
 // its motion per tick x 120 (0x539fc0). Rolloff, distance and Doppler
 // factors are never set: DirectSound's defaults (1).
+//
+// The pickups' sounds (section 145): SOUNDS\GAMEDATA.DAT ("32SG", loaded at
+// 0x4aa9f1), 3 bytes {i8 bank, i8 sample, i8 volume in %} each. A gun: the
+// file's +0x28 (0x4ab150 -> [0x8ac478]+4), 0x4ab8c0 on the handle +0x51c,
+// only while that is empty. Health: the block at the file's +0x4c, its +4
+// (0x4a7f80 -> [0x8ac46c]+0xc), 0x4a81d0 on the handle +0x64, which is
+// stopped first (0x4ac3a0). Neither has a place: flag 0x10 is not set, and
+// a sample with the flag 0x81 gets a buffer without 3D (0x597b7b: 0x400e0).
 #pragma once
 
 #ifndef NOMINMAX
@@ -78,6 +86,11 @@ public:
     void DoorOpen(const void* key) { Door(key, 0xda, "open"); }
     void DoorSlam(const void* key) { Door(key, 0xdd, "slam"); }
 
+    // Section 145: GAMEDATA.DAT; false: missing. The two pickup sounds.
+    bool LoadGameData(const std::string& dat);
+    void PickupGun();     // 0x4ab8c0
+    void PickupHealth();  // 0x4a81d0
+
     int started = 0, dropped = 0;  // for the log
 
     ~CarSounds() { Clear(); SetDevice(nullptr); }
@@ -100,14 +113,16 @@ private:
         Voice siren;         // +0x1fc
         float volume = 0;    // the record's share
     };
-    struct Sample { int bank, index; uint32_t rate; std::vector<uint8_t> pcm; IDirectSoundBuffer* master = nullptr; };
+    struct Sample { int bank, index; bool flat; uint32_t rate; std::vector<uint8_t> pcm; IDirectSoundBuffer* master = nullptr; };
+    struct Flat { int8_t bank = -1, index = -1, percent = 0; Voice voice; };  // a sound without a place
 
     void Door(const void* key, int at, const char* what);
     // 0x5971a0 + 0x496410: the record's sound at +at on a voice; false: none
     bool Start(Slot& slot, Voice& voice, int at, const char* what);
     void Refresh(const std::vector<CarSoundCar>& cars);
     void Listener();
-    IDirectSoundBuffer* MasterOf(int bank, int index, uint32_t& rate);
+    void StartFlat(Flat& f, const char* what);
+    IDirectSoundBuffer* MasterOf(int bank, int index, bool flat, uint32_t& rate);
     void ReleaseSamples();
 
     std::vector<Record> records_;
@@ -117,6 +132,7 @@ private:
     float camera_[16] = {}, listen_[16] = {}, camPrev_[3] = {}, camVel_[3] = {}, listenVel_[3] = {};
     bool haveCamera_ = false;
     std::vector<Sample> samples_;
+    Flat gun_, health_;  // [0x8ac478] +0x51c, [0x8ac46c] +0x64
     IDirectSound8* ds_ = nullptr;
     IDirectSoundBuffer* primary_ = nullptr;
     IDirectSound3DListener* listener_ = nullptr;

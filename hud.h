@@ -28,8 +28,9 @@
 // stops, or by the panel's pulse (+0x60, +0.018 a frame, wrapping at 2,
 // folded to 0..1) when the upper stop's flag is 1. The felony bar is dull
 // red up to 0.2 (the tick at x 0.1375 marks it) and then throbs red / blue.
-// Group 4 (the top right: the map and mission icons, types 3..10, 23) and
-// the text items are not drawn here.
+// Group 4 (the top right: the icon and the rounds of the gun in his hand,
+// types 3..10, 23) and the text items are not drawn here; the map is in
+// minimap.h.
 #include <d3d9.h>
 #include <string>
 #include <vector>

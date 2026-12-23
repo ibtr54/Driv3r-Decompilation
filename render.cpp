@@ -116,9 +116,12 @@ void SetTextures(ID3DXEffect* fx, IDirect3DTexture9* tex)
     }
 }
 
+}  // namespace
+
 // A texture from a PCMP entry's DDS file, as stored: DXT1 / DXT3 / DXT5 or
-// 32-bit (A8R8G8B8 / X8R8G8B8), all its mip levels. How the game creates
-// its textures was not traced.
+// 32-bit (A8R8G8B8 / X8R8G8B8). Like the game (0x5c99f0, section 146):
+// D3DXCreateTextureFromFileInMemoryEx with D3DX_DEFAULT levels, so those the
+// file does not have are made from the last one it has.
 IDirect3DTexture9* CreateDds(IDirect3DDevice9* device, const std::vector<uint8_t>& dds)
 {
     if (dds.size() < 128) return nullptr;
@@ -138,6 +141,15 @@ IDirect3DTexture9* CreateDds(IDirect3DDevice9* device, const std::vector<uint8_t
         return nullptr;
     }
     IDirect3DTexture9* tex = nullptr;
+    // loaded by CityRenderer::Init
+    typedef HRESULT(WINAPI* CreateFn)(LPDIRECT3DDEVICE9, LPCVOID, UINT, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, DWORD,
+                                      DWORD, D3DCOLOR, D3DXIMAGE_INFO*, PALETTEENTRY*, LPDIRECT3DTEXTURE9*);
+    const HMODULE d3dx = GetModuleHandleA("d3dx9_43.dll");
+    const auto create = d3dx ? reinterpret_cast<CreateFn>(GetProcAddress(d3dx, "D3DXCreateTextureFromFileInMemoryEx")) : nullptr;
+    if (create && SUCCEEDED(create(device, dds.data(), UINT(dds.size()), width, height, D3DX_DEFAULT, 0, D3DFMT_FROM_FILE,
+                                   D3DPOOL_MANAGED, D3DX_DEFAULT, D3DX_DEFAULT, 0, nullptr, nullptr, &tex)))
+        return tex;
+    tex = nullptr;  // else the levels it has
     if (FAILED(device->CreateTexture(width, height, levels, 0, fmt, D3DPOOL_MANAGED, &tex, nullptr))) return nullptr;
     size_t off = 128;
     for (UINT l = 0; l < levels; ++l) {
@@ -153,6 +165,8 @@ IDirect3DTexture9* CreateDds(IDirect3DDevice9* device, const std::vector<uint8_t
     }
     return tex;
 }
+
+namespace {
 
 // Render-state presets. A pair is (D3DRENDERSTATETYPE or D3DSAMPLERSTATETYPE,
 // value).

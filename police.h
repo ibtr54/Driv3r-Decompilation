@@ -124,6 +124,7 @@ public:
     float Felony() const { return felony_; }  // +0x18, 0..1 (the HUD's bar)
     bool Chased() const { return chased_; }   // +0x33, a car after him (the watch of kind 9)
     bool Seen() const { return seen_; }       // +0x31
+    bool Wanted() const { return wanted_; }   // +0x1350 (vtbl+0xd4), the map's marks flash
     // Section 128: the gun an officer made now gets (0x438850 on the list at
     // +0x16e8: 1 from 0x4317a5; 0x434230 swaps it for 4 while he is seen,
     // +0x2640, and back).

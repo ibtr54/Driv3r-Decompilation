@@ -31,6 +31,61 @@ bool CarSounds::Load(const std::string& vsb)
     return true;
 }
 
+bool CarSounds::LoadGameData(const std::string& dat)
+{
+    gun_.voice.Stop();
+    health_.voice.Stop();
+    gun_ = Flat(), health_ = Flat();
+    FILE* f = fopen(dat.c_str(), "rb");
+    if (!f) return false;
+    std::vector<uint8_t> d(65536);
+    d.resize(fread(d.data(), 1, d.size(), f));
+    fclose(f);
+    auto u32 = [&d](size_t at) { uint32_t v = 0; if (at + 4 <= d.size()) memcpy(&v, &d[at], 4); return v; };
+    if (u32(0) != 0x47533233) {  // "32SG"
+        if (log) log("Pickup sounds: %s is no GAMEDATA file", dat.c_str());
+        return false;
+    }
+    auto read = [&d](size_t at, Flat& s) {
+        if (at + 3 <= d.size()) s.bank = int8_t(d[at]), s.index = int8_t(d[at + 1]), s.percent = int8_t(d[at + 2]);
+    };
+    if (u32(0x28)) read(u32(0x28), gun_);
+    if (const uint32_t block = u32(0x4c)) read(size_t(block) + u32(size_t(block) + 4), health_);
+    if (log)
+        log("Pickup sounds: gun bank %d sample %d at %d%%, health bank %d sample %d at %d%%", gun_.bank, gun_.index,
+            gun_.percent, health_.bank, health_.index, health_.percent);
+    return true;
+}
+
+void CarSounds::PickupGun()
+{
+    if (!gun_.voice.buffer) StartFlat(gun_, "gun");
+}
+
+void CarSounds::PickupHealth()
+{
+    health_.voice.Stop();
+    StartFlat(health_, "health");
+}
+
+void CarSounds::StartFlat(Flat& f, const char* what)
+{
+    if (f.bank < 0 || f.index < 0 || f.index > 0x1f || !ds_) return;  // 0x596f80
+    const float v = std::min(1.0f, std::max(0.0f, overall_ * effects_ * float(f.percent) * 0.01f));
+    if (v < 1e-4f) return;  // 0x594da0
+    uint32_t rate = 0;
+    IDirectSoundBuffer* master = MasterOf(f.bank, f.index, true, rate);
+    if (!master || FAILED(ds_->DuplicateSoundBuffer(master, &f.voice.buffer))) {
+        f.voice.buffer = nullptr;
+        return;
+    }
+    f.voice.buffer->SetVolume(LONG(std::lround(0.30103 * std::log2(double(v)) * 2000.0)));
+    f.voice.buffer->SetFrequency(rate);
+    f.voice.buffer->Play(0, 0, 0);
+    ++started;
+    if (log && started <= 60) log("Pickup sounds: %s, bank %d sample %d at %d%%", what, f.bank, f.index, f.percent);
+}
+
 void CarSounds::Voice::Stop()
 {
     if (spatial) spatial->Release();
@@ -49,6 +104,8 @@ void CarSounds::Clear()
         s.siren.Stop();
         s = Slot();
     }
+    gun_.voice.Stop();
+    health_.voice.Stop();
     records_.clear();
     refresh_ = 1;
     phase_ = 0;
@@ -66,6 +123,7 @@ void CarSounds::SetDevice(IDirectSound8* ds)
 {
     if (ds == ds_) return;
     for (Slot& s : slots_) s.door.Stop(), s.siren.Stop();
+    gun_.voice.Stop(), health_.voice.Stop();
     ReleaseSamples();
     if (listener_) listener_->Release();
     if (primary_) primary_->Release();
@@ -85,15 +143,15 @@ void CarSounds::SetDevice(IDirectSound8* ds)
 }
 
 // The sample's buffer, made once; every sound is a duplicate of it (0x5959f0).
-IDirectSoundBuffer* CarSounds::MasterOf(int bank, int index, uint32_t& rate)
+IDirectSoundBuffer* CarSounds::MasterOf(int bank, int index, bool flat, uint32_t& rate)
 {
     for (Sample& s : samples_)
-        if (s.bank == bank && s.index == index) {
+        if (s.bank == bank && s.index == index && s.flat == flat) {
             rate = s.rate;
             return s.master;
         }
     Sample s;
-    s.bank = bank, s.index = index, s.rate = 0;
+    s.bank = bank, s.index = index, s.flat = flat, s.rate = 0;
     if (sample && ds_ && sample(bank, index, s.pcm, s.rate) && !s.pcm.empty() && s.rate) {
         WAVEFORMATEX wf = {};
         wf.wFormatTag = WAVE_FORMAT_PCM;
@@ -108,6 +166,7 @@ IDirectSoundBuffer* CarSounds::MasterOf(int bank, int index, uint32_t& rate)
         desc.dwBufferBytes = DWORD(s.pcm.size() & ~size_t(1));
         desc.lpwfxFormat = &wf;
         desc.guid3DAlgorithm = DS3DALG_DEFAULT;
+        if (flat) desc.dwFlags &= ~DWORD(DSBCAPS_CTRL3D);
         if (SUCCEEDED(ds_->CreateSoundBuffer(&desc, &s.master, nullptr))) {
             void* p = nullptr;
             DWORD n = 0;
@@ -161,7 +220,7 @@ bool CarSounds::Start(Slot& slot, Voice& voice, int at, const char* what)
     float v = std::min(1.0f, std::max(0.0f, overall_ * effects_ * float(percent) * 0.01f));
     if (v < 1e-4f) return false;  // 0x594da0: [0x78e914]
     uint32_t rate = 0;
-    IDirectSoundBuffer* master = MasterOf(bank, index, rate);
+    IDirectSoundBuffer* master = MasterOf(bank, index, false, rate);
     if (!master) return false;
     IDirectSoundBuffer* b = nullptr;
     if (FAILED(ds_->DuplicateSoundBuffer(master, &b))) return false;
@@ -285,6 +344,11 @@ void CarSounds::Tick(const float camera[16], const std::vector<CarSoundCar>& car
     if (--refresh_ == 0) {
         Refresh(cars);
         refresh_ = 20;
+    }
+    // the pickups' sounds: the handle is emptied at the end (0x4a9a40)
+    for (Flat* f : { &gun_, &health_ }) {
+        DWORD status = 0;
+        if (f->voice.buffer && (FAILED(f->voice.buffer->GetStatus(&status)) || !(status & DSBSTATUS_PLAYING))) f->voice.Stop();
     }
     // 0x594da0 per sound: follow the car, stop beyond 100 m or at the end
     for (Slot& s : slots_)
