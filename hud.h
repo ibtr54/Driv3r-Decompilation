@@ -1,5 +1,6 @@
 #pragma once
-// The in-car HUD's bars (BOOT_TO_MENU.md section 120).
+// The HUD's bars, the gun's icon and its rounds (BOOT_TO_MENU.md sections 120
+// and 148).
 //
 // The HUD object is [0x8ac4c8] (getter 0x45b7f0). Its layout is loaded by
 // 0x53aec0 at the level start (0x44b52c): OVERLAYS\TAKE_A_RIDE.BIN for a
@@ -28,8 +29,14 @@
 // stops, or by the panel's pulse (+0x60, +0.018 a frame, wrapping at 2,
 // folded to 0..1) when the upper stop's flag is 1. The felony bar is dull
 // red up to 0.2 (the tick at x 0.1375 marks it) and then throbs red / blue.
-// Group 4 (the top right: the icon and the rounds of the gun in his hand,
-// types 3..10, 23) and the text items are not drawn here; the map is in
+// Group 4 (the top right) is the gun he has chosen: the character's +0x1638
+// (vtbl+0x1f0), not the one in his hand (+0x1634), so it also shows in a car
+// and with the gun put away. Panel +0x38 its type (-1 none), +0x3c the rounds
+// loaded, +0x40 the spare ones, +0x48 endless (vtbl+0x38 / +0x2c / +0x30 /
+// +0x44), sampled with the bars. Types 3..10 and 23 are the icons, each shown
+// for one type of gun; type 14 the rounds ("%d/%d", text 6 of OVERLAYS.TXT),
+// type 26 those of an endless gun ("%d/-", text 9): the caller draws them
+// (Rounds, screentext.h). The other text items are not drawn; the map is in
 // minimap.h.
 #include <d3d9.h>
 #include <string>
@@ -42,18 +49,27 @@ public:
     // gameDir: the game's folder. Textures are made on the device.
     bool Load(IDirect3DDevice9* device, const std::string& gameDir);
     void Release();
-    struct Values { float health = 1, felony = 0, damage = 0; };
+    struct Values
+    {
+        float health = 1, felony = 0, damage = 0;
+        int gun = -1, loaded = 0, spare = 0;  // the gun chosen
+        bool endless = false;
+    };
     // One frame, after the scene (inside BeginScene / EndScene). Leaves the
     // fixed pipeline's states changed: the caller's state caches must forget.
     void Draw(IDirect3DDevice9* device, const Values& v, float dt);
+    // The rounds' text as last sampled: its id in OVERLAYS.TXT, the box
+    // (fractions of the screen), scale and alignment. False: no gun.
+    struct Text { int id, loaded, spare, align; float x, y, width, scale; };
+    bool Rounds(Text& out) const;
     std::string report;
 
 private:
     struct Element
     {
-        int kind, group, sprite, type;
+        int kind, group, sprite, type, align, text;
         bool shown;
-        float x, y, w, h, uv[4];
+        float x, y, w, h, scale, uv[4];
     };
     std::vector<Element> elements_;
     std::vector<IDirect3DTexture9*> textures_;

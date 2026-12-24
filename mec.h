@@ -74,6 +74,10 @@ public:
     float Width(const std::wstring& s, float sx) const;
     void Draw(Canvas& c, const std::wstring& s, float x, float y, float sx, float sy,
               const float rgba[4]) const;
+    // The same glyphs as rectangles of the pages' textures (0x575410).
+    struct Quad { int page; float x, y, w, h, u0, v0, u1, v1; };
+    void Quads(const std::wstring& s, float x, float y, float sx, float sy, std::vector<Quad>& out) const;
+    const std::vector<Texture>& Pages() const { return pages_; }
     bool Loaded() const { return !pages_.empty(); }
     // FBNK +6: line pitch, +8: offset from the top of a cell to the top of
     // the capitals (both matched against the original's subtitles).

@@ -3827,16 +3827,20 @@ public:
         bars.health = foot_.health;
         bars.felony = police_.Felony();
         bars.damage = std::max(0.0f, std::min(1.0f, Mine().damage.total));
+        if (footOn_ && (bars.gun = foot_.Chosen()) >= 0) {
+            const OnFoot::Gun& held = foot_.guns[bars.gun];
+            bars.loaded = held.loaded, bars.spare = held.ammo, bars.endless = bars.gun == 0;
+        }
         bool ok = view_.Frame(D3DCOLOR_XRGB(0, 0, 0), [&](IDirect3DDevice9* device) {
             city_.Draw(vp, eye, back, fov, aspect);
             hud_.Draw(device, bars, picture ? 0.0f : dt);
             if (picture) {  // 0xBF: the frame without the map
-                text_.Draw(device, g.font, ScriptText());
+                text_.Draw(device, g.font, ViewText(), g.filter);
                 if (!map_.TakePicture(device)) Log("Pause: no picture of the frame");
                 map_.Draw(device, float(carClock_ * 120.0));
             } else {
                 map_.Draw(device, float(carClock_ * 120.0));
-                text_.Draw(device, g.font, ScriptText());
+                text_.Draw(device, g.font, ViewText(), g.filter);
             }
             city_.ForgetStates();
         });
@@ -5704,7 +5708,7 @@ private:
             return number == 7 || g_profile.Flag(0x1ab) || g_profile.Flag(0x1b2 + number);
         return g_profile.Flag(0x1a1) || g_profile.Flag(0x1c1 + number);  // 0x48562f
     }
-    TextTable missionText_;
+    TextTable missionText_, hudText_;
     bool missionEnd_ = false;
     RideMusic music_;
     // 0x47e4b2: once the level is loaded, node 0 on.
@@ -5835,8 +5839,8 @@ private:
         pl.give = [](void* user, int gun, int clips) {  // 0x4bcbd0 -> 0x4cdcc0
             OnFoot::Gun& held = static_cast<MissionScreen*>(user)->foot_.guns[gun];
             const int clip = GunInfo(gun).clip;
-            if (held.owned) held.ammo += clips * clip;  // 0x4d58b0
-            else held = { clip, clips * clip, 0, true };  // 0x4d5830: a full clip loaded
+            if (held.owned) held.ammo += gun ? clips * clip : 0;  // 0x4d58b0: nothing for the endless one
+            else held = { clip, gun ? clips * clip : 999, 0, true };  // 0x4d5830: a full clip loaded
         };
         for (const Pickups::Event& e : pickups_.Tick(pl)) {
             if (e.kind == 20) carSounds_.PickupHealth();
@@ -5890,6 +5894,7 @@ private:
         };
         char txt[48];
         snprintf(txt, sizeof(txt), "Lang:Missions\\Mission%.2d.txt", mission);  // 0x781398
+        hudText_ = LoadTxt(g.gameDir + "\\" + g.Resolve("LANG:TEXT\\OVERLAYS.TXT"));  // 0x53f8f0
         missionText_ = LoadTxt(g.gameDir + "\\" + g.Resolve(txt));
         Log("Mission script %s: %zu nodes, %zu actors, %zu wires, %zu strings, %zu counters, %zu sound banks", path,
             script_.nodes.size(), script_.actors.size(), script_.Wires(), script_.strings.size(), script_.counters.size(),
@@ -5946,6 +5951,27 @@ private:
     std::vector<MiniMap::Mark> mapMarks_;  // the police units (0x43a4f0), by StepPolice
     static constexpr const char* kMapFile[3] = { "OVERLAYS\\Miami.MAP", "OVERLAYS\\Nice.MAP", "OVERLAYS\\Istanbul.MAP" };
     ScreenText text_;              // the script's messages (screentext.h)
+
+    // The HUD's rounds (hud.h) and the script's texts.
+    std::vector<ScreenText::Item> ViewText() const
+    {
+        std::vector<ScreenText::Item> items = ScriptText();
+        Hud::Text r;
+        const auto t = hud_.Rounds(r) ? hudText_.find(r.id) : hudText_.end();
+        if (t != hudText_.end()) {
+            ScreenText::Item it;
+            const int n[2] = { r.loaded, r.spare };
+            it.text = t->second;
+            size_t at = 0;
+            for (int v : n) {
+                if ((at = it.text.find(L"%d", at)) == std::wstring::npos) break;
+                it.text.replace(at, 2, std::to_wstring(v));
+            }
+            it.x = r.x, it.y = r.y, it.width = r.width, it.scale = r.scale, it.align = r.align;
+            items.push_back(it);
+        }
+        return items;
+    }
 
     // What 0x45c690 (the result's message) and 0x471520 (the timed
     // messages' draw, [0x8ac2c8] +4 vtbl+4) put on screen, as the blocks of

@@ -446,6 +446,13 @@ float Font::Width(const std::wstring& s, float sx) const
 void Font::Draw(Canvas& cv, const std::wstring& s, float x, float y, float sx, float sy,
                 const float rgba[4]) const
 {
+    std::vector<Quad> quads;
+    Quads(s, x, y, sx, sy, quads);
+    for (const Quad& q : quads) cv.Draw(pages_[q.page], q.u0, q.v0, q.u1, q.v1, q.x, q.y, q.w, q.h, rgba);
+}
+
+void Font::Quads(const std::wstring& s, float x, float y, float sx, float sy, std::vector<Quad>& out) const
+{
     float pen = x;
     wchar_t prev = 0;
     for (wchar_t c : s) {
@@ -455,8 +462,8 @@ void Font::Draw(Canvas& cv, const std::wstring& s, float x, float y, float sx, f
         if (prev) pen -= Kern(prev, c) * sx;
         if (g.page < int(pages_.size())) {
             const Texture& t = pages_[g.page];
-            cv.Draw(t, float(g.x) / t.w, float(g.y) / t.h, float(g.x + g.w) / t.w, float(g.y + g.h) / t.h,
-                    pen + g.bear * sx, y + g.yoff * sy, g.w * sx, g.h * sy, rgba);
+            out.push_back({ g.page, pen + g.bear * sx, y + g.yoff * sy, g.w * sx, g.h * sy, float(g.x) / t.w,
+                            float(g.y) / t.h, float(g.x + g.w) / t.w, float(g.y + g.h) / t.h });
         }
         pen += (g.w + g.bear) * sx;
         prev = c;

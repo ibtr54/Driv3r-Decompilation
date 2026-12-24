@@ -34,6 +34,23 @@ void Colour(const Stop* s, float v, float pulse, float out[4])
     for (int c = 0; c < 4; ++c) out[c] = std::max(0.0f, std::min(1.0f, (s[k + 1].c[c] - s[k].c[c]) * t + s[k].c[c]));
 }
 
+// 0x53a650: the type of gun an icon stands for; -1: not an icon.
+int IconGun(int type)
+{
+    switch (type) {
+    case 3: return 0;
+    case 4: return 1;
+    case 5: return 5;
+    case 6: return 3;
+    case 7: return 8;
+    case 8: return 7;
+    case 9: return 6;
+    case 10: return 4;
+    case 23: return 2;
+    }
+    return -1;
+}
+
 D3DCOLOR Pack(const float c[4])
 {
     auto b = [](float f) { return DWORD(f * 255.0f + 0.5f); };
@@ -60,10 +77,15 @@ bool Hud::Load(IDirect3DDevice9* device, const std::string& gameDir)
         e.shown = (d[r] >> 7) != 0;
         e.group = (d[r] >> 3) & 15;
         e.sprite = d[r + 3] >> 3;
-        int16_t type;
+        e.align = d[r + 1];
+        int16_t type, text;
         memcpy(&type, &d[r + 4], 2);
-        e.type = type;
-        e.x = f32(r + 8), e.y = f32(r + 12), e.w = f32(r + 16), e.h = f32(r + 20);
+        memcpy(&text, &d[r + 6], 2);
+        e.type = type, e.text = text;
+        // 0x53a120: the damage bar's tick (type 25) is put out at the start;
+        // only a script node shows it (0x48baf0, its flag 0x80: not ported).
+        if (type == 25) e.shown = false;
+        e.x = f32(r + 8), e.y = f32(r + 12), e.w = f32(r + 16), e.h = f32(r + 20), e.scale = f32(r + 0x18);
         for (int c = 0; c < 4; ++c) e.uv[c] = f32(r + 0x20 + 4 * c);
         elements_.push_back(e);
     }
@@ -97,6 +119,17 @@ void Hud::Release()
         if (t) t->Release();
     textures_.clear();
     elements_.clear();
+}
+
+bool Hud::Rounds(Text& out) const
+{
+    if (shown_.gun < 0) return false;
+    for (const Element& e : elements_)
+        if (e.kind == 2 && e.type == (shown_.endless ? 26 : 14)) {
+            out = { e.text, shown_.loaded, shown_.spare, e.align, e.x, e.y, e.w / 640.0f, e.scale };
+            return true;
+        }
+    return false;
 }
 
 void Hud::Draw(IDirect3DDevice9* device, const Values& v, float dt)
@@ -152,8 +185,9 @@ void Hud::Draw(IDirect3DDevice9* device, const Values& v, float dt)
     device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
     struct V { float x, y, z, rhw; D3DCOLOR c; float u, v; };
     for (const Element& e : elements_) {
-        // Rows 1..3 (groups 1, 2, 3): the damage, health and felony bars.
-        if (e.kind != 1 || !e.shown || e.group < 1 || e.group > 3) continue;
+        // Groups 1, 2, 3: the damage, health and felony bars; 4: the gun.
+        if (e.kind != 1 || !e.shown || e.group < 1 || e.group > 4) continue;
+        if (e.group == 4 && (shown_.gun < 0 || IconGun(e.type) != shown_.gun)) continue;
         if (e.sprite >= int(textures_.size()) || !textures_[e.sprite]) continue;
         float colour[4] = { 1, 1, 1, 1 }, w = e.w;
         if (e.type == 0 || e.type == 1 || e.type == 2) {

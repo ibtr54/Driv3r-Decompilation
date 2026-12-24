@@ -975,7 +975,7 @@ int Pedestrians::Fight(Pedestrian& p, const PedPlayer& player)
         if (p.shotWait <= 0 && p.burst > 0 && armed) {
             if (cl) cl = LineOfFire(p, player);
             Shoot(p, cl);
-            p.shotWait = int(60.0f / float(GunInfo(p.gun).maxAmmo) * 120.0f);
+            p.shotWait = int(60.0f / float(GunInfo(p.gun).rate) * 120.0f);
         }
         near = police && p.burst > 0 && d2 < 400.0f;
     }

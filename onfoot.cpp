@@ -348,12 +348,33 @@ bool OnFoot::Init(const std::vector<uint8_t>& dam, const std::vector<uint8_t>& b
 
 void OnFoot::GiveAllGuns()
 {
-    for (int i = 0; i < kGuns; ++i) guns[i] = { kGunTable[i].clip, kGunTable[i].maxAmmo, 0, true };
+    for (int i = 0; i < kGuns; ++i) guns[i] = { kGunTable[i].clip, i ? 5 * kGunTable[i].clip : 999, 0, true };
+    // 0x4ce020: from the list's end (it is in the order of the types) the
+    // first one that can be used and is not the grenade launcher.
+    for (int i = kGuns - 1; i >= 0; --i)
+        if (i != 8 && Usable(i)) {
+            lastGun_ = i;
+            break;
+        }
+}
+
+// 0x4ce120 with the character's flags 6: it can fire (0x4d5900) or be
+// reloaded (0x4d5930).
+bool OnFoot::Usable(int type) const
+{
+    const Gun& g = guns[type];
+    return g.owned && ((g.loaded && !g.cooldown) || (g.ammo && g.loaded != kGunTable[type].clip));
+}
+
+int OnFoot::Chosen() const
+{
+    const int type = switch_ == 1 && target_ >= 0 ? target_ : gun >= 0 ? gun : lastGun_;
+    return type >= 0 && guns[type].owned ? type : -1;
 }
 
 void OnFoot::DropGun()
 {
-    if (gun >= 0) lastGun_ = gun;
+    if (Chosen() >= 0) lastGun_ = Chosen();
     gun = -1;
     switch_ = 0;
     aimTicks_ = 0;
@@ -768,7 +789,7 @@ void OnFoot::GunTick(const FootInput& in)
         } else if (toggle) {
             for (int i = 1; i <= kGuns; ++i) {
                 const int next = ((gun >= 0 ? gun : lastGun_) + i) % kGuns;
-                if (!guns[next].owned || next == gun) continue;
+                if (!Usable(next) || next == gun) continue;  // 0x4cdf90
                 reachIn(next);
                 break;
             }

@@ -34,15 +34,15 @@ std::vector<std::wstring> Wrap(const Font& font, const std::wstring& s, float wi
     return lines;
 }
 
-void Layout(const Font& font, const ScreenText::Item& it, Canvas& cv)
+// 0x574cd0 / 0x575300: the lines' glyphs in pixels of 640 x 480.
+void Layout(const Font& font, const ScreenText::Item& it, std::vector<Font::Quad>& out)
 {
-    static const float kWhite[4] = { 1, 1, 1, 1 };
-    const float boxX = it.x * kW, boxW = it.width * kW, pitch = font.LinePitch() * it.scale;
+    const float boxX = float(int(it.x * kW)), boxW = float(int(it.width * kW)), pitch = font.LinePitch() * it.scale;
     const auto lines = Wrap(font, it.text, boxW, it.scale);
-    float y = it.y * kH - (it.bottom ? pitch * lines.size() : 0.0f);
+    float y = it.y * kH - (it.bottom ? pitch * lines.size() : 0.0f) - font.TopOffset() * it.scale;
     for (const auto& l : lines) {
-        const float x = it.align == 2 ? boxX + (boxW - font.Width(l, it.scale)) * 0.5f : boxX;
-        font.Draw(cv, l, x, y, it.scale, it.scale, kWhite);
+        const float room = boxW - font.Width(l, it.scale);
+        font.Quads(l, boxX + (it.align == 1 ? room : it.align == 2 ? room * 0.5f : 0.0f), y, it.scale, it.scale, out);
         y += pitch;
     }
 }
@@ -51,16 +51,11 @@ void Layout(const Font& font, const ScreenText::Item& it, Canvas& cv)
 
 void ScreenText::Release()
 {
-    for (auto& c : cache_)
-        if (c.tex) c.tex->Release();
-    cache_.clear();
+    for (IDirect3DTexture9* p : pages_)
+        if (p) p->Release();
+    pages_.clear();
     if (menu_) menu_->Release();
     menu_ = nullptr;
-}
-
-IDirect3DTexture9* ScreenText::Make(IDirect3DDevice9* device, const Font& font, const Item& it)
-{
-    return Paint(device, [&](Canvas& cv) { Layout(font, it, cv); });
 }
 
 IDirect3DTexture9* ScreenText::Paint(IDirect3DDevice9* device, const std::function<void(Canvas&)>& paint)
@@ -141,33 +136,54 @@ void ScreenText::Whole(IDirect3DDevice9* device, IDirect3DTexture9* tex, float a
     device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(V));
 }
 
-void ScreenText::Draw(IDirect3DDevice9* device, const Font& font, const std::vector<Item>& items)
+void ScreenText::Draw(IDirect3DDevice9* device, const Font& font, const std::vector<Item>& items, int filter)
 {
-    ++frame_;
     if (items.empty() || !font.Loaded()) return;
-    States(device);
-    for (const Item& it : items) {
-        wchar_t key[96];
-        swprintf(key, 96, L"|%.3f|%.3f|%.3f|%.3f|%d|%d", it.x, it.y, it.width, it.scale, it.align, int(it.bottom));
-        const std::wstring k = it.text + key;
-        Cached* c = nullptr;
-        for (auto& e : cache_)
-            if (e.key == k) c = &e;
-        if (!c) {
-            if (cache_.size() >= 8) {  // the least recently used goes
-                auto old = std::min_element(cache_.begin(), cache_.end(),
-                                            [](const Cached& a, const Cached& b) { return a.used < b.used; });
-                if (old->tex) old->tex->Release();
-                cache_.erase(old);
+    if (pages_.empty())
+        for (const Texture& t : font.Pages()) {
+            IDirect3DTexture9* tex = nullptr;
+            // with its smaller levels: text below full size is drawn from them
+            if (!t.px.empty())
+                device->CreateTexture(t.w, t.h, UINT(1 + t.mips.size()), 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr);
+            for (size_t m = 0; tex && m <= t.mips.size(); ++m) {
+                const int w = m ? t.mips[m - 1].w : t.w, h = m ? t.mips[m - 1].h : t.h;
+                const std::vector<uint32_t>& px = m ? t.mips[m - 1].px : t.px;
+                D3DLOCKED_RECT lr;
+                if (FAILED(tex->LockRect(UINT(m), &lr, nullptr, 0))) continue;
+                for (int y = 0; y < h; ++y)
+                    memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, &px[size_t(y) * w], size_t(w) * 4);
+                tex->UnlockRect(UINT(m));
             }
-            cache_.push_back({ k, Make(device, font, it), frame_ });
-            c = &cache_.back();
+            pages_.push_back(tex);
         }
-        c->used = frame_;
-        if (!c->tex) continue;
-        Whole(device, c->tex, it.alpha);
+    States(device);
+    // 0x5c9710: 0 point, 1 bilinear with the nearest level, 2 both blended
+    if (!filter) {
+        device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    }
+    device->SetSamplerState(0, D3DSAMP_MIPFILTER, filter == 2 ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+    D3DVIEWPORT9 vp;
+    device->GetViewport(&vp);
+    struct V { float x, y, z, w; DWORD c; float u, v; };
+    std::vector<Font::Quad> quads;
+    for (const Item& it : items) {
+        quads.clear();
+        Layout(font, it, quads);
+        const DWORD c = D3DCOLOR_ARGB(int((std::max)(0.0f, (std::min)(1.0f, it.alpha)) * 255), 255, 255, 255);
+        for (const Font::Quad& q : quads) {
+            if (q.page >= int(pages_.size()) || !pages_[q.page]) continue;
+            // 0x57e2b0, as the HUD's sprites: a nudge left and up
+            const float x0 = float(vp.X) + (q.x / kW - 0.00025f) * vp.Width, x1 = x0 + q.w / kW * vp.Width;
+            const float y0 = float(vp.Y) + (q.y / kH - 0.0005f) * vp.Height, y1 = y0 + q.h / kH * vp.Height;
+            const V v[4] = { { x0, y0, 0, 1, c, q.u0, q.v0 }, { x1, y0, 0, 1, c, q.u1, q.v0 },
+                             { x0, y1, 0, 1, c, q.u0, q.v1 }, { x1, y1, 0, 1, c, q.u1, q.v1 } };
+            device->SetTexture(0, pages_[q.page]);
+            device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(V));
+        }
     }
     device->SetTexture(0, nullptr);
+    device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
 }
 
 void ScreenText::DrawMenu(IDirect3DDevice9* device, const std::function<void(Canvas&)>& paint, bool changed)

@@ -37,7 +37,7 @@
 struct GunType
 {
     int clip;          // +0x04
-    int maxAmmo;       // +0x0c (the gun's +0xc, 0x4d56e0: also the rounds a minute of the officers' fire, 0x41c17a)
+    int rate;          // +0x0c, rounds a minute (the gun's +0xc, 0x4d56e0; the officers' fire, 0x41c17a)
     int carry;         // +0x18: 3 single right, 5 two-hander, 6 rifle, 8 grenade launcher
     int model;         // +0x1c
     float range;       // +0x20, metres
@@ -165,9 +165,13 @@ public:
     struct Gun { int loaded = 0, ammo = 0, cooldown = 0; bool owned = false; };
     Gun guns[kGuns];
     int gun = -1;                    // in the hand
-    // Every type with its full ammunition (program addition; the game gives
-    // them through the missions and pickups).
+    // 0x4c5f80, a ride's start (levels 0x4d..0x54): gun 0, endless, and five
+    // spare clips with every other type (the game: with those the profile has
+    // found; here all of them); then the one to choose, 0x4ce020.
     void GiveAllGuns();
+    // The gun chosen (the character's +0x1638): in the hand, on its way there,
+    // or the one a draw would take. -1: none.
+    int Chosen() const;
     // 0x41c320's arrest (section 131): the action GetArrested (0xac, queued
     // by 0x41a960 for the target; eAct_GetArrested = male_arrested,
     // eAnimFlag_Overlay; priority 0 in 0x7a1688) over the body; a draw or
@@ -213,6 +217,7 @@ private:
     const char* Carry() const;
     void BarrelPitch(const char* set, bool crouched, float out[5]) const;
     void DropGun();
+    bool Usable(int type) const;  // 0x4ce120
 
     bool ready_ = false;
     CharacterFile file_;
