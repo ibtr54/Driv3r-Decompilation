@@ -1125,6 +1125,8 @@ void OnFoot::Commit()
     Mul(now_.gunWorld, now_.world, now_.gunWorld);
     memcpy(now_.pos, pos, sizeof(now_.pos));
     now_.pitch = pitch, now_.heading = heading;
+    for (int k = 0; k < 3; ++k)  // bone 0, the pelvis, in the world
+        now_.hip[k] = bones[12] * now_.world[k] + bones[13] * now_.world[4 + k] + bones[14] * now_.world[8 + k] + now_.world[12 + k];
     if (before_.skin.size() != now_.skin.size()) before_ = now_;
 }
 

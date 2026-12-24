@@ -112,6 +112,7 @@
     <ClCompile Include="physics.cpp" />
     <ClCompile Include="carsim.cpp" />
     <ClCompile Include="camera.cpp" />
+    <ClCompile Include="scriptcamera.cpp" />
     <ClCompile Include="articulated.cpp" />
     <ClCompile Include="panels.cpp" />
     <ClCompile Include="damage.cpp" />
@@ -155,6 +156,7 @@
     <ClInclude Include="physics.h" />
     <ClInclude Include="carsim.h" />
     <ClInclude Include="camera.h" />
+    <ClInclude Include="scriptcamera.h" />
     <ClInclude Include="articulated.h" />
     <ClInclude Include="panels.h" />
     <ClInclude Include="damage.h" />

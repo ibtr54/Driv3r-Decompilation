@@ -282,6 +282,10 @@ private:
     bool showing_ = false;
 
     float swimLine_ = 1.25f;  // the surface above the feet while swimming
-    struct Shown { float world[16]; std::vector<float> skin; float gunWorld[16]; float pos[3]; float pitch, heading; };
+    struct Shown { float world[16]; std::vector<float> skin; float gunWorld[16]; float pos[3]; float pitch, heading; float hip[3]; };
     Shown now_ = {}, before_ = {};
+
+public:
+    // The character's own place (+0x3b0, vtbl+4): his pelvis; also seated.
+    const float* Hip() const { return now_.hip; }
 };

@@ -94,6 +94,9 @@ public:
     // The pause (section 147): 0x596b90 holds every sound, 0x596ca0 lets
     // them go on where they were.
     void Hold(bool on);
+    // The game's slow motion (0x54de10: the manager's +0x98, 0x596670): the
+    // pitch of every sound but the music.
+    void SetPace(float pace);
 
     int started = 0, dropped = 0;  // for the log
 
@@ -105,6 +108,7 @@ private:
     {
         IDirectSoundBuffer* buffer = nullptr;
         IDirectSound3DBuffer* spatial = nullptr;
+        DWORD rate = 0;  // the sample's own
         DWORD held = 0;  // Hold: 1 + the flags to play it with again
         void Stop();
     };
@@ -142,4 +146,5 @@ private:
     IDirectSoundBuffer* primary_ = nullptr;
     IDirectSound3DListener* listener_ = nullptr;
     float overall_ = 1, effects_ = 1;
+    float pace_ = 1;
 };

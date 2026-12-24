@@ -80,7 +80,8 @@ void CarSounds::StartFlat(Flat& f, const char* what)
         return;
     }
     f.voice.buffer->SetVolume(LONG(std::lround(0.30103 * std::log2(double(v)) * 2000.0)));
-    f.voice.buffer->SetFrequency(rate);
+    f.voice.rate = rate;
+    f.voice.buffer->SetFrequency(DWORD(float(rate) * pace_));
     f.voice.buffer->Play(0, 0, 0);
     ++started;
     if (log && started <= 60) log("Pickup sounds: %s, bank %d sample %d at %d%%", what, f.bank, f.index, f.percent);
@@ -110,6 +111,17 @@ void CarSounds::Hold(bool on)
             v.buffer->Play(0, 0, v.held - 1);
             v.held = 0;
         }
+    };
+    for (Slot& s : slots_) one(s.door), one(s.siren);
+    one(gun_.voice), one(health_.voice);
+}
+
+void CarSounds::SetPace(float pace)
+{
+    if (pace == pace_) return;
+    pace_ = pace;
+    auto one = [pace](Voice& v) {
+        if (v.buffer) v.buffer->SetFrequency(DWORD(float(v.rate) * pace));
     };
     for (Slot& s : slots_) one(s.door), one(s.siren);
     one(gun_.voice), one(health_.voice);
@@ -252,7 +264,8 @@ bool CarSounds::Start(Slot& slot, Voice& voice, int at, const char* what)
         s->SetVelocity(slot.vel[0], slot.vel[1], slot.vel[2], DS3D_DEFERRED);
     }
     b->SetVolume(v < 1e-5f ? -10000 : LONG(std::lround(0.30103 * std::log2(double(v)) * 2000.0)));
-    b->SetFrequency(rate);  // pitch 1
+    voice.rate = rate;
+    b->SetFrequency(DWORD(float(rate) * pace_));  // pitch 1
     if (listener_) listener_->CommitDeferredSettings();
     b->Play(0, 0, loop ? DSBPLAY_LOOPING : 0);
     ++started;

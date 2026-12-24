@@ -165,6 +165,18 @@ public:
     // music from now on: pMusicType 1 the usual, 2 the chase's, 3 a
     // cutscene's, anything else none (0x4abd90, ridemusic.h).
     std::function<void(int type)> music;
+    // Section 151, type 0xe (vtable 0x783fa0, On 0x486130): a camera on an
+    // actor. type 13 the thrill camera (scriptcamera.h). It stays when the
+    // node goes off; the scene's end takes it away. False: not ported.
+    struct CameraShot { int actor, type; float zoom, blur, speed; };
+    std::function<bool(const CameraShot& c)> camera;
+    // Type 0x64 (vtable 0x784444, On 0x48a710, Off 0x48a970): a scene begins
+    // or ends: "igcs_enter" (black bars, the HUD hidden), no controls. empty:
+    // the streets are cleared (pDisableCivs).
+    std::function<void(bool on, bool empty)> scene;
+    // Type 0x87 (vtable 0x784524, On 0x48baf0): the parts of the HUD shown
+    // from now on (pElements, 0 none; 0x20 the map).
+    std::function<void(int elements)> hud;
     void (*log)(const char*, ...) = nullptr;
 
     // An area actor's distance to a point (its object's interface 0xe,
@@ -225,6 +237,9 @@ private:
         float in = -1, out = -1;
         bool again = true, used = false, clear = false;
         bool fireIn = false, fireOut = false, offAfter = false;
+        // type 0xe (Init 0x485fa0): +0x34 pDuration in ticks, +0x30 those
+        // passed; +0x2c is used, flags +0x18
+        int duration = 0, passed = 0;
         // type 0x18 (Init 0x489c80): +0x20 pMessage, +0x1c pPriority, +0x14
         // pTimer, +0x18 pFlags bit 0x10000 (the headline)
         int message = -1, priority = 0;

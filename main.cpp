@@ -37,6 +37,7 @@
 #include "mec.h"
 #include "onfoot.h"
 #include "camera.h"
+#include "scriptcamera.h"
 #include "carsim.h"
 #include "carworld.h"
 #include "collision.h"
@@ -1970,7 +1971,10 @@ public:
         if (s->hover)
             for (int i = 0; i < int(s->items.size()); ++i)
                 if (Hit(s->items[i], m.x, m.y)) SetFocus(*s, i);
-        if (!m.pending) return;
+        // The focus does not stay on a hidden item (state 2): it goes on
+        // downwards (0x469d3c), as on LSD1 without its Load.
+        if (s->items[s->focus].type == EL_BUTTON && s->items[s->focus].state == 2) Press(*s, ACT_DOWN);
+        if (!m.pending || Top() != s) return;
         switch (m.code) {
         case 0:
             // The original loops over all items and selects every hit one;
@@ -2128,11 +2132,12 @@ private:
             // shift reproduced which texel rows the original shows, and it
             // is closer with every filter.)
             float hs = e.sy;
-            float ly = y - g.font.TopOffset() * hs;
             // The text box is kept in whole pixels (int fields read with fild
-            // by the line placement 0x575300), so x and the width are cut
+            // by the line placement 0x575300), so x, y and the width are cut
             // before the alignment (247.9999 -> 247 moved some centred
-            // texts 1 px left in the original).
+            // texts 1 px left in the original; 183.9999 -> 183 puts half of
+            // the rows of TARDGEnd 1 px higher).
+            float ly = float(int(y)) - g.font.TopOffset() * hs;
             float bx = float(int(x)), bw = float(int(w));
             for (const std::wstring& line : WrapText(s, w, e.sx)) {
                 float tw = g.font.Width(line, e.sx);
@@ -2186,14 +2191,17 @@ private:
 
 // ================================================ profiles (GUI\MUMAIN) ====
 // The "memory unit" classes: an emulation of the Xbox save flow on top of
-// the save device 0x8ac2bc (Saves\<folder>\<file>). Three of them belong to
+// the save device 0x8ac2bc (Saves\<folder>\<file>). These belong to
 // the menus:
 //   BOOT     slot 221, global 0x8ac5a8, vtbl 0x78930c (events 0x543090):
 //            run by the title screen after bu_continue;
 //   PROFILES slot 223, global 0x8ac5ac, vtbl 0x7894f0 (events 0x545060):
 //            Options -> Profiles (event LoadSave -> state 0xB2);
 //   REPLAYS  slot 222, global 0x8ac5b0, vtbl 0x7894a8 (events 0x544260):
-//            Options -> Replays (LoadReplay -> state 0xB1).
+//            Options -> Replays (LoadReplay -> state 0xB1);
+//   SAVE     slot 225, global 0x8ac5b4, vtbl 0x789510 (events 0x5462c0):
+//            Save Profile at the end of a ride (state 200): PROFILES without
+//            its Load (0x546ae0).
 // Each has Start / Busy (one step per update) / Finish, a step number and the
 // number of the popup on screen, both kept here with the original values.
 // Popups are MUMAIN screens shown by name (GUI slot 6); popup 4 is the name
@@ -2202,13 +2210,13 @@ private:
 class MemoryUnit
 {
 public:
-    enum Mode { BOOT, PROFILES, REPLAYS };
+    enum Mode { BOOT, PROFILES, REPLAYS, SAVE };
     bool Active() const { return active_; }
     // ReplayData of a replay the user started (LSDok -> mu_continue);
     // empty if none. The front end hands it to the game (0x547e10).
     std::vector<uint8_t> TakeReplay() { std::vector<uint8_t> r; r.swap(replay_); return r; }
 
-    void Start(Mode m)  // 0x5428b0 / 0x544910 / 0x543df0
+    void Start(Mode m)  // 0x5428b0 / 0x544910 / 0x543df0 / 0x545cb0
     {
         mode_ = m;
         replay_.clear();
@@ -2232,7 +2240,7 @@ public:
         offset_ = count_ = op_ = 0;
         step_ = 0;
         active_ = true;
-        Log("Profiles: start (%s), prefix %ls", m == BOOT ? "boot" : m == PROFILES ? "profiles" : "replays", prefix_.c_str());
+        Log("Profiles: start (%s), prefix %ls", m == BOOT ? "boot" : m == PROFILES ? "profiles" : m == REPLAYS ? "replays" : "save", prefix_.c_str());
         Show(0);
     }
 
@@ -2488,7 +2496,7 @@ private:
             } else if (is("mu_continue") || is("mu_cancel")) { step_ = 4; Show(2); }
             break;
         case 2:  // LSD1: Load / Save / Delete / Exit
-            if (is("mu_load") || is("mu_delete") || (is("mu_save") && mode_ != REPLAYS)) {
+            if ((is("mu_load") && mode_ != SAVE) || is("mu_delete") || (is("mu_save") && mode_ != REPLAYS)) {
                 op_ = is("mu_load") ? 1 : is("mu_save") ? 2 : 3;
                 if (op_ == 2 || count_ > 0) { step_ = 5; Show(3); }
                 else { step_ = 3; Show(1); }
@@ -2573,7 +2581,7 @@ private:
             int idx = atoi(s.c_str() + 11) + offset_ - 1;
             return idx >= (op_ == 2 ? Limit() : count_) ? 2 : st;
         }
-        if (is("mustat_load")) return op_ == 1 ? 0 : st;
+        if (is("mustat_load")) return mode_ == SAVE ? 2 : op_ == 1 ? 0 : st;
         if (is("mustat_save")) return op_ == 2 ? 0 : st;
         if (is("mustat_del")) return op_ == 3 ? 0 : st;
         if (is("mustat_pageup")) return offset_ > 0 ? 0 : 2;
@@ -3471,6 +3479,127 @@ private:
     int last_ = 0;
 };
 
+// ================================================ end of a ride ===========
+// State 0xCD (BOOT_TO_MENU.md section 150), read with REA. The level's end
+// (0xBB, 0x54dab0) enters it (0x54c2b0): the HUD off (+0x1a24), the music
+// reset (0x4aacf0), the sounds held (0x596b90); the game stands still behind
+// it. Its child 0xCE (Enter 0x54c520, events 0x54c6c0) shows GUI\Pause's
+// "TARDGEnd" for every level that is no mission; "MissSuccess", "MissFailed"
+// and "LMSuccess" are the missions', which the program cannot play yet.
+// View Replay, Save Replay (state 0xc6) and Film Director have no program
+// counterpart: they are only logged.
+class RideEnd
+{
+public:
+    bool on = false;
+    std::string message;  // for the level: "restart", "frontend"
+
+    void Reset() { on = false, message.clear(); }
+    // passed: the story's phase is 4, "complete" (0x8ac4fc +0x10)
+    void Open(bool passed)
+    {
+        on = true;
+        passed_ = passed;
+        message.clear();
+        menu_.onAction = [this](const std::string& a) { Action(a); };
+        menu_.onStatus = [this](const std::string& s, int st) { return Status(s, st); };
+        menu_.Load("GUI\\Pause");
+        Show();
+    }
+    void Update()
+    {
+        if (g_mu.Active()) {  // state 200, and 0xCE entered again after it
+            if (!g_mu.Update()) Show();
+            return;
+        }
+        MecScreen* s = menu_.Top();
+        const int focus = s ? s->focus : 0;
+        menu_.Update();
+        if (menu_.Top() != s || (s && s->focus != focus)) changed_ = true;
+    }
+    void Draw(IDirect3DDevice9* device, ScreenText& text)
+    {
+        const bool saving = g_mu.Active();
+        text.DrawMenu(device, [&](Canvas& cv) {
+            cv.filter = g.canvas.filter;
+            if (saving) g_mu.Render(nullptr, cv);
+            else menu_.Render(nullptr, cv);
+        }, changed_ || saving);
+        changed_ = false;
+    }
+    void OnKey(WPARAM vk)
+    {
+        changed_ = true;
+        if (g_mu.Active()) g_mu.OnKey(vk);
+        else menu_.OnKey(vk);
+    }
+    void OnKeyPress(int dik)
+    {
+        if (g_mu.Active()) g_mu.OnKeyPress(dik);
+    }
+    void OnMouse(int code, float x, float y)
+    {
+        changed_ = true;
+        if (g_mu.Active()) g_mu.OnMouse(code, x, y);
+        else menu_.OnMouse(code, x, y);
+    }
+
+private:
+    void Show()
+    {
+        question_ = 0;
+        menu_.stack.clear();
+        menu_.PushByName("TARDGEn");
+        changed_ = true;
+    }
+    // 0x54c6c0
+    void Action(const std::string& a)
+    {
+        auto is = [&](const char* s) { return _stricmp(a.c_str(), s) == 0; };
+        if (is("bm_enter_fd")) question_ = 1;
+        else if (is("bm_enter_friends")) question_ = 2;
+        else if (is("bm_enter_quit")) question_ = 3;
+        else if (is("bm_enter_restart")) question_ = 4;
+        else if (is("bm_enter_rply")) question_ = 5;
+        else if (is("bm_dropback")) menu_.Pop();
+        else if (is("mu_saveprofile")) g_mu.Start(MemoryUnit::SAVE);
+        else if (is("mu_savereplay")) Log("End of the ride: Save Replay is not implemented");
+        else if (is("bm_yes")) {
+            // The game saves the profile here by itself for 3 and 4
+            // ([0x8ac5a0] vtbl+0x18); the program does not (section 149).
+            if (question_ == 3) message = "frontend";
+            else if (question_ == 4) message = "restart";
+            else {
+                Log("End of the ride: %s is not implemented", question_ == 5 ? "View Replay" : "Film Director");
+                menu_.Pop();
+            }
+        }
+    }
+    int Status(const std::string& name, int st) const
+    {
+        auto is = [&](const char* s) { return _stricmp(name.c_str(), s) == 0; };
+        const int q = question_;
+        if (is("stat_bmq_tar")) return passed_ ? 0 : 1;
+        if (is("stat_bmq_restart")) return q == 4 ? 0 : 1;
+        if (is("stat_bmq_rply")) return q == 5 ? 0 : 1;
+        if (is("stat_bmq_fd")) return q == 1 ? 0 : 1;
+        if (is("stat_bmq_quit")) return q == 3 ? 0 : 1;
+        if (is("stat_bmq_title1")) return q == 5 ? 0 : q == 1 ? 1 : 2;
+        if (is("stat_bmq_title2")) return q == 4 ? 0 : q == 3 ? 1 : 2;
+        if (is("stat_bmq_title3")) return q == 2 ? 0 : 2;
+        if (is("stat_bmq_title4")) return q == 1 ? 0 : q == 3 ? 1 : 2;
+        // the missions' and the driving games' rows, and the friends'
+        for (const char* s : { "stat_bm_friends", "stat_bmq_friends", "stat_bmq_mission", "stat_bmq_dg", "stat_bmq_msg",
+                               "stat_bmq_lastmission" })
+            if (is(s)) return 2;
+        return st;
+    }
+
+    MecMenu menu_;
+    bool changed_ = false, passed_ = false;
+    int question_ = 0;  // +0x1c
+};
+
 // Gameplay is not implemented. This screen stands for one level (a story
 // mission is played in parts, see StoryNextPart). It starts like the
 // original: state 0xB4 Enter (0x54d680) selects sub-state 0xB6, which shows
@@ -3484,7 +3613,7 @@ private:
 // faster). The keys send
 // the messages gameplay sends to the story sequencer (handler 0x557de0);
 // where gameplay goes after one is decided by state 0xBB (EndOfPart below);
-// the end screens 0xCD / 0xCF are not implemented.
+// a ride then ends in the menu of state 0xCD (RideEnd above).
 class MissionScreen : public Screen
 {
 public:
@@ -3508,6 +3637,8 @@ public:
     void Leave() override
     {
         pause_.Reset();
+        end_.Reset();
+        blur_.Drop();
         MouseLook(false);
         carSounds_.Clear();
         carSounds_.SetDevice(nullptr);
@@ -3523,6 +3654,20 @@ public:
     // "restart" (0xB4 listener 0x54d8e0): the level starts again from 0xB6.
     void Restart() { StartLoading(); }
 
+    // State 0xCD, once the level has ended (EndOfPart); false: a stand-in
+    // level, which has no picture to put the menu on.
+    bool OpenEnd(bool passed)
+    {
+        if (loading_ || !view_.IsOpen()) return false;
+        MouseLook(false);
+        carSounds_.Hold(true);
+        music_.Reset();
+        free_ = false;
+        end_.Open(passed);
+        Log("Level 0x%02x: state 0xCD, the menu at the end", mission);
+        return true;
+    }
+
     void Update() override
     {
         if (missionEnd_) {  // the script's "MissionEnd" (StepScript), outside the ride's own update
@@ -3533,6 +3678,11 @@ public:
         if (pause_.phase != RidePause::OFF) {
             pause_.Update();
             PauseMessage();
+            return;
+        }
+        if (end_.on) {
+            end_.Update();
+            EndMessage();
             return;
         }
         if (!loading_ || !loader_.Done()) return;
@@ -3563,7 +3713,7 @@ public:
             Log("Level 0x%02x: start point %d, vehicle %d (class %d): pose (%.2f, %.2f, %.2f) heading %.4f; "
                 "%s; camera (%.2f, %.3f, %.2f)", mission, rideStart, rideVehicle, VehicleClass(rideVehicle), pose[0],
                 pose[1], pose[2], pose[3], rest, startEye_[0], startEye_[1], startEye_[2]);
-            view_.onLost = [this] { city_.OnLostDevice(), map_.DropPicture(); };
+            view_.onLost = [this] { city_.OnLostDevice(), map_.DropPicture(), blur_.Drop(); };
             view_.onReset = [this] { city_.OnResetDevice(); };
             city_.SetMood(mood_);
             city_.SetShadows(g.Toggle("shadows"));  // settings +0xc8c -> render context +0x148 (0x5483ee)
@@ -3708,6 +3858,8 @@ public:
             police_.log = &::Log;
             police_.Reset(rideCops || mission < 0x4d || mission > 0x54);
             busted_ = false, gestures_ = 0;
+            scene_ = false, hudParts_ = 0xff;
+            shot_.Stop(), sceneBars_.Reset();
             StartScript();
             // The crimes' sources (police.h, BOOT_TO_MENU.md section 120)
             police_.roadAt = [this](const float p[3]) {
@@ -3787,10 +3939,12 @@ public:
         lastFrame_ = now.QuadPart;
         const bool picture = pause_.phase == RidePause::PICTURE;  // the game already stands
         if (pause_.phase != RidePause::OFF && !picture) return PresentPaused(dt);
-        if (!picture) {
-            levelTime_ += dt;
+        if (!picture && !end_.on) {
+            const float pace = shot_.on ? shot_.speed : 1.0f;  // the clock's rate (0x54de10)
+            levelTime_ += dt * pace;
             city_.SetTime(float(levelTime_));
-            StepCar(dt);
+            carSounds_.SetPace(pace);
+            StepCar(dt * pace);
         }
         if (free_) MoveFreeCamera(dt < 0.1f ? dt : 0.1f);
         const float* eye = free_ ? freeEye_ : startEye_;
@@ -3808,17 +3962,26 @@ public:
             foot_.Camera(float(carClock_ * 120.0), followEye, yaw, pitch);
             eye = followEye;
         }
+        const bool shot = !free_ && shot_.on;
+        if (shot) {  // the script's camera (scriptcamera.h)
+            float m[16];
+            shot_.Matrix(float(carClock_ * 120.0), m);
+            for (int k = 0; k < 3; ++k) followEye[k] = m[12 + k];
+            eye = followEye;
+            yaw = std::atan2(-m[8], -m[10]);
+            pitch = std::asin(std::max(-1.0f, std::min(1.0f, -m[9])));
+        }
         memcpy(shownEye_, eye, sizeof(shownEye_));
         shownYaw_ = yaw, shownPitch_ = pitch;
         float at[3] = { eye[0] + std::sin(yaw) * std::cos(pitch), eye[1] + std::sin(pitch),
                         eye[2] + std::cos(yaw) * std::cos(pitch) };
         // Field of view as traced: x scale 1.74654 at all three start points
-        // and in every frame (2 atan(1 / 1.74654) = 1.0388, 59.5 degrees;
-        // the chase cameras set pi / 3 at +0xc4 / +0xcc, 0x567430.., what
-        // makes it 1.0388 is not decoded); aspect of the window (4:3 in the
+        // and in every frame (2 atan(1 / 1.74654) = 1.04, the game's usual
+        // field 0x78ea74, 59.6 degrees; section 151); aspect of the window (4:3 in the
         // trace). The camera's z axis (it looks along -back) goes to the
         // city's culling (0x4e7e30).
         float vp[16], fov = 2.0f * std::atan(1.0f / 1.74654f), aspect = view_.Aspect();
+        if (shot) fov = shot_.Fov(float(carClock_ * 120.0));
         CameraMatrix(eye, at, fov, aspect, vp);
         float back[3] = { -std::sin(yaw) * std::cos(pitch), -std::sin(pitch), -std::cos(yaw) * std::cos(pitch) };
         // The HUD's bars (hud.h): the character's health, the felony, the
@@ -3833,13 +3996,24 @@ public:
         }
         bool ok = view_.Frame(D3DCOLOR_XRGB(0, 0, 0), [&](IDirect3DDevice9* device) {
             city_.Draw(vp, eye, back, fov, aspect);
-            hud_.Draw(device, bars, picture ? 0.0f : dt);
+            // the last frame over this one; not once the game stands (0x539aec)
+            const bool blurred = shot && shot_.blur > 0 && !end_.on && !picture;
+            if (blurred) blur_.Draw(device, shot_.blur);
+            sceneBars_.Draw(device, aspect > 1.5f);
+            if (end_.on) {  // 0xCD: the menu alone over the standing game
+                end_.Draw(device, text_);
+                city_.ForgetStates();
+                return;
+            }
+            if (blurred) blur_.Take(device);
+            else blur_.Drop();
+            if (!scene_ && (hudParts_ & 0x1f)) hud_.Draw(device, bars, picture ? 0.0f : dt);
             if (picture) {  // 0xBF: the frame without the map
                 text_.Draw(device, g.font, ViewText(), g.filter);
                 if (!map_.TakePicture(device)) Log("Pause: no picture of the frame");
-                map_.Draw(device, float(carClock_ * 120.0));
+                if (MapShown()) map_.Draw(device, float(carClock_ * 120.0));
             } else {
-                map_.Draw(device, float(carClock_ * 120.0));
+                if (MapShown()) map_.Draw(device, float(carClock_ * 120.0));
                 text_.Draw(device, g.font, ViewText(), g.filter);
             }
             city_.ForgetStates();
@@ -3892,6 +4066,15 @@ public:
         if (onMessage) onMessage(msg.c_str());
     }
 
+    void EndMessage()
+    {
+        if (end_.message.empty()) return;
+        const std::string msg = end_.message;
+        end_.Reset();
+        Log("End of the ride: %s", msg.c_str());
+        if (onMessage) onMessage(msg.c_str());
+    }
+
     void Render(HDC, Canvas& cv) override
     {
         if (loading_) {
@@ -3920,6 +4103,11 @@ public:
             PauseMessage();
             return;
         }
+        if (end_.on) {
+            end_.OnKey(vk);
+            EndMessage();
+            return;
+        }
         if (vk == VK_ESCAPE && view_.IsOpen()) {  // control 0 (0x54ff50)
             if (!repeat) pause_.Ask();
             return;
@@ -3927,7 +4115,7 @@ public:
         // Controls 0x26 (get out) and 0x2b (get in); the keys of the player's
         // other controls do nothing else while on foot.
         if (!free_ && footOn_ && vk == ControlVk(OnFootNow() ? 0x2b : 0x26)) {
-            if (!repeat) GetInOrOut();
+            if (!repeat && !scene_) GetInOrOut();
             return;
         }
         if (!free_ && OnFootNow() && IsFootControl(UINT(vk))) return;
@@ -3964,9 +4152,17 @@ public:
         if (vk == 0) memset(held_, 0, sizeof(held_)), pause_.ReleaseKeys();
         else if (vk < 256) held_[vk] = false;
     }
-    void OnKeyPress(int dik) override { pause_.OnDik(dik, true); }
+    void OnKeyPress(int dik) override
+    {
+        pause_.OnDik(dik, true);
+        if (end_.on) end_.OnKeyPress(dik);
+    }
     void OnKeyRelease(int dik) override { pause_.OnDik(dik, false); }
-    void OnMouse(int code, float x, float y) override { pause_.OnMouse(code, x, y); }
+    void OnMouse(int code, float x, float y) override
+    {
+        if (end_.on) end_.OnMouse(code, x, y);
+        else pause_.OnMouse(code, x, y);
+    }
 
 private:
     // Free camera (program addition): 20 units / s, 100 with Shift; turns
@@ -4092,7 +4288,7 @@ private:
     {
         auto down = [&](int id) {
             UINT vk = ControlVk(id);
-            return vk && vk < 256 && held_[vk] && InCar();
+            return vk && vk < 256 && held_[vk] && InCar() && !scene_;
         };
         CarDriverKeys keys;
         keys.accelerate = down(0x22);
@@ -4567,7 +4763,9 @@ private:
         auto cat = [](int v) { return std::min(1.0f, std::max(0.0f, v * 0.01f)); };
         carSounds_.SetVolume(g.soundDriver < 0 ? 0.0f : cat(g.vol.overall), cat(g.vol.effects));
         float cam[16];
-        if (Riding() && !OnFootNow()) {
+        if (shot_.on) {
+            shot_.Matrix(1.0f, cam);
+        } else if (Riding() && !OnFootNow()) {
             chase_.Matrix(1.0f, cam);
         } else {
             float eye[3] = { startEye_[0], startEye_[1], startEye_[2] }, yaw = startYaw_, pitch = startPitch_;
@@ -5296,7 +5494,7 @@ private:
             return;
         }
         FootInput in;
-        if (!free_) {
+        if (!free_ && !scene_) {
             auto axis = [&](int id) { return (FootKey(AxisVk(id, 1)) ? 1.0f : 0.0f) - (FootKey(AxisVk(id, 0)) ? 1.0f : 0.0f); };
             in.move = axis(0x29);
             in.strafe = axis(0x2a);
@@ -5794,6 +5992,9 @@ private:
             return pickups_.Activate(actor, on) || characters_.Activate(actor, on, peds_) ||
                    vehicles_.Activate(actor, on, traffic_);
         };
+        engine_.camera = [this](const ScriptEngine::CameraShot& c) { return StartShot(c); };
+        engine_.scene = [this](bool on, bool empty) { SetScene(on, empty); };
+        engine_.hud = [this](int elements) { hudParts_ = elements; };
         engine_.found = [this](int kind, int number, bool set) { return Found(kind, number, set); };
         // Type 0x68 (section 141): 0x415af0, the densities, 0x47e770.
         engine_.music = [this](int type) { music_.Request(type); };
@@ -5838,9 +6039,61 @@ private:
         const bool car = Riding() && !p.onFoot && !(footOn_ && foot_.State() == OnFoot::Where::Entering);
         for (int k = 0; k < 3; ++k) pos[k] = car ? Mine().body.pos[k] : p.foot[k];
     }
+    // The script's scene (section 151, scriptcamera.h).
+    ThrillCamera shot_;
+    SceneBars sceneBars_;
+    MotionBlur blur_;
+    bool scene_ = false;      // between "igcs_enter" and "igcs_leave"
+    int hudParts_ = 0xff;     // the type 0x87's pElements
+    bool MapShown() const { return !scene_ && (hudParts_ & 0x20); }
+    // What the camera looks at (its +0x94): he himself on foot, else the
+    // vehicle he sits in.
+    bool ShotTarget(float at[3])
+    {
+        const bool car = Riding() && !OnFootNow();
+        for (int k = 0; k < 3; ++k) at[k] = car ? Mine().body.pos[k] : foot_.Hip()[k];
+        return car;
+    }
+    bool StartShot(const ScriptEngine::CameraShot& c)
+    {
+        if (c.type != 13 || !footOn_ || c.actor < 0 || size_t(c.actor) >= script_.actors.size()) return false;
+        const auto* role = MissionScript::Find(script_.actors[c.actor].props, "pRole");
+        if (!role || role->Int() != 1) return false;  // another's camera
+        float at[3], forward[3] = { std::sin(foot_.heading), 0, std::cos(foot_.heading) }, velocity[3] = {};
+        float distance = 8;
+        if (ShotTarget(at)) {
+            const RigidBody& b = Mine().body;
+            for (int k = 0; k < 3; ++k) forward[k] = b.matrix[2][k], velocity[k] = b.vel[k];
+            distance = chase_.distance * 6.0f;
+        }
+        shot_.zoom = c.zoom, shot_.blur = c.blur, shot_.speed = c.speed;
+        shot_.Start(at, forward, velocity, distance, &collision_, &loader_.City().ground, loader_.City().water.height);
+        const float* e = shot_.Eye();
+        Log("Script camera: eye (%.2f %.2f %.2f) on (%.2f %.2f %.2f), %.2f m of %.2f, field %.3f", e[0], e[1], e[2], at[0],
+            at[1], at[2], std::sqrt((e[0] - at[0]) * (e[0] - at[0]) + (e[1] - at[1]) * (e[1] - at[1]) + (e[2] - at[2]) * (e[2] - at[2])),
+            distance, shot_.Fov(1));
+        return true;
+    }
+    void SetScene(bool on, bool empty)
+    {
+        scene_ = on;
+        sceneBars_.Set(on);
+        if (on && empty && traffic_.Active()) {
+            traffic_.ClearCars();
+            peds_.RemoveDrivers();
+            traffic_.SetDensity(0, 0);
+        }
+        if (!on) shot_.Stop();
+    }
     void StepScript()
     {
         if (engine_.Tick()) missionEnd_ = true;
+        sceneBars_.Tick();
+        if (shot_.on) {
+            float at[3];
+            ShotTarget(at);
+            shot_.Tick(at);
+        }
         // the pickups' updates ([0x8ac2e4]): the player's place as the
         // areas', whether he is in the vehicle (getting in or out he is not:
         // the clips of the way out begin at once here), his health, his guns
@@ -5970,6 +6223,7 @@ private:
     std::vector<ScreenText::Item> ViewText() const
     {
         std::vector<ScreenText::Item> items = ScriptText();
+        if (scene_ || !(hudParts_ & 0x1f)) return items;
         Hud::Text r;
         const auto t = hud_.Rounds(r) ? hudText_.find(r.id) : hudText_.end();
         if (t != hudText_.end()) {
@@ -6049,6 +6303,7 @@ private:
     D3DView view_;
     CityRenderer city_;
     RidePause pause_;
+    RideEnd end_;
     Mood mood_;
     unsigned drawn_ = 0;
     OverlayGfx gfx_;
@@ -6061,6 +6316,9 @@ private:
     {
         music_.Reset();  // 0x4aacf0, from "restart" (0x54d908)
         pause_.Reset();
+        end_.Reset();
+        shot_.Stop();
+        blur_.Drop();
         hud_.Release();
         map_.Release();
         text_.Release();
@@ -6177,14 +6435,14 @@ static StoryScreen g_storyScreen;
 // State 0xBB (creator 0x54db30, vtbl 0x789ef4), entered when a level ends.
 // Update 0x54dab0: in play context 0 (0x4d92e0; a replay runs in 1 or 2),
 // after "complete" (phase 4) and when the level has a next part (0xCC
-// vtbl+0x20), state 0xCC; otherwise 0xCD (end screen, not implemented: here
-// straight back to the sequencer). 0xCC Enter 0x5573c0 -> 0x557a60: game
+// vtbl+0x20), state 0xCC; otherwise 0xCD, the menu at the end (RideEnd; a
+// stand-in level has none and goes straight back to the sequencer). 0xCC Enter 0x5573c0 -> 0x557a60: game
 // setup vtbl+8(next part), 0x4d9080 (replay recording of the new part),
 // 0x8ac238 vtbl+0x1c(4) and the message "restart" (phase 3, gameplay goes
 // on); after 0xb1 it loads 0xb2 and goes to 0xCF instead (not implemented:
 // here the sequencer, whose next entry is 0xb2). How 0xCC returns to 0xB4
 // was not traced.
-static void EndOfPart()
+static void EndOfPart(bool ended = false)
 {
     int level = g_mission.mission;
     if (g.playContext == 0 && g_story.Phase() == StorySequencer::FINISHED && StoryHasNextPart(level)) {
@@ -6199,6 +6457,7 @@ static void EndOfPart()
         }
         Log("State 0xCF (not implemented) -> sequencer");
     }
+    if (ended && g_mission.OpenEnd(g_story.Phase() == StorySequencer::FINISHED)) return;
     g.Goto(ST_STORY);
 }
 
@@ -7535,7 +7794,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmdLine, int showCmd)
     g_mission.onMessage = [](const char* msg) {
         // "missionend" (0x551a25): state 0xBB, the level ends
         if (_stricmp(msg, "missionend") == 0) {
-            EndOfPart();
+            EndOfPart(true);
             return;
         }
         g_story.OnMessage(msg);

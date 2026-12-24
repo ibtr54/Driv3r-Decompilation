@@ -432,6 +432,43 @@ void ScriptEngine::On(int i)
               t.clear ? ", those there go" : "", done ? "" : ", no traffic here");
         return;
     }
+    case 0xe: {  // 0x486130
+        auto num = [&n](const char* name, float usual) {
+            const auto* p = MissionScript::Find(n.props, name);
+            return p ? p->Float() : usual;
+        };
+        const auto* t = MissionScript::Find(n.props, "pTarget");
+        const auto* k = MissionScript::Find(n.props, "pCameraType");
+        const auto* f = MissionScript::Find(n.props, "pFlags");
+        if (s.active || (s.used && !(f && (f->Int() & 2)))) return;
+        s.active = true;
+        s.passed = 0;
+        s.duration = int(std::lround(num("pDuration", 0) * 120.0f));
+        queue_.push_back({ 0, i });
+        const CameraShot c{ t ? t->Int() : -1, k ? k->Int() : 1, num("pThrillCamZoom", 1), num("pThrillCamBlur", 0),
+                            num("pThrillCamSpeed", 1) };
+        const bool done = camera && camera(c);
+        Event("node %d (camera) on: actor %d, type %d, %.2f s%s", i, c.actor, c.type, s.duration / 120.0f,
+              done ? "" : ", not ported (nothing)");
+        return;
+    }
+    case 0x64: {  // 0x48a710
+        if (s.active) return;
+        s.active = true;
+        queue_.push_back({ 0, i });
+        const auto* e = MissionScript::Find(n.props, "pDisableCivs");
+        const bool empty = e && e->Int();
+        Event("node %d (scene) on%s", i, empty ? ", the streets cleared" : "");
+        if (scene) scene(true, empty);
+        return;
+    }
+    case 0x87: {  // 0x48baf0: no wires, never on the active list
+        const auto* e = MissionScript::Find(n.props, "pElements");
+        const int elements = e ? e->Int() : 0;
+        Event("node %d (HUD) on: elements %x", i, elements);
+        if (hud) hud(elements);
+        return;
+    }
     case 0x76: {  // 0x48adc0: pFlags is not read, no wires, never on the active list
         const auto* t = MissionScript::Find(n.props, "pMusicType");  // Init 0x48ada0
         const int asked = t ? t->Int() : 0, type = asked >= 1 && asked <= 3 ? asked : 0;
@@ -513,6 +550,8 @@ void ScriptEngine::Off(int i)
         if (s.where == 3) return;
         s.where = 0;
     }
+    if (n.type == 0xe) s.used = true;  // 0x486330: the camera stays
+    if (n.type == 0x64 && s.active && scene) scene(false, false);  // 0x48a970
     Deactivate(i);  // 0x487940 / 0x59c300 / 0x48bdc0
 }
 
@@ -558,6 +597,13 @@ int ScriptEngine::Run(int i)
             Event("node %d (timer) fires", i);
             if (s.flags & 1) Deactivate(i);  // once
             else s.since = now;
+            FireStart(i, true);  // 0x59efa0 only
+        }
+        return 1;
+    }
+    if (script_->nodes[i].type == 0xe) {  // 0x486370
+        if (++s.passed >= s.duration) {
+            Off(i);
             FireStart(i, true);  // 0x59efa0 only
         }
         return 1;
