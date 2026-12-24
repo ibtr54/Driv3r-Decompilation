@@ -346,15 +346,43 @@ bool OnFoot::Init(const std::vector<uint8_t>& dam, const std::vector<uint8_t>& b
     return true;
 }
 
-void OnFoot::GiveAllGuns()
+void OnFoot::StartGuns(const bool found[kGuns], bool endless)
 {
-    for (int i = 0; i < kGuns; ++i) guns[i] = { kGunTable[i].clip, i ? 5 * kGunTable[i].clip : 999, 0, true };
-    // 0x4ce020: from the list's end (it is in the order of the types) the
-    // first one that can be used and is not the grenade launcher.
+    for (Gun& g : guns) g = Gun();
+    gun = change_ = -1;
+    lastGun_ = 0;
+    Give(0, 999, true);
+    for (int i = 1; i < kGuns; ++i)
+        if (found[i]) Give(i, 5, endless);
+    ChooseBest();
+}
+
+bool OnFoot::Give(int type, int clips, bool endless)
+{
+    if (type < 0 || type >= kGuns) return false;
+    Gun& g = guns[type];
+    const int clip = kGunTable[type].clip;
+    const bool had = g.owned;
+    // 0x4d5830; type 0 is endless there, but 0x4d58e0 then sets the flag asked
+    // for (its 999 rounds stay)
+    if (!had) g = { clip, type ? 0 : 999, 0, true, type == 0 };
+    if (!g.endless) g.ammo += clips * clip;  // 0x4d58b0
+    if (!had) {
+        g.endless = endless;
+        if (endless) g.ammo = 999;
+    }
+    return had;
+}
+
+// From the list's end (it is in the order of the types) the first gun that can
+// be used and is not the grenade launcher.
+void OnFoot::ChooseBest()
+{
     for (int i = kGuns - 1; i >= 0; --i)
         if (i != 8 && Usable(i)) {
-            lastGun_ = i;
-            break;
+            if (gun < 0) lastGun_ = i;
+            else change_ = i;
+            return;
         }
 }
 
@@ -368,14 +396,14 @@ bool OnFoot::Usable(int type) const
 
 int OnFoot::Chosen() const
 {
-    const int type = switch_ == 1 && target_ >= 0 ? target_ : gun >= 0 ? gun : lastGun_;
+    const int type = change_ >= 0 ? change_ : switch_ == 1 && target_ >= 0 ? target_ : gun >= 0 ? gun : lastGun_;
     return type >= 0 && guns[type].owned ? type : -1;
 }
 
 void OnFoot::DropGun()
 {
     if (Chosen() >= 0) lastGun_ = Chosen();
-    gun = -1;
+    gun = change_ = -1;
     switch_ = 0;
     aimTicks_ = 0;
     aimWeight_ = overWeight_ = 0;
@@ -755,7 +783,7 @@ void OnFoot::GunTick(const FootInput& in)
     };
     auto startReload = [&]() {
         const Gun& g = guns[gun];
-        if (reloading_ || g.loaded >= kGunTable[gun].clip || (gun != 0 && g.ammo <= 0)) return;
+        if (reloading_ || g.loaded >= kGunTable[gun].clip || g.ammo <= 0) return;
         if (PlayOver(kActReload)) reloading_ = true, aimTicks_ = 0;
     };
 
@@ -774,16 +802,20 @@ void OnFoot::GunTick(const FootInput& in)
         }
     }
     if (reloading_ && (!overOn_ || over_.Done())) {
-        // 0x4d5980: filled from the spare rounds; type 0 never runs out
-        // (+0x24).
+        // 0x4d5980: filled from the spare rounds; an endless gun keeps
+        // them (+0x24).
         Gun& g = guns[gun];
-        const int need = kGunTable[gun].clip - g.loaded, got = gun == 0 ? need : std::min(need, g.ammo);
+        const int need = kGunTable[gun].clip - g.loaded, got = g.endless ? need : std::min(need, g.ammo);
         g.loaded += got;
-        if (gun != 0) g.ammo -= got;
+        if (!g.endless) g.ammo -= got;
         reloading_ = overOn_ = false;
     }
     if (!switch_ && !busy) {
-        if (draw || (first && gun < 0)) {  // 0x444c21: the shoot control draws the gun first
+        const int change = change_;
+        change_ = -1;
+        if (change >= 0 && gun >= 0 && change != gun) reachIn(change);
+        else if (change >= 0 && gun < 0) lastGun_ = change;
+        else if (draw || (first && gun < 0)) {  // 0x444c21: the shoot control draws the gun first
             if (gun >= 0) reachIn(-1);
             else if (guns[lastGun_].owned) reachIn(lastGun_);
         } else if (toggle) {

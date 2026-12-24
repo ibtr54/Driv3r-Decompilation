@@ -162,13 +162,23 @@ public:
     float sensitivity = 0.5f;        // the profile's look sensitivity (+0x17c) x 0.01
     bool dead = false;
 
-    struct Gun { int loaded = 0, ammo = 0, cooldown = 0; bool owned = false; };
+    struct Gun
+    {
+        int loaded = 0, ammo = 0, cooldown = 0;
+        bool owned = false, endless = false;  // endless: +0x24, the spare rounds stay (999)
+    };
     Gun guns[kGuns];
     int gun = -1;                    // in the hand
-    // 0x4c5f80, a ride's start (levels 0x4d..0x54): gun 0, endless, and five
-    // spare clips with every other type (the game: with those the profile has
-    // found; here all of them); then the one to choose, 0x4ce020.
-    void GiveAllGuns();
+    // 0x4c4470 (case 0) and 0x4c5f80, a level's start: only gun 0, endless,
+    // and five spare clips with every other type in `found`; then the one to
+    // choose. endless: the ammunition cheat.
+    void StartGuns(const bool found[kGuns], bool endless);
+    // 0x4cdcc0: clips for a gun he has, or the gun with a full clip and the
+    // clips. True: he had it.
+    bool Give(int type, int clips, bool endless);
+    // 0x4ce020: the best gun is chosen; one in the hand gives way to it
+    // (0x4c12f0).
+    void ChooseBest();
     // The gun chosen (the character's +0x1638): in the hand, on its way there,
     // or the one a draw would take. -1: none.
     int Chosen() const;
@@ -247,6 +257,7 @@ private:
     int crouch_ = 0, rollStart_ = kActRollStart, rollEnd_ = kActRollEnd, rollAbort_ = kActRollAbort, rollWait_ = 0;
 
     int switch_ = 0, target_ = -1, lastGun_ = 0;  // 0 none, 1 reaching in, 2 pulling out
+    int change_ = -1;             // chosen by ChooseBest with another in the hand
     bool reloading_ = false, toggleHeld_ = false, drawHeld_ = false, shootHeld_ = false, reloadHeld_ = false;
     int aimTicks_ = 0;            // +0x1738: 1..240 after a shot
     float aimWeight_ = 0, recoil_ = 1;

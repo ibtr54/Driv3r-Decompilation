@@ -3829,7 +3829,7 @@ public:
         bars.damage = std::max(0.0f, std::min(1.0f, Mine().damage.total));
         if (footOn_ && (bars.gun = foot_.Chosen()) >= 0) {
             const OnFoot::Gun& held = foot_.guns[bars.gun];
-            bars.loaded = held.loaded, bars.spare = held.ammo, bars.endless = bars.gun == 0;
+            bars.loaded = held.loaded, bars.spare = held.ammo, bars.endless = held.endless;
         }
         bool ok = view_.Frame(D3DCOLOR_XRGB(0, 0, 0), [&](IDirect3DDevice9* device) {
             city_.Draw(vp, eye, back, fov, aspect);
@@ -4822,7 +4822,19 @@ private:
             return;
         }
         foot_.sensitivity = float(g.turn) * 0.01f;
-        foot_.GiveAllGuns();
+        // The settings as they are now (0x4d9080 copies +0x174.. when a level
+        // starts): the guns found (+0x1c1 + type), the cheats "all weapons"
+        // (+0x1a1) and "ammo" (+0x1a3), the choice of a new gun (+0x177).
+        const bool all = g_profile.Flag(0x1a1), ride = mission >= 0x4d && mission <= 0x54;
+        endlessGuns_ = g_profile.Flag(0x1a3), autoWeapon_ = g_profile.Flag(0x177);
+        bool found[kGuns] = {};
+        std::string names;
+        for (int i = 1; i < kGuns; ++i) {
+            found[i] = all || (ride && g_profile.Flag(0x1c1 + i));
+            if (found[i]) names += " " + std::to_string(i);
+        }
+        foot_.StartGuns(found, endlessGuns_);
+        Log("On foot: guns 0%s%s, gun %d chosen", names.c_str(), endlessGuns_ ? " (endless)" : "", foot_.Chosen());
         const float feet[3] = { pose[0], ground, pose[2] };
         foot_.Place(feet, pose[3]);
         if (carOn_ && carVehicle_ && carVehicle_->hasSeat) {
@@ -5689,6 +5701,7 @@ private:
     // Sections 132 / 133: the mission script (mpc.h), loaded, logged and run.
     ScriptEngine engine_;
     Pickups pickups_;  // the script's pickups (pickups.h)
+    bool endlessGuns_ = false, autoWeapon_ = true;  // the settings at the level's start (InitFoot)
     ScriptCharacters characters_;  // and its characters (characters.h)
     ScriptVehicles vehicles_;      // and its vehicles (scriptvehicles.h)
     // The found flags (settings +0x180 + 10 x the city, the hidden
@@ -5837,10 +5850,11 @@ private:
         pl.health = &foot_.health;
         pl.user = this;
         pl.give = [](void* user, int gun, int clips) {  // 0x4bcbd0 -> 0x4cdcc0
-            OnFoot::Gun& held = static_cast<MissionScreen*>(user)->foot_.guns[gun];
-            const int clip = GunInfo(gun).clip;
-            if (held.owned) held.ammo += gun ? clips * clip : 0;  // 0x4d58b0: nothing for the endless one
-            else held = { clip, gun ? clips * clip : 999, 0, true };  // 0x4d5830: a full clip loaded
+            MissionScreen& m = *static_cast<MissionScreen*>(user);
+            // found from now on, in the profile's live block (the game saves
+            // it at Restart and Quit: not done here); not in a replay (+0x5)
+            if (!g.replayRunning) g_profile.SetFlag(0x1c1 + gun, true);
+            if (!m.foot_.Give(gun, clips, m.endlessGuns_) && m.autoWeapon_) m.foot_.ChooseBest();
         };
         for (const Pickups::Event& e : pickups_.Tick(pl)) {
             if (e.kind == 20) carSounds_.PickupHealth();
