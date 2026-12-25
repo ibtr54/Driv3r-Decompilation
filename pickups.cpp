@@ -83,10 +83,11 @@ std::vector<Pickups::Shown> Pickups::Drawn() const
         if (!it.on || it.taken) continue;
         Shown s;
         s.model = it.kind;
-        // 0x401070 is the sine, 0x401160 the cosine (both fold the angle into
-        // -pi/2..pi/2, the cosine with a sign change)
-        const float sn = std::sin(it.yaw), c = std::cos(it.yaw);
-        const float m[16] = { sn, c, 0, 0, -c, sn, 0, 0, 0, 0, 1, 0, it.pos[0], it.pos[1], it.pos[2], 1 };
+        // 0x401070 is the cosine, 0x401160 the sine: a turn about the model's
+        // level z axis. The guns have about a quarter turn and lie on their
+        // side; the health boxes have 0 and lie flat too.
+        const float c = std::cos(it.yaw), sn = std::sin(it.yaw);
+        const float m[16] = { c, sn, 0, 0, -sn, c, 0, 0, 0, 0, 1, 0, it.pos[0], it.pos[1], it.pos[2], 1 };
         memcpy(s.world, m, sizeof(m));
         out.push_back(s);
     }

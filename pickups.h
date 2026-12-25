@@ -21,8 +21,8 @@
 // nothing when its ammunition is endless); new: a full clip loaded
 // (0x4d5830; gun 0 endless, 999 rounds) and clips x clip spare.
 // Draw (0x477810): on and not taken: model (kind | 0xe400) = the guns'
-// package (uid 0x39, Guns\Guns.Cpr) model "kind", World rows {sin, cos, 0},
-// {-cos, sin, 0}, {0, 0, 1}, place (0x401070 sin, 0x401160 cos of the yaw),
+// package (uid 0x39, Guns\Guns.Cpr) model "kind", World rows {cos, sin, 0},
+// {-sin, cos, 0}, {0, 0, 1}, place (0x401070 cos, 0x401160 sin of the yaw),
 // draw flags 0x10 (| 0x40 when [0x8ac3ac] vtbl+0x60 is 2; not read).
 // The player ([0x8ac3c8] +0x10, class 0x482190, vtable 0x783ca8) forwards to
 // his actor: vtbl+0x50 the brain, whose state (+0x48) answers "in the
