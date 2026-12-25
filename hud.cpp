@@ -4,6 +4,7 @@
 #include "hud.h"
 #include "level.h"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace
@@ -50,6 +51,8 @@ int IconGun(int type)
     }
     return -1;
 }
+
+struct V { float x, y, z, rhw; D3DCOLOR c; float u, v; };
 
 D3DCOLOR Pack(const float c[4])
 {
@@ -132,25 +135,9 @@ bool Hud::Rounds(Text& out) const
     return false;
 }
 
-void Hud::Draw(IDirect3DDevice9* device, const Values& v, float dt)
+// The states of 0x57e2b0's quads, for both drawing functions.
+void Hud::States(IDirect3DDevice9* device)
 {
-    if (elements_.empty()) return;
-    // 0x53a1e0, once a frame (60 a second here): the pulse, and the values
-    // sampled every 4th frame.
-    clock_ += dt;
-    for (int n = 0; clock_ >= 1.0f / 60 && n < 8; ++n) {
-        clock_ -= 1.0f / 60;
-        pulse_ += 0.018f;
-        if (pulse_ >= 2) pulse_ = 0;
-        if (--sampleWait_ < 1) {
-            sampleWait_ = 4;
-            shown_ = v;
-        }
-    }
-    if (clock_ >= 1.0f / 60) clock_ = 0;
-    D3DVIEWPORT9 vp;
-    device->GetViewport(&vp);
-    const float W = float(vp.Width), H = float(vp.Height);
     device->SetVertexShader(nullptr);
     device->SetPixelShader(nullptr);
     device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
@@ -183,7 +170,59 @@ void Hud::Draw(IDirect3DDevice9* device, const Values& v, float dt)
     device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
     device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
     device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-    struct V { float x, y, z, rhw; D3DCOLOR c; float u, v; };
+}
+
+// 0x53c820 and 0x53cf70. The size is the element's; the smoothing is a fifth
+// of the way a frame of 1/60 s, here for any frame time.
+void Hud::DrawSight(IDirect3DDevice9* device, const Sight& s, float dt)
+{
+    if (!s.on) {
+        sightOn_ = false;
+        return;
+    }
+    const float k = sightOn_ ? 1.0f - std::pow(0.8f, dt * 60.0f) : 1.0f;
+    sightOn_ = true;
+    sight_[0] += (s.x - sight_[0]) * k;
+    sight_[1] += (s.y - sight_[1]) * k;
+    for (const Element& e : elements_) {
+        if (e.kind != 1 || e.type != 17) continue;
+        if (e.sprite >= int(textures_.size()) || !textures_[e.sprite]) return;
+        D3DVIEWPORT9 vp;
+        device->GetViewport(&vp);
+        const float W = float(vp.Width), H = float(vp.Height), w = e.w / 640.0f, h = e.h / 480.0f;
+        const float x = sight_[0] * 0.5f + 0.5f - w * 0.5f, y = 0.5f - sight_[1] * 0.5f - h * 0.5f;
+        const float x0 = (x - 0.00025f) * W, y0 = (y - 0.0005f) * H, x1 = x0 + w * W, y1 = y0 + h * H;
+        const D3DCOLOR c = s.colour == 1 ? 0xff0000ff : s.colour == 2 ? 0xffff0000 : 0xffffffff;
+        const V q[4] = { { x0, y0, 0, 1, c, e.uv[0], e.uv[1] }, { x1, y0, 0, 1, c, e.uv[2], e.uv[1] },
+                         { x0, y1, 0, 1, c, e.uv[0], e.uv[3] }, { x1, y1, 0, 1, c, e.uv[2], e.uv[3] } };
+        States(device);
+        device->SetTexture(0, textures_[e.sprite]);
+        device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(V));
+        device->SetTexture(0, nullptr);
+        return;
+    }
+}
+
+void Hud::Draw(IDirect3DDevice9* device, const Values& v, float dt)
+{
+    if (elements_.empty()) return;
+    // 0x53a1e0, once a frame (60 a second here): the pulse, and the values
+    // sampled every 4th frame.
+    clock_ += dt;
+    for (int n = 0; clock_ >= 1.0f / 60 && n < 8; ++n) {
+        clock_ -= 1.0f / 60;
+        pulse_ += 0.018f;
+        if (pulse_ >= 2) pulse_ = 0;
+        if (--sampleWait_ < 1) {
+            sampleWait_ = 4;
+            shown_ = v;
+        }
+    }
+    if (clock_ >= 1.0f / 60) clock_ = 0;
+    D3DVIEWPORT9 vp;
+    device->GetViewport(&vp);
+    const float W = float(vp.Width), H = float(vp.Height);
+    States(device);
     for (const Element& e : elements_) {
         // Groups 1, 2, 3: the damage, health and felony bars; 4: the gun.
         if (e.kind != 1 || !e.shown || e.group < 1 || e.group > 4) continue;

@@ -153,7 +153,10 @@ public:
     // The frame's draw: between the last two ticks by f.
     void Draw(float f, float world[16], std::vector<float>& skin, int& gunModel, float gunWorld[16]) const;
     void Camera(float f, float eye[3], float& yaw, float& pitch) const;  // stand-in, see onfoot.cpp
-    void Aim(float from[3], float dir[3]) const;
+    // Section 152: the aim, which the crosshair shows and the shots follow
+    // (0x5379c0, 0x4be0b0, 0x4c13e0): the camera's direction 0.1 rad up, from
+    // the camera's line level with him. point: 20 m along it (0x4c1a70).
+    void Aim(float from[3], float dir[3], float point[3] = nullptr) const;
 
     std::vector<FootShot> shots;     // fired since the last clear
     float pos[3] = {}, heading = 0, pitch = 0;

@@ -852,24 +852,27 @@ void OnFoot::GunTick(const FootInput& in)
     overWeight_ += std::max(-kTick / kOverFade, std::min(kTick / kOverFade, (overOn_ ? 1.0f : 0.0f) - overWeight_));
 }
 
-// The shot: from about the muzzle to what the middle of the view shows
-// (stand-in with the camera; the game's ray starts at the gun's muzzle).
-void OnFoot::Aim(float from[3], float dir[3]) const
+constexpr float kAimUp = 0.1f;  // 0x5379c0
+
+// The camera is a stand-in (below); the aim is the game's for any camera but
+// 0x14e, which looks along the aim itself (0x5379e5). A grenade starts at the
+// gun (0x4c1665: near him, not on the camera's line; the place is a stand-in).
+void OnFoot::Aim(float from[3], float dir[3], float point[3]) const
 {
     float eye[3], yaw, look;
     Camera(1.0f, eye, yaw, look);
-    const float view[3] = { std::sin(yaw) * std::cos(look), std::sin(look), std::cos(yaw) * std::cos(look) };
-    float reach = 100.0f;
-    CollisionWorld::Hit hit;
-    if (world_ && world_->Cast(ground_, eye, view, reach, hit)) reach = std::max(3.5f, hit.distance);
-    const bool two = gun >= 0 && kGunTable[gun].carry != 3;
-    const float side = crouch_ ? 0.27f : 0.16f, ahead = 0.3f;
-    from[0] = pos[0] - std::cos(heading) * side + std::sin(heading) * ahead;
-    from[1] = pos[1] + (crouch_ ? (two ? 0.72f : 0.95f) : (two ? 1.25f : 1.45f));
-    from[2] = pos[2] + std::sin(heading) * side + std::cos(heading) * ahead;
-    for (int k = 0; k < 3; ++k) dir[k] = eye[k] + view[k] * reach - from[k];
-    const float n = Length(dir);
-    for (int k = 0; k < 3; ++k) dir[k] /= n;
+    look += kAimUp;
+    dir[0] = std::sin(yaw) * std::cos(look), dir[1] = std::sin(look), dir[2] = std::cos(yaw) * std::cos(look);
+    float level = 0;
+    for (int k = 0; k < 3; ++k) level += dir[k] * (now_.hip[k] - eye[k]);
+    for (int k = 0; k < 3; ++k) from[k] = eye[k] + dir[k] * level;
+    if (point)
+        for (int k = 0; k < 3; ++k) point[k] = eye[k] + dir[k] * 20.0f;
+    if (gun == 8) {
+        from[0] = pos[0] - std::cos(heading) * (crouch_ ? 0.27f : 0.16f) + std::sin(heading) * 0.3f;
+        from[1] = pos[1] + (crouch_ ? 0.72f : 1.25f);
+        from[2] = pos[2] + std::sin(heading) * (crouch_ ? 0.27f : 0.16f) + std::cos(heading) * 0.3f;
+    }
 }
 
 // ---------------------------------------------------------- the vehicle --
@@ -1143,11 +1146,13 @@ void OnFoot::Draw(float f, float world[16], std::vector<float>& skin, int& gunMo
 }
 
 // Stand-in: the game's camera on foot was not decoded. Behind the right
-// shoulder, along the heading and the look pitch.
+// shoulder, along the heading, and as far below the look pitch as the aim is
+// above the camera: at rest the original's far buildings stand 58 to 64 rows
+// higher than with a level view (0.1 rad: 56 rows), so its aim is level.
 void OnFoot::Camera(float f, float eye[3], float& yaw, float& look) const
 {
     yaw = before_.heading + Wrap(now_.heading - before_.heading) * f;
-    look = before_.pitch + (now_.pitch - before_.pitch) * f;
+    look = before_.pitch + (now_.pitch - before_.pitch) * f - kAimUp;
     const float dir[3] = { std::sin(yaw) * std::cos(look), std::sin(look), std::cos(yaw) * std::cos(look) };
     float pivot[3];
     for (int k = 0; k < 3; ++k) pivot[k] = before_.pos[k] + (now_.pos[k] - before_.pos[k]) * f;

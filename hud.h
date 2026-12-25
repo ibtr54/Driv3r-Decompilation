@@ -38,6 +38,11 @@
 // type 26 those of an endless gun ("%d/-", text 9): the caller draws them
 // (Rounds, screentext.h). The other text items are not drawn; the map is in
 // minimap.h.
+//
+// The crosshair (section 152) is the sprite of element type 17, drawn by the
+// character (0x4bdc50 -> 0x53c820 -> 0x53cf70) and not with the others: its
+// middle at the aim's point on the screen, which it follows by a fifth of the
+// way each frame (0x78ea54; +0x1a4d, +0x1a50, +0x1a54).
 #include <d3d9.h>
 #include <string>
 #include <vector>
@@ -62,6 +67,11 @@ public:
     // (fractions of the screen), scale and alignment. False: no gun.
     struct Text { int id, loaded, spare, align; float x, y, width, scale; };
     bool Rounds(Text& out) const;
+    // The crosshair of one frame. x, y: where the aim is on the screen (-1..1,
+    // y up), on: false when it is not shown (it then starts afresh). colour:
+    // 0 white, 1 blue, 2 red.
+    struct Sight { bool on = false; float x = 0, y = 0; int colour = 0; };
+    void DrawSight(IDirect3DDevice9* device, const Sight& s, float dt);
     std::string report;
 
 private:
@@ -71,10 +81,13 @@ private:
         bool shown;
         float x, y, w, h, scale, uv[4];
     };
+    static void States(IDirect3DDevice9* device);
     std::vector<Element> elements_;
     std::vector<IDirect3DTexture9*> textures_;
     Values shown_;
     float clock_ = 0;     // seconds not yet stepped
     int sampleWait_ = 0;  // panel +0x58
     float pulse_ = 0;     // panel +0x60
+    bool sightOn_ = false;  // +0x1a4d
+    float sight_[2] = {};   // +0x1a50, +0x1a54
 };

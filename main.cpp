@@ -3994,6 +3994,7 @@ public:
             const OnFoot::Gun& held = foot_.guns[bars.gun];
             bars.loaded = held.loaded, bars.spare = held.ammo, bars.endless = held.endless;
         }
+        const Hud::Sight sight = shot || scene_ ? Hud::Sight() : AimSight(eye, vp, back, fov);
         bool ok = view_.Frame(D3DCOLOR_XRGB(0, 0, 0), [&](IDirect3DDevice9* device) {
             city_.Draw(vp, eye, back, fov, aspect);
             // the last frame over this one; not once the game stands (0x539aec)
@@ -4007,6 +4008,7 @@ public:
             }
             if (blurred) blur_.Take(device);
             else blur_.Drop();
+            hud_.DrawSight(device, sight, picture ? 0.0f : dt);
             if (!scene_ && (hudParts_ & 0x1f)) hud_.Draw(device, bars, picture ? 0.0f : dt);
             if (picture) {  // 0xBF: the frame without the map
                 text_.Draw(device, g.font, ViewText(), g.filter);
@@ -5546,6 +5548,47 @@ private:
         foot_.shots.clear();
     }
 
+    // Section 152. [0x8ac49c] vtbl+8 = 0x528bc0: the category of the nearest
+    // person on the ray within the gun's range, if the world is not in front;
+    // cars hide nobody, and drivers count. -1: nobody; the grenade launcher
+    // sees nobody.
+    int OnSight(const float from[3], const float dir[3], int gun) const
+    {
+        if (gun < 0 || gun == 8) return -1;
+        const float range = GunInfo(gun).range;
+        float at = 0, seat = 0;
+        int category = -1;
+        const int who = peds_.OnRay(from, dir, at);
+        if (who >= 0) category = peds_.people[size_t(who)].category;
+        const TrafficCar* driver = traffic_.DriverOnRay(from, dir, seat);
+        if (driver && (who < 0 || seat < at)) {
+            at = seat;
+            category = driver->police || driver->model->data->id == traffic_.policeId ? 1 : driver->special ? 8 : 12;
+        }
+        CollisionWorld::Hit hit;
+        if (category < 0 || at >= range || collision_.Cast(&loader_.City().ground, from, dir, at, hit)) return -1;
+        return category;
+    }
+
+    // The crosshair (0x4bdc50's end, 0x53c820): with a gun in the hand, the
+    // aim's point as the frame's camera sees it; not more than 0.55 of the
+    // field from the middle. Colours of 0x4bda20: people of the categories 2,
+    // 4 .. 10 (hostile to the player, 0x788c20) red, the others blue.
+    Hud::Sight AimSight(const float eye[3], const float vp[16], const float back[3], float fov) const
+    {
+        Hud::Sight s;
+        if (free_ || !OnFootNow() || foot_.gun < 0 || foot_.dead) return s;
+        float from[3], dir[3], point[3], d[3], n = 0, ahead = 0, clip[4];
+        foot_.Aim(from, dir, point);
+        for (int k = 0; k < 3; ++k) d[k] = point[k] - eye[k], n += d[k] * d[k], ahead -= d[k] * back[k];
+        if (ahead < std::cos(fov * 0.55f) * std::sqrt(n)) return s;
+        for (int k = 0; k < 4; ++k) clip[k] = point[0] * vp[k] + point[1] * vp[4 + k] + point[2] * vp[8 + k] + vp[12 + k];
+        s.on = true, s.x = clip[0] / clip[3], s.y = clip[1] / clip[3];
+        const int category = OnSight(from, dir, foot_.gun);
+        s.colour = category < 0 ? 0 : category >= 2 && category <= 10 && category % 2 == 0 ? 2 : 1;
+        return s;
+    }
+
     float Random()  // -1..1
     {
         markRng_ = markRng_ * 1103515245u + 12345u;
@@ -5556,9 +5599,16 @@ private:
     // by 0.045 per axis; a ray of the gun's range + 1 m; a mark of 0.07 on
     // the world, or the car's marks. Left out: the push of other bodies (mass x
     // 8 x damage, at most 300), sounds, shells, splashes, smashing props, tyres.
-    void Fire(const FootShot& shot)
+    void Fire(FootShot shot)
     {
         const GunType& gun = GunInfo(shot.gun);
+        // 0x4c16cd: the player's shot goes exactly along the aim when a person
+        // is there, else 0.03 per axis beside it.
+        if (OnSight(shot.from, shot.dir, shot.gun) < 0) {
+            float n = 0;
+            for (float& x : shot.dir) x += 0.03f * Random(), n += x * x;
+            for (float& x : shot.dir) x /= std::sqrt(n);
+        }
         if (shot.gun == 8) {  // the grenade launcher
             grenade_ = Grenade();
             grenade_.on = true;
