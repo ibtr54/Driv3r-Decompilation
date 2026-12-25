@@ -9,12 +9,14 @@ namespace
 {
 const float kTick = 1.0f / 120.0f;
 const float kPi = 3.14159265f;
+const float kLookDown = 0.2f;  // the look angle at the start, positive down (0x4c4470: +0x1568)
+const float kAimUp = 0.1f;     // the aim above the camera's direction (0x5379c0)
 // The lookup's name of the model files' first skeleton.
 const char* const kSkeleton = "male";
 // Stand-ins: how long a clip fades in and an overlay comes and goes (the
-// game's blend times are not decoded), and the standing radius of the
-// character's capsule (not read out; crouched it is 0.45, 0x4c3bc0).
-const float kFade = 0.15f, kOverFade = 0.1f, kRadius = 0.35f;
+// game's blend times are not decoded).
+const float kFade = 0.15f, kOverFade = 0.1f;
+const float kRadius = 0.4f;  // the character's shape, standing (0x4c3bc0: +0x1524; crouched 0.45)
 
 const float kThird = 1.0f / 3.0f;
 const GunType kGunTable[kGuns] = {
@@ -264,9 +266,10 @@ void OnFoot::FullPose(Pose& out) const
     const std::string set = std::string(two ? "male_two_handed_shoot_" : "male_pistol_shoot_") +
                             (crouch_ ? "crouching" : "forwards");
     const float* k = barrel_[two][crouch_ != 0];
-    float w = pitch <= k[0] ? -1.0f : 1.0f;
+    const float up = AimPitch();
+    float w = up <= k[0] ? -1.0f : 1.0f;
     for (int i = 0; i < 4; ++i)
-        if (pitch > k[i] && pitch <= k[i + 1]) w = -1.0f + 0.5f * (float(i) + (pitch - k[i]) / (k[i + 1] - k[i]));
+        if (up > k[i] && up <= k[i + 1]) w = -1.0f + 0.5f * (float(i) + (up - k[i]) / (k[i + 1] - k[i]));
     ClipBinding ahead, side, add;
     if (!ahead.Bind(bank_.Find(set + "_ahead"), *skeleton_)) return;
     const float t = std::min(recoil_, 1.0f) * ahead.clip->duration;
@@ -470,7 +473,8 @@ void OnFoot::Locomotion(const FootInput& in)
     const float keyPitch = TurnCurve(in.lookY * ramp_[1], sensitivity) * 0.00488692f;  // stand-in: the turn's rate
     // The mouse: 0x4c5360 (-0.0025 per count), 0x4c9930 (0.8 / 512 per count).
     heading = Wrap(heading - keyTurn - in.mouseX * 0.0025f);
-    pitch = std::max(-0.7f, std::min(0.8f, pitch + keyPitch - in.mouseY * 0.8f * 0.001953125f));
+    // The angle is kept as 0x4c9930 has it, -0.7 (up) .. 0.8 (down).
+    pitch = std::max(kLookDown - 0.8f, std::min(kLookDown + 0.7f, pitch + keyPitch - in.mouseY * 0.8f * 0.001953125f));
 
     // The velocity asked for.
     const float speed = (7.0f - 3.0f * std::fabs(axis_[0]) * kTick) * kTick;
@@ -852,11 +856,8 @@ void OnFoot::GunTick(const FootInput& in)
     overWeight_ += std::max(-kTick / kOverFade, std::min(kTick / kOverFade, (overOn_ ? 1.0f : 0.0f) - overWeight_));
 }
 
-constexpr float kAimUp = 0.1f;  // 0x5379c0
-
-// The camera is a stand-in (below); the aim is the game's for any camera but
-// 0x14e, which looks along the aim itself (0x5379e5). A grenade starts at the
-// gun (0x4c1665: near him, not on the camera's line; the place is a stand-in).
+// The aim is the game's for any camera but 0x14e, which looks along the aim
+// itself (0x5379e5). A grenade starts at the gun (0x4c1665: near him, not on the camera's line; the place is a stand-in).
 void OnFoot::Aim(float from[3], float dir[3], float point[3]) const
 {
     float eye[3], yaw, look;
@@ -1145,12 +1146,46 @@ void OnFoot::Draw(float f, float world[16], std::vector<float>& skin, int& gunMo
     gunModel = gun >= 0 ? kGunTable[gun].model : -1;
 }
 
-// Stand-in: the game's camera on foot was not decoded. Behind the right
-// shoulder, along the heading, and as far below the look pitch as the aim is
-// above the camera: at rest the original's far buildings stand 58 to 64 rows
-// higher than with a level view (0.1 rad: 56 rows), so its aim is level.
+// The place the camera follows is the clip's root above the ground
+// (0x4c55e0): up at once, down 0.006 m per tick faster every tick.
+void OnFoot::StartCamera()
+{
+    rise_ = now_.hip[1] - pos[1], sink_ = 0;
+    float place[3];
+    CameraPlace(place);
+    camera_.Init(place, heading, kLookDown - pitch, world_, ground_);
+}
+
+void OnFoot::TickCamera(const std::vector<FootCamera::Box>& boxes)
+{
+    const float want = now_.hip[1] - pos[1];
+    sink_ = want < rise_ && where_ == Where::Foot ? sink_ + 0.006f : 0;
+    rise_ = sink_ > 0 ? std::max(want, rise_ - sink_) : want;
+    float place[3];
+    CameraPlace(place);
+    camera_.Tick(place, heading, kLookDown - pitch, boxes);
+}
+
+float OnFoot::AimPitch() const
+{
+    float eye[3], yaw, look;
+    Camera(1.0f, eye, yaw, look);
+    return look + kAimUp;
+}
+
+// nearView is the program's own camera from before section 153: over the
+// right shoulder, along the heading, and as far below the look pitch as the
+// aim is above the camera.
 void OnFoot::Camera(float f, float eye[3], float& yaw, float& look) const
 {
+    if (!nearView) {
+        float m[16];
+        camera_.Matrix(f, m);
+        for (int k = 0; k < 3; ++k) eye[k] = m[12 + k];
+        yaw = std::atan2(-m[8], -m[10]);
+        look = std::asin(std::max(-1.0f, std::min(1.0f, -m[9])));
+        return;
+    }
     yaw = before_.heading + Wrap(now_.heading - before_.heading) * f;
     look = before_.pitch + (now_.pitch - before_.pitch) * f - kAimUp;
     const float dir[3] = { std::sin(yaw) * std::cos(look), std::sin(look), std::cos(yaw) * std::cos(look) };

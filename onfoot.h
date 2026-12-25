@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "anim.h"
+#include "camera.h"
 #include "collision.h"
 
 // The weapon table (0x4d4f70: 11 records of 0x2c bytes and the damage by
@@ -152,14 +153,22 @@ public:
 
     // The frame's draw: between the last two ticks by f.
     void Draw(float f, float world[16], std::vector<float>& skin, int& gunModel, float gunWorld[16]) const;
-    void Camera(float f, float eye[3], float& yaw, float& pitch) const;  // stand-in, see onfoot.cpp
+    // Section 153: the game's camera on foot (camera.h) or, with nearView
+    // (program addition, a key switches), the nearer one over his shoulder.
+    void Camera(float f, float eye[3], float& yaw, float& pitch) const;
+    static inline bool nearView = false;
+    void StartCamera();
+    void TickCamera(const std::vector<FootCamera::Box>& boxes);
+    // How far the aim is above level.
+    float AimPitch() const;
     // Section 152: the aim, which the crosshair shows and the shots follow
     // (0x5379c0, 0x4be0b0, 0x4c13e0): the camera's direction 0.1 rad up, from
     // the camera's line level with him. point: 20 m along it (0x4c1a70).
     void Aim(float from[3], float dir[3], float point[3] = nullptr) const;
 
     std::vector<FootShot> shots;     // fired since the last clear
-    float pos[3] = {}, heading = 0, pitch = 0;
+    float pos[3] = {}, heading = 0;
+    float pitch = 0;                 // up from the start's look angle: 0.2 - (+0x1568)
     float velocity[3] = {};          // m/s, world
     float health = 1.0f;
     float sensitivity = 0.5f;        // the profile's look sensitivity (+0x17c) x 0.01
@@ -287,6 +296,9 @@ private:
     float swimLine_ = 1.25f;  // the surface above the feet while swimming
     struct Shown { float world[16]; std::vector<float> skin; float gunWorld[16]; float pos[3]; float pitch, heading; float hip[3]; };
     Shown now_ = {}, before_ = {};
+    FootCamera camera_;
+    float rise_ = 1.0625f, sink_ = 0;  // his place above his feet; how fast it comes down
+    void CameraPlace(float place[3]) const { place[0] = pos[0], place[1] = pos[1] + rise_, place[2] = pos[2]; }
 
 public:
     // The character's own place (+0x3b0, vtbl+4): his pelvis; also seated.

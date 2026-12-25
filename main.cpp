@@ -3958,10 +3958,7 @@ public:
             yaw = std::atan2(-m[8], -m[10]);
             pitch = std::asin(std::max(-1.0f, std::min(1.0f, -m[9])));
         }
-        if (!free_ && OnFootNow()) {
-            foot_.Camera(float(carClock_ * 120.0), followEye, yaw, pitch);
-            eye = followEye;
-        }
+        if (!free_ && FootView(float(carClock_ * 120.0), followEye, yaw, pitch)) eye = followEye;
         const bool shot = !free_ && shot_.on;
         if (shot) {  // the script's camera (scriptcamera.h)
             float m[16];
@@ -4121,6 +4118,13 @@ public:
             return;
         }
         if (!free_ && OnFootNow() && IsFootControl(UINT(vk))) return;
+        if (vk == 'V' && !free_ && OnFootNow()) {  // program addition: the two cameras on foot (section 153)
+            if (!repeat) {
+                OnFoot::nearView = !OnFoot::nearView;
+                Log("On foot: the %s camera", OnFoot::nearView ? "near" : "game's");
+            }
+            return;
+        }
         if (vk == 'N' && OnFootNow()) {  // program addition: the character's clips, one after the other
             if (!repeat) {
                 const char* clip = foot_.ShowNext();
@@ -4447,6 +4451,7 @@ private:
                 if (driven_) chase_.Tick(&driven_->world.body.matrix[0][0], driven_->world.body.vel);
                 for (int inst : props_.TakeBroken()) city_.HideCityInstance(inst);
                 StepFoot();
+                StepFootCamera();
                 StepSounds();
                 StepPolice();
                 StepMap();
@@ -4492,6 +4497,7 @@ private:
             }
             chase_.Tick(&Mine().body.matrix[0][0], Mine().body.vel);  // the chase camera (0x5e19e0)
             StepFoot();
+            StepFootCamera();
             StepSounds();
             StepPolice();
             StepMap();
@@ -4757,7 +4763,7 @@ private:
     }
     // One world tick of the sounds (0x4aabd0, carsound.h). The listener is
     // the game's camera: the chase camera's newest matrix in the car, the
-    // on-foot camera (a stand-in, onfoot.cpp) as a look-at matrix, else the
+    // on-foot camera (FootView) as a look-at matrix, else the
     // start view; the free camera is not the game's.
     void StepSounds()
     {
@@ -4767,11 +4773,11 @@ private:
         float cam[16];
         if (shot_.on) {
             shot_.Matrix(1.0f, cam);
-        } else if (Riding() && !OnFootNow()) {
+        } else if (Riding() && !FootViewOn()) {
             chase_.Matrix(1.0f, cam);
         } else {
             float eye[3] = { startEye_[0], startEye_[1], startEye_[2] }, yaw = startYaw_, pitch = startPitch_;
-            if (OnFootNow()) foot_.Camera(1.0f, eye, yaw, pitch);
+            FootView(1.0f, eye, yaw, pitch);
             const float e[4] = { eye[0], eye[1], eye[2], 1 };
             const float at[4] = { eye[0] + std::sin(yaw) * std::cos(pitch), eye[1] + std::sin(pitch),
                                   eye[2] + std::cos(yaw) * std::cos(pitch), 1 };
@@ -5037,9 +5043,15 @@ private:
         Log("On foot: guns 0%s%s, gun %d chosen", names.c_str(), endlessGuns_ ? " (endless)" : "", foot_.Chosen());
         const float feet[3] = { pose[0], ground, pose[2] };
         foot_.Place(feet, pose[3]);
+        foot_.StartCamera();
+        footView_ = true;
+        glide_ = 0;
+        glideHeld_ = false;
+        footBoxes_.clear();
         if (carOn_ && carVehicle_ && carVehicle_->hasSeat) {
             foot_.SetKind(DriveKindOf(carVehicle_->id));
             foot_.SitIn();
+            footView_ = false;
             Log("On foot: in the car, driver's seat (%.2f, %.2f, %.2f); key %u gets out", carVehicle_->seat[0],
                 carVehicle_->seat[1], carVehicle_->seat[2], ControlVk(0x26));
         }
@@ -5110,6 +5122,8 @@ private:
     }
     void GiveCar()
     {
+        // the glide to the camera on foot may still run (StepFootCamera)
+        if (!glideHeld_) memcpy(glideCar_, carCamera_, sizeof(glideCar_)), glideHeld_ = true;
         TrafficCar& c = *driven_;
         c.world.contacts.onImpulse = drivenImpulse_;
         c.world.onEffects = nullptr;
@@ -5462,6 +5476,56 @@ private:
         return false;
     }
 
+    // Section 153: the camera on foot, from the moment he begins to get out
+    // until he begins to get in (0x5371e0, events 3 and 1); each change
+    // glides for 180 ticks (0x45fcb0), and both cameras go on meanwhile.
+    void StepFootCamera()
+    {
+        if (!footOn_) return;
+        const OnFoot::Where where = foot_.State();
+        const bool want = where == OnFoot::Where::Foot || where == OnFoot::Where::Leaving;
+        if (glide_ && ++glide_ > kGlide) glide_ = 0;
+        if (want != footView_) {
+            footView_ = want;
+            glide_ = 1;
+            if (want) {
+                foot_.StartCamera();
+            } else {
+                glideHeld_ = false;
+                if (Riding()) chase_.Init(&Mine().body.matrix[0][0], Mine().body.vel, &collision_, &loader_.City().ground);
+            }
+        } else if (footView_ || glide_) {
+            foot_.TickCamera(footBoxes_);
+        }
+        footBoxes_.clear();
+    }
+    bool FootViewOn() const { return OnFoot::nearView ? OnFootNow() : footOn_ && (footView_ || glide_); }
+    // The view while the camera on foot has a part in it; false: the car's.
+    bool FootView(float f, float eye[3], float& yaw, float& pitch) const
+    {
+        if (!FootViewOn()) return false;
+        foot_.Camera(f, eye, yaw, pitch);
+        if (OnFoot::nearView || !glide_) return true;
+        // 0x5330c0: from one to the other by (1 - cos) / 2 (0x533210), the
+        // places straight, the turns as quaternions (0x533260).
+        const float* m = glideHeld_ ? glideCar_ : carCamera_;
+        const float eased = 0.5f - 0.5f * std::cos((float(glide_ - 1) + f) * 3.14159265f / float(kGlide));
+        const float w = footView_ ? 1.0f - eased : eased;  // the car's part
+        auto turn = [](float y, float p, float q[4]) {
+            const float sy = std::sin(y * 0.5f), cy = std::cos(y * 0.5f), sx = std::sin(-p * 0.5f), cx = std::cos(-p * 0.5f);
+            q[0] = cy * sx, q[1] = sy * cx, q[2] = -sy * sx, q[3] = cy * cx;
+        };
+        float a[4], b[4], q[4];
+        turn(yaw, pitch, a);
+        turn(std::atan2(-m[8], -m[10]), std::asin(std::max(-1.0f, std::min(1.0f, -m[9]))), b);
+        ClipQuatSlerp(a, b, w, q);
+        const float x = 2 * (q[0] * q[2] + q[3] * q[1]), y = 2 * (q[1] * q[2] - q[3] * q[0]);
+        yaw = std::atan2(x, 1 - 2 * (q[0] * q[0] + q[1] * q[1]));
+        pitch = std::asin(std::max(-1.0f, std::min(1.0f, y)));
+        for (int k = 0; k < 3; ++k) eye[k] += (m[12 + k] - eye[k]) * w;
+        return true;
+    }
+
     // One 1/120 s tick of the player, after the car's.
     void StepFoot()
     {
@@ -5518,7 +5582,7 @@ private:
             if (!OnFootNow()) return;
         }
         std::vector<FootObstacle> boxes;
-        auto carBoxes = [&boxes](const CarWorld& car) {
+        auto carBoxes = [&](const CarWorld& car) {
             for (const VehicleData::Shape& s : car.shapes) {
                 if (s.type != 0) continue;
                 FootObstacle o;
@@ -5526,6 +5590,13 @@ private:
                 memcpy(o.half, s.size, sizeof(o.half));
                 memcpy(o.vel, car.body.vel, sizeof(o.vel));
                 boxes.push_back(o);
+                // the camera's ray: of several shapes the first is only the
+                // box around the others (0x5a3e40)
+                if (car.shapes.size() > 1 && &s == &car.shapes[0]) continue;
+                FootCamera::Box b;
+                memcpy(b.matrix, o.matrix, sizeof(b.matrix));
+                memcpy(b.half, o.half, sizeof(b.half));
+                footBoxes_.push_back(b);
             }
         };
         if (carOn_) carBoxes(world_);
@@ -6336,6 +6407,12 @@ private:
     float carDrawBody_[16] = {};              // the body's World for the draw (BlendBodyMatrix)
     ChaseCamera chase_;                       // the player's chase camera (camera.h)
     float carCamera_[16] = {};                // its matrix for the draw
+    static constexpr int kGlide = 180;        // ticks from one camera to the other
+    bool footView_ = false;                   // the camera on foot is the one wanted
+    int glide_ = 0;                           // 1..kGlide: on the way to it
+    bool glideHeld_ = false;                  // the car's camera has ended: its last view
+    float glideCar_[16] = {};
+    std::vector<FootCamera::Box> footBoxes_;  // the cars near him, for its ray
     std::vector<VehicleWheel> carWheels_;
     size_t carWheelPart0_ = 0;                // the first wheel's index in the parts
     size_t carRimPart0_ = 0;                  // the first rim's index (0: no rims)

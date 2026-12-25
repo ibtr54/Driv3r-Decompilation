@@ -32,6 +32,8 @@
 // moves the stored eye after the matrix is built).
 #pragma once
 
+#include <vector>
+
 #include "collision.h"
 #include "vehicle.h"
 
@@ -81,4 +83,36 @@ private:
     float camPrev_[16] = {}, cam_[16] = {};     // C+0x1b0, C+0x1f0
     float eye_[4] = {};                         // C+0x220
     int rayCountdown_ = 4, blocked_ = 0x78;     // C+0x230, C+0x234
+};
+
+// The player's camera on foot (BOOT_TO_MENU.md section 153). For the same
+// mode 0x14d the wrapper 0x537530 makes, instead of the chase camera (id
+// 0x146), the camera of id 0x151: vtable 0x788db8, set-up 0x530280, tick
+// 0x530390 (once per 1/120 s), draw 0x530be0. It has no spring: it stands
+// rigidly behind his body's axis, 0.11 m to his right, and the look angle
+// alone gives the distance and both heights (0x530c90).
+class FootCamera
+{
+public:
+    // A box that blocks the view besides the world (the game's ray also
+    // takes other bodies: 0x531650's mask 0x4f, for the chase camera 2).
+    struct Box { float matrix[16]; float half[3]; };
+
+    // place: his place (+0x3b0, the clip's root height above the ground);
+    // down: the look angle (+0x1568), positive downwards.
+    void Init(const float place[3], float heading, float down, const CollisionWorld* world, const CityGround* ground);
+    void Tick(const float place[3], float heading, float down, const std::vector<Box>& boxes);
+    void Matrix(float f, float out[16]) const;
+
+private:
+    // The distance the ray from the look point leaves free; hit: blocked now.
+    float Free(const float look[4], const float want[4], const std::vector<Box>& boxes, bool& hit);
+
+    const CollisionWorld* world_ = nullptr;
+    const CityGround* ground_ = nullptr;
+    float camPrev_[16] = {}, cam_[16] = {};     // +0xa0, +0xe0
+    int rayCountdown_ = 4, blocked_ = 0x78;     // +0x120, +0x124
+    float distance_ = 4.3f;                     // +0x190
+    float share_ = 1.0f;                        // +0x194: of the full distance
+    float lift_ = 0;                            // +0x198: 0..1, when very near
 };

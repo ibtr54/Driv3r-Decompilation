@@ -246,3 +246,103 @@ void ChaseCamera::Matrix(float f, float out[16]) const
 {
     BlendBodyMatrix(camPrev_, cam_, f, out);
 }
+
+// ------------------------------------------------------------ on foot --
+
+// 0x531870 with the thin size 0.3 (0x530c90's fourth number).
+float FootCamera::Free(const float look[4], const float want[4], const std::vector<Box>& boxes, bool& hit)
+{
+    hit = false;
+    const float d[4] = { want[0] - look[0], want[1] - look[1], want[2] - look[2], 0 };
+    const float len = Length4(d);
+    if (--blocked_ < 0) blocked_ = 0;
+    if (blocked_ < 1 && --rayCountdown_ != 0) return len;
+    rayCountdown_ = 4;
+    if (len <= 9.99999975e-06f) return len;
+    const float dir[3] = { d[0] / len, d[1] / len, d[2] / len };
+    const float thin = 0.3f, inflate = 0.25f;  // 0.25: 0x531650's for every camera
+    float at = len;
+    CollisionWorld::Hit ray;
+    if (world_ && world_->Cast(ground_, look, dir, len, ray, inflate)) {
+        bool skip = false;
+        if (ray.shape >= 0) {
+            const CollisionWorld::Shape& s = world_->ShapeAt(size_t(ray.shape));
+            const float* m = s.world;
+            if (s.type == 1) skip = s.size[0] < thin;
+            else if (s.type == 0)
+                skip = std::fabs(s.size[0] * m[0] + s.size[1] * m[4] + s.size[2] * m[8]) <= thin &&
+                       std::fabs(s.size[0] * m[2] + s.size[1] * m[6] + s.size[2] * m[10]) <= thin;
+        }
+        if (!skip) at = ray.distance, hit = true;
+    }
+    for (const Box& b : boxes) {
+        float in = 0, out = at;
+        bool inside = true;
+        for (int a = 0; a < 3; ++a) {
+            const float* axis = b.matrix + a * 4;
+            float o = 0, v = 0;
+            for (int k = 0; k < 3; ++k) o += (look[k] - b.matrix[12 + k]) * axis[k], v += dir[k] * axis[k];
+            const float h = b.half[a] + inflate;
+            inside = inside && std::fabs(o) < h;
+            if (std::fabs(v) < 1e-6f) {
+                if (std::fabs(o) >= h) out = -1;
+                continue;
+            }
+            const float p = (-h - o) / v, q = (h - o) / v;
+            in = std::max(in, std::min(p, q)), out = std::min(out, std::max(p, q));
+        }
+        if (inside) in = 0, out = std::max(out, 0.001f);  // 0x5a3e40: distance 0, and then nothing blocks
+        if (in < out) at = in, hit = true;
+    }
+    if (hit && at <= 0.00999999978f) hit = false;
+    if (!hit) return len;
+    blocked_ = 0x78;
+    return at;
+}
+
+void FootCamera::Init(const float place[3], float heading, float down, const CollisionWorld* world,
+                      const CityGround* ground)
+{
+    world_ = world;
+    ground_ = ground;
+    distance_ = 4.3f;  // 0x530280
+    share_ = 1.0f;
+    lift_ = 0;
+    rayCountdown_ = 4;
+    blocked_ = 0x78;
+    const std::vector<Box> none;
+    Tick(place, heading, down, none);
+    memcpy(camPrev_, cam_, sizeof(cam_));
+}
+
+void FootCamera::Tick(const float place[3], float heading, float down, const std::vector<Box>& boxes)
+{
+    memcpy(camPrev_, cam_, sizeof(cam_));
+    // 0x530c90, from the height of his look vector (vtbl+0x74 = +0x1558).
+    const float y = -std::sin(down), a = std::fabs(y);
+    const float back = (1.0f - a) * 4.3f;
+    const float lookUp = 0.3f * a - 0.55f + 0.2f;
+    const float eyeUp = lookUp - back * y;
+    const float c = std::cos(heading), s = std::sin(heading);
+    // The look point: (-0.11, 0, 0) turned with him (0x530d20), 0.7 up.
+    const float x = place[0] - 0.11f * c, z = place[2] + 0.11f * s;
+    const float look[4] = { x, place[1] + 0.7f + lookUp, z, 0 };
+    const float want[4] = { x - back * s, look[1] + eyeUp, z - back * c, 0 };
+    const float full = std::sqrt(back * back + eyeUp * eyeUp);
+    bool hit = false;
+    const float room = Free(look, want, boxes, hit) + 0.25f;
+    lift_ += ((room < 0.7f ? 1.0f : 0.0f) - lift_) * 0.04f;
+    if (!hit) {
+        share_ += (room / full - share_) * 0.03f;
+        distance_ = share_ * full;
+    } else if (room < 0.4f) {
+        distance_ = 0.4f, share_ = 0.4f / full;
+    } else {
+        distance_ = room, share_ = room / full;
+    }
+    const float at[4] = { x, place[1] + 0.7f + lookUp * share_ + lift_ * 0.4f, z, 0 };
+    const float eye[4] = { x - distance_ * s, at[1] + eyeUp * share_, z - distance_ * c, 0 };
+    LookAt(eye, at, kUp, cam_);
+}
+
+void FootCamera::Matrix(float f, float out[16]) const { BlendBodyMatrix(camPrev_, cam_, f, out); }
